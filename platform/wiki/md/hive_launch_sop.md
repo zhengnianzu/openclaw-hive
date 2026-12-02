@@ -473,3 +473,62 @@ Windows 沙箱运行于虚拟机，资源开销显著高于 Linux 容器，平�
 否则有 warn   → 该规则 warn
 否则          → pass
 ```
+
+---
+
+## 七、附录：task.json 模板
+
+### 7.1 生成约定
+
+由任务清单（Excel）批量生成 `task.json` 时，遵循以下目录与字段约定：
+
+1. **目录布局**：所有 `task.json` 统一平铺在「用户Config目录」（如 `tasks/`）下，**目录内只含 `task-*.json`，不混入其他文件或文件夹**；每个任务一份，命名为 `task-{序号:04d}.json`。配套用户资料（`user_profile.json`、`MAP_Linux.json`、数据盘源文档）放在「用户Profile目录」下独立的 `environments/task-{序号:04d}/` 目录中，与 `task.json` 的 `input_dir.user_dir.path` 取值对应。
+2. **MAP 目标路径**：`map_file` 中 value 若以 `~` 开头，运行时等效解析为对应 harness 的 workspace 根目录，**该取值已包含 workspace 层级**，无需（也不应）再写 `workspace/` 一级。合规形态：`{"task-0007/xxx.xlsx": "~/xxx.xlsx"}`。
+3. **默认技能**：`serper` 为平台默认技能，所有 agent 默认可用，**无需在 `agents[].skills` 中显式指定**；`skills` 仅列举默认技能之外的任务专属技能。
+4. **无数据盘任务**：未挂载数据盘的任务 `map_file` 置 `null`，且 `user_dir.path` 下不创建同名源文档子目录（与 T06.4 对齐）。
+5. **多轮交互**：`queries[].use_simulator` 缺省 `false`；需要模拟用户多轮追问时置 `true`，同时顶层 `user_max_turn > 1` 且 `simulator_config` 固定为 `configs/user_proxy_model.json`（与 T04 对齐）。
+
+### 7.2 模板
+
+> 与 T01–T06 的字段约定一一对应，生成时替换注释标注的字段即可。`queries` 为核心列表，支持多 query 串行执行（见 T03）。`map_file` 指向的 JSON 内容为「源相对路径 → 沙箱目标路径」键值对（见 T06.3），目标路径规范见 7.1 第 2 条。`serper` 为默认技能，无需在 `agents[].skills` 中显式指定。
+
+```jsonc
+{
+  "system": {
+    "platform": ["linux"],
+    "python": "3.12",
+    "tools": []
+  },
+  "harness_type": "openclaw",
+  "gateway_ws_url": "ws://127.0.0.1:18789/gateway",
+  "gateway_timeout": 7200,
+  "workspace_base": "/home/ma-user/.openclaw",
+  "input_dir": {
+    "skill_dir": "skills",                  // 替换：skills 文件夹名称
+    "agent_dir": null,
+    "user_dir": {
+      "path": "environments/task-00000",    // 替换：用户资料等信息的文件夹
+      "profile_file": "user_profile.json",
+      "map_file": "MAP_Linux.json"
+    }
+  },
+  "agents": [
+    {
+      "name": "main",
+      "config": [],
+      "skills": []                          // 替换：任务需要的 skill 技能名；serper 为默认技能，无需显式指定
+    }
+  ],
+  "queries": [                              // 【核心】query 列表，支持多 query 串行执行
+    {
+      "agent_name": "main",
+      "session_name": "task-00000",
+      "text": "用校服条目做PPT，每页只讲一个点，给高中生讲概念。",
+      "use_simulator": true,                // 是否使用用户模拟模型多轮交互，false 则单轮对话
+      "timeout": 7200
+    }
+  ],
+  "user_max_turn": 20,
+  "simulator_config": "configs/user_proxy_model.json"
+}
+```
