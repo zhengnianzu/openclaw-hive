@@ -22,6 +22,9 @@ from api.routers import batch_experiments
 from api.routers import task_export
 from api.routers import wiki, notifications, settings_overview
 from api.routers import public_api
+# 对外 API Key 的签发/列表/吊销（JWT + admin）。发 key 的入口不能用 AK 鉴权，
+# 否则一把 key 能生出无数把，吊销就失去意义。
+from api.routers import openapi_keys
 from api.routers import artifacts
 from api.routers import worker_monitor
 # 沙箱实时日志：按需 attach 运行中任务的沙箱，增量缓存到本地文件
@@ -89,8 +92,11 @@ app.include_router(wiki.router)
 app.include_router(notifications.router)
 # 系统设置总览：一次返回所有配置实体入口 + 计数
 app.include_router(settings_overview.router)
-# 对外 API：固定 AK 鉴权（X-API-Key），不涉用户身份，见 routers/public_api.py
+# 对外 API：两套 AK 并存，见 routers/public_api.py
+#   - 只读查询接口走 settings.PUBLIC_API_KEYS（.env 固定串，老调用方）
+#   - 任务提交/状态走 openapi_keys 表（绑用户 + scope + 可吊销）
 app.include_router(public_api.router)
+app.include_router(openapi_keys.router)
 # 沙箱产物浏览（实例详情「工作区」tab）：只读本地磁盘，产物由 offline worker 全量预下载
 app.include_router(artifacts.router)
 # Worker 调度监控（资源看板）：心跳 / 进程指标 / 队列积压 / ETA

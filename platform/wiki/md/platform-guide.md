@@ -29,8 +29,8 @@ updated_at: '2026-11-25T10:15:19.375754'
     └── task-00000.json               ← 任务配置（必须）
 ├── skills/                           ← input_dir.skill_dir 引用的完整技能包
     └── serper/                       ← 具体的技能
-└── environments/                     ← input_dir.user_dir.path 引用
-    └── task-00000/
+└── environments/                     
+    └── task-00000/                   ← input_dir.user_dir.path 引用
         ├── user_profile.json         ← 用户画像
         ├── simple_eval_rubrics.json  ← rubric文件（见章节#7）
         ├── MAP_Linux.json            ← map_file（把 demo.md 映射进 agent workspace）
@@ -55,6 +55,7 @@ updated_at: '2026-11-25T10:15:19.375754'
   "workspace_base": "/home/ma-user/.openclaw",
   "input_dir": {
     "skill_dir": "skills",                  // 替换：skills 文件夹名称
+    "agent_dir": null,
     "user_dir": {
       "path": "environments/task-00000",    // 替换：用户资料等信息的文件夹
       "profile_file": "user_profile.json",
@@ -211,8 +212,30 @@ Harness 类型
 选择 Harness 类型 → 选择方案 → 进入工作台 → 修改文件 → 保存 → 创建新版本 → 发布
 ```
 
-### 3.3 现有配置说明
+### 3.3 Harness Markdown 配置
 
+Harness 版本目录下的 `md/*.md` 会在实例创建时被**复制**进 `workspace/`，并记录到 `config.yaml` 的 `run_config.harness_md` 字段；沙箱启动后，harness 读取这些文件作为 agent 的行为约定。因此 **md 决定了 agent 的人格、工具偏好与工作区规则**。
+
+- 不需要的 md 保持「未初始化」即可，平台不会加载，也不会报错；
+- 若同时传入了【Agent 目录】，agent 配置以【Agent 目录】内容为准；
+- md 适合沉淀不常变动、可跨团队复用的约定，建议纳入 harness 版本统一管理。
+
+> 完整路径说明见 `settings/harness_mds/readme.md`。
+
+#### 3.3.1 操作步骤（对应 3.2 的工作台）
+
+```text
+进入方案工作台
+  → 左侧 Workspace 分组下，点灰色「未初始化」文件（例如 AGENTS.md）
+  → 弹窗确认后从模板复制一份（模板来源：settings/harness_mds/<type>/<文件名>）
+  → 中栏编辑 → 右上「保存」（.md 直接保存；.json 保存前会做 JSON.parse 校验）
+  → 全部改完 → 右上「创建版本」→ 填版本号 → 「发布」
+  → 发布后，建任务时才能在版本下拉里选到
+```
+
+> 想基于旧版本修改：版本行 `⋯` → **覆盖到工作台** → 修改 → 创建新版本。
+
+### 3.4 现有配置说明
 配置的三个文件：
 
 1. config.yaml，任务实例的配置文件
@@ -305,7 +328,12 @@ s3:
 
 ![1.00](/api/wiki/assets/b8905809b62f48e0bb7ce3a9ac35ab1c.webp)
 
-### 6.1 当前常用代码仓
+平台的「代码仓」支持两种来源：
+
+1. **OBS 路径**：直接填写 OBS 路径；
+2. **GitHub 仓库**：填写「仓库地址 + 分支」组合，并支持同步最新 commit，使代码始终保持在最新版本。当前默认代码仓即 `openclaw-task` 的 `main` 分支，以 git 方式管理。
+
+### 6.2 当前常用代码仓
 
 | 代码仓                               | 描述                     |
 | --------------------------------- | ---------------------- |

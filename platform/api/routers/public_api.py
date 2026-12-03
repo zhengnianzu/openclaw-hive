@@ -329,3 +329,69 @@ def list_key_tasks(
 
     items.sort(key=lambda d: (d["instance_id"], d["task"]))
     return {"total": len(items), "items": items}
+
+
+# ============ 任务提交 / 状态（入库 AK，不是 PUBLIC_API_KEYS）============
+#
+# 上面两个接口用的是 settings.PUBLIC_API_KEYS —— .env 里的全局固定串，
+# 只读、无主体。下面两个是**写入口与归因查询**，必须能单独吊销、能知道是谁提交的，
+# 所以走 openapi_keys 表（services/openapi_key_auth.py）。两套鉴权并存，互不影响：
+# 老调用方的固定 AK 继续只开那两个只读接口，开不了下面这两个。
+#
+# 这里只有「提交」和「查状态」。启动 / 停止 / 删除不对外开放 ——
+# 破坏性操作仍只在前端 operator 手里，一把泄漏的 key 最多灌任务，停不掉别人的。
+
+import logging  # noqa: E402  （放在分区内：本段是后加的对外写接口，与上面的只读索引无关）
+
+from ..models.instance import InstanceCreate, InstanceInfo  # noqa: E402
+from ..services import openapi_key_auth  # noqa: E402
+from ..core.database import get_connection  # noqa: E402
+
+logger = logging.getLogger(__name__)
+
+
+@router.post("/tasks", response_model=InstanceInfo)
+async def submit_task(
+    req: InstanceCreate,
+    key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_CREATE)),
+):
+    """提交一个任务（创建实例），等价于前端的 POST /api/instances。
+
+    created_by 取 key 绑定的 owner_username，**不信任请求体里的任何身份字段**；
+    另外把 key 名记进日志，这样「谁的哪把 key 提交了什么」可追溯。
+
+    只创建、不启动：实例落到 created 状态，由平台页面或队列拉起。
+    """
+    # 延迟导入：routers 之间在模块级互相 import 会形成环（instances 也要 import
+    # 本模块所在包的东西），函数内导入是这份代码库里既有的规避手法。
+    from .instances import create_instance_impl
+
+    owner = key_row["owner_username"]
+    info = await create_instance_impl(req, created_by=owner)
+    logger.info(
+        "[openapi] 任务提交: instance=%s owner=%s key=%s(%s)",
+        info.id, owner, key_row["name"], key_row["key_prefix"],
+    )
+    return info
+
+
+@router.get("/tasks/{instance_id}")
+def get_task_status(
+    instance_id: str,
+    key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_READ)),
+):
+    """查询任务进度，供外部脚本轮询到完成。
+
+    只回进度与状态，不回 config_snapshot / create_params ——
+    那两列里有模型 key 的原文，脱敏也不如不发。
+    """
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT id, name, status, created_by, created_at, started_at, stopped_at, "
+            "total_tasks, completed_tasks, failed_tasks, error_summary, queue_id "
+            "FROM task_instances WHERE id = ?",
+            (instance_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"任务不存在: {instance_id}")
+    return dict(row)

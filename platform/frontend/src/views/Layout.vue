@@ -64,16 +64,73 @@
         <div></div>
         <div style="display:flex;align-items:center;gap:12px">
           <NotificationBell />
-          <span class="role-badge" :class="'role-' + authStore.role">{{ roleLabel }}</span>
-          <span class="username">{{ authStore.username }}</span>
-          <el-button text class="logout-btn" @click="pwdVisible = true">改密码</el-button>
-          <el-button text class="logout-btn" @click="logout">退出</el-button>
+          <!-- 角色 / 用户名 / 改密码 / API Key / 退出统一收进头像下拉。
+               原先五件东西平铺在 topbar 上，宽度一窄就挤成一排小字。 -->
+          <el-dropdown trigger="click" placement="bottom-end">
+            <span class="avatar-trigger">
+              <el-avatar :size="32" class="user-avatar">{{ avatarText }}</el-avatar>
+              <span class="username">{{ authStore.username }}</span>
+              <el-icon class="caret"><ArrowDown /></el-icon>
+            </span>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <div class="dropdown-head">
+                  <div class="dropdown-name">{{ authStore.username }}</div>
+                  <span class="role-badge" :class="'role-' + authStore.role">{{ roleLabel }}</span>
+                </div>
+                <el-dropdown-item divided @click="openKeyDialog">
+                  <el-icon><Key /></el-icon> API Key
+                </el-dropdown-item>
+                <el-dropdown-item @click="pwdVisible = true">
+                  <el-icon><Lock /></el-icon> 修改密码
+                </el-dropdown-item>
+                <el-dropdown-item divided @click="logout">
+                  <el-icon><SwitchButton /></el-icon> 退出登录
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </div>
       </el-header>
       <el-main class="main-content">
         <router-view />
       </el-main>
     </el-container>
+
+    <!-- 每人一把：没有则「生成」，有则显示元信息 + 「重新生成」/「吊销」。
+         明文只在生成响应里回一次，所以 newKey 只存在内存，关窗即丢。 -->
+    <el-dialog v-model="keyVisible" title="API Key（脚本提交任务用）" width="560px" destroy-on-close>
+      <el-alert type="info" :closable="false" show-icon style="margin-bottom:12px">
+        用于在脚本/CI 里调 <code>POST /openapi/v1/tasks</code> 提交任务。
+        用它建的实例，创建人记的就是你。每人同时只有一把有效 key。
+      </el-alert>
+
+      <div v-if="newKey" style="margin-bottom:12px">
+        <el-alert type="warning" :closable="false" show-icon
+          title="明文只显示这一次，请立即复制保存" style="margin-bottom:8px" />
+        <el-input v-model="newKey" readonly>
+          <template #append>
+            <el-button @click="copyKey">复制</el-button>
+          </template>
+        </el-input>
+      </div>
+
+      <el-descriptions v-if="keyInfo" :column="1" border size="small">
+        <el-descriptions-item label="前缀">{{ keyInfo.key_prefix }}…</el-descriptions-item>
+        <el-descriptions-item label="权限">{{ keyInfo.scopes }}</el-descriptions-item>
+        <el-descriptions-item label="创建时间">{{ keyInfo.created_at || '—' }}</el-descriptions-item>
+        <el-descriptions-item label="最近使用">{{ keyInfo.last_used_at || '从未使用' }}</el-descriptions-item>
+      </el-descriptions>
+      <el-empty v-else-if="!keyLoading && !newKey" description="你还没有 API Key" :image-size="60" />
+
+      <template #footer>
+        <el-button @click="keyVisible = false">关闭</el-button>
+        <el-button v-if="keyInfo" type="danger" plain @click="revokeKey" :loading="keyLoading">吊销</el-button>
+        <el-button type="primary" @click="genKey" :loading="keyLoading">
+          {{ keyInfo ? '重新生成' : '生成' }}
+        </el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="pwdVisible" title="修改密码" width="420px" destroy-on-close>
       <el-form :model="pwdForm" label-width="80px" @submit.prevent>
@@ -98,7 +155,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api'
 import { useAuthStore } from '../stores/auth'
 import { useHarnessStore } from '../stores/harness'
@@ -114,6 +171,12 @@ const notificationStore = useNotificationStore()
 const roleLabel = computed(() => {
   const map = { admin: '管理员', operator: '运行者', viewer: '浏览者' }
   return map[authStore.role] || '浏览者'
+})
+
+// 头像里放用户名首字（中文取第一个汉字，英文/数字取首字母大写）。
+const avatarText = computed(() => {
+  const name = (authStore.username || '?').trim()
+  return name ? name[0].toUpperCase() : '?'
 })
 
 // 侧栏高亮：详情页（/wiki/3、/instance/xxx）要让父菜单项亮起来。
@@ -141,6 +204,75 @@ onUnmounted(() => {
 function logout() {
   authStore.clearAuth()
   router.push('/login')
+}
+
+// --- API Key（每人一把，自助签发）---
+const keyVisible = ref(false)
+const keyLoading = ref(false)
+const keyInfo = ref(null)
+// 明文：后端只在生成响应里回一次，库里只有哈希，所以只放内存、不落 store。
+const newKey = ref('')
+
+async function openKeyDialog() {
+  keyVisible.value = true
+  newKey.value = ''
+  keyLoading.value = true
+  try {
+    const res = await api.get('/openapi-keys/me')
+    keyInfo.value = res.exists ? res.key : null
+  } catch {
+    keyInfo.value = null
+  } finally {
+    keyLoading.value = false
+  }
+}
+
+async function genKey() {
+  // 重新生成 = 吊旧发新，用旧 key 的脚本会立刻开始收 401，先让用户确认。
+  if (keyInfo.value) {
+    try {
+      await ElMessageBox.confirm(
+        '重新生成会立即吊销当前这把，正在使用它的脚本会收到 401。继续？',
+        '重新生成 API Key', { type: 'warning' })
+    } catch { return }
+  }
+  keyLoading.value = true
+  try {
+    const res = await api.post('/openapi-keys/me')
+    newKey.value = res.api_key
+    ElMessage.success(res.replaced ? '已重新生成，旧 key 已失效' : '已生成')
+    const me = await api.get('/openapi-keys/me')
+    keyInfo.value = me.exists ? me.key : null
+  } catch { /* shown by interceptor */ } finally {
+    keyLoading.value = false
+  }
+}
+
+async function revokeKey() {
+  try {
+    await ElMessageBox.confirm(
+      '吊销后用它提交任务会立刻失败，且无法恢复（只能重新生成一把新的）。继续？',
+      '吊销 API Key', { type: 'warning' })
+  } catch { return }
+  keyLoading.value = true
+  try {
+    await api.delete('/openapi-keys/me')
+    keyInfo.value = null
+    newKey.value = ''
+    ElMessage.success('已吊销')
+  } catch { /* shown by interceptor */ } finally {
+    keyLoading.value = false
+  }
+}
+
+async function copyKey() {
+  try {
+    await navigator.clipboard.writeText(newKey.value)
+    ElMessage.success('已复制')
+  } catch {
+    // http 下 clipboard API 不可用（非安全上下文），提示手动复制而不是静默失败
+    ElMessage.warning('浏览器不允许自动复制，请手动选中复制')
+  }
 }
 
 const pwdVisible = ref(false)
@@ -260,12 +392,50 @@ async function submitPwd() {
   font-weight: 500;
 }
 
-.logout-btn {
-  color: var(--text-muted) !important;
-  font-size: 13px;
+/* 头像触发区：整块可点，hover 有反馈，避免只有 32px 的头像能点中 */
+.avatar-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 20px;
+  cursor: pointer;
+  outline: none;
+  transition: background 0.15s;
 }
-.logout-btn:hover {
-  color: var(--danger) !important;
+.avatar-trigger:hover {
+  background: var(--bg-primary);
+}
+.user-avatar {
+  background: #6366f1;
+  color: #fff;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.caret {
+  color: var(--text-muted);
+  font-size: 12px;
+  transition: transform 0.15s;
+}
+.avatar-trigger:hover .caret {
+  transform: translateY(1px);
+}
+
+/* 下拉菜单头部：用户名 + 角色徽章。不是可点项，所以用普通 div 而不是 el-dropdown-item */
+.dropdown-head {
+  padding: 10px 16px 8px;
+  min-width: 160px;
+  border-bottom: 1px solid var(--border-color);
+  margin-bottom: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+.dropdown-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .main-content {

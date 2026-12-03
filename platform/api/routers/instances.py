@@ -1040,7 +1040,24 @@ async def _async_subprocess_run(cmd, *, cwd=None, timeout=600):
 
 @router.post("", response_model=InstanceInfo)
 async def create_instance(req: InstanceCreate, user: dict = Depends(require_operator)):
-    """创建实例：只生成配置文件并入库，不做 OBS 下载，秒级返回。"""
+    """创建实例（前端入口，JWT + operator）。实现见 create_instance_impl。"""
+    return await create_instance_impl(req, created_by=user["username"])
+
+
+async def create_instance_impl(req: InstanceCreate, created_by: str) -> InstanceInfo:
+    """创建实例：只生成配置文件并入库，不做 OBS 下载，秒级返回。
+
+    两个入口共用：前端的 POST /api/instances（created_by = 登录用户名）与
+    对外的 POST /openapi/v1/tasks（created_by = AK 绑定的 owner_username）。
+    与原端点的唯一差异就是 created_by 由参数传入而非从 user 字典取 ——
+    函数体内原先只有两处用到 user，都是取 username。
+
+    留在本模块而不是搬进 services/：函数体依赖 7 个模块级私有函数
+    （_get_instance_dir / _get_output_dir / _normalize_image_name /
+    _inherited_complete_path / _set_openclaw_main_model / _apply_timeout_settings /
+    _request_api_key），搬走会制造 services → routers 的反向 import，
+    那正是 services/create_params.py 与 secrets.py 的注释明确要避开的。
+    """
     timestamp = datetime.now().strftime("%y%m%d%H%M")
     short_id = uuid.uuid4().hex[:4]
     instance_id = f"{timestamp}-{req.task_name}-{short_id}"
@@ -1626,7 +1643,7 @@ async def create_instance(req: InstanceCreate, user: dict = Depends(require_oper
             # 用 task_name 而不是展示名 req.name：后者是「实验名-配置N」，
             # 中文实验名一个字 3 字节，很容易顶破上游的名字长度限制；
             # task_name 形如 batch-20261124-007-c1，短、唯一、还能直接对回子任务。
-            key_name = f"{user['username']}_{req.task_name}"
+            key_name = f"{created_by}_{req.task_name}"
             req.model_api_key = await _request_api_key(req.model_base_url or "", req.invite_code, key_name)
             if not req.model_api_key:
                 raise ValueError("申请接口未返回 api_key，请检查 key_gen.yaml 配置与响应字段")
@@ -1862,7 +1879,7 @@ async def create_instance(req: InstanceCreate, user: dict = Depends(require_oper
                 config_snapshot, create_params, created_at, queue_id, queue_position,
                 suffix_api_keys, copied_from, seq)
                VALUES (?, ?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (instance_id, req.name, config_path, user["username"], 0,
+            (instance_id, req.name, config_path, created_by, 0,
              req.concurrent_num, OmegaConf.to_yaml(base),
              json.dumps(_create_params, ensure_ascii=False),
              datetime.now().isoformat(), req.queue_id, queue_position,

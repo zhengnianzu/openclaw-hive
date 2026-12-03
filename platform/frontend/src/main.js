@@ -4,8 +4,9 @@ import { ElLoading } from 'element-plus'
 import 'element-plus/dist/index.css'
 import {
   ArrowDown, Bell, Box, CircleCheckFilled, CircleCloseFilled, Coin, Cpu, DataAnalysis,
-  Delete, Document, EditPen, Files, Folder, FolderOpened, Grid, Histogram, List,
-  Loading, Monitor, Notebook, Plus, Reading, Search, Setting, Timer, Tools, User,
+  Delete, Document, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, List,
+  Loading, Lock, Monitor, Notebook, Plus, Reading, Search, Setting, SwitchButton, Timer,
+  Tools, User,
 } from '@element-plus/icons-vue'
 import App from './App.vue'
 import router from './router'
@@ -29,8 +30,9 @@ app.use(ElLoading)
 
 const icons = {
   ArrowDown, Bell, Box, CircleCheckFilled, CircleCloseFilled, Coin, Cpu, DataAnalysis,
-  Delete, Document, EditPen, Files, Folder, FolderOpened, Grid, Histogram, List,
-  Loading, Monitor, Notebook, Plus, Reading, Search, Setting, Timer, Tools, User,
+  Delete, Document, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, List,
+  Loading, Lock, Monitor, Notebook, Plus, Reading, Search, Setting, SwitchButton, Timer,
+  Tools, User,
 }
 for (const [key, component] of Object.entries(icons)) {
   app.component(key, component)

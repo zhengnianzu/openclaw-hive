@@ -926,6 +926,39 @@ def init_db_unlocked():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
+            -- 对外提交任务用的 API Key（/openapi/v1 的写接口）。
+            -- 表名刻意不叫 api_keys：实例配置里的 agents[].api_keys 与
+            -- model_api_keys、suffix_api_keys、settings.PUBLIC_API_KEYS 都占着
+            -- 这个名字，混在一起读代码时无法一眼分辨「哪把 key」。
+            -- 与 PUBLIC_API_KEYS 的区别：那是 .env 里的全局固定串，
+            -- 只服务两个只读查询接口；这张表里的 key 绑定用户、带 scope、
+            -- 可单独吊销与过期，写接口的 created_by 取 owner_username。
+            -- 只存 sha256(明文)：AK 是 256 位高熵随机串，不存在离线爆破风险，
+            -- 而每个请求都要验一次，bcrypt 会给每次调用多加几十毫秒。
+            -- （用户密码仍走 bcrypt——那是低熵的人类口令，威胁模型不同。）
+            CREATE TABLE IF NOT EXISTS openapi_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,                      -- 用途名，如 ci-nightly
+                key_hash TEXT NOT NULL UNIQUE,           -- sha256(明文)
+                key_prefix TEXT NOT NULL,                -- 明文前 8 位，列表页定位用
+                owner_username TEXT NOT NULL,            -- 归属用户，写接口的 created_by
+                scopes TEXT NOT NULL DEFAULT '',         -- 逗号分隔: task:create,task:read
+                is_active INTEGER NOT NULL DEFAULT 1,    -- 吊销 = 置 0，不物理删（留审计痕迹）
+                expires_at TIMESTAMP,                    -- NULL = 不过期
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                created_by TEXT NOT NULL,                -- 签发这把 key 的管理员
+                last_used_at TIMESTAMP
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_openapi_keys_hash ON openapi_keys(key_hash);
+
+            -- 每人同时只能有一把**有效** key。约束放在库里而不是只靠接口判断：
+            -- 自助「重新生成」是「吊旧 + 发新」两步写，并发点两次时接口层的
+            -- 先查后插挡不住，局部唯一索引能。
+            -- 带 WHERE 子句：已吊销的行要留着做审计，不参与唯一性。
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_openapi_keys_owner_active
+                ON openapi_keys(owner_username) WHERE is_active = 1;
+
             CREATE TABLE IF NOT EXISTS task_instances (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
