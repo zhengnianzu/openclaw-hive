@@ -4,6 +4,7 @@
 // 带 .js 后缀：Vite 不需要，但这样纯 node 也能直接 import 本模块
 // （platform/test/test_trajectory_js.py 的对账测试就是拿 node 跑的）。
 import { detectTrajKind } from './trajectory.js'
+import { isGatewayEntry, isGatewayJsonl } from './gateway.js'
 
 // 扩展名 → 分组。`.md` 归「文本」而不是「文档」，因为它是纯文本、直接预览即可；
 // 真正的「文档」是那些必须转换才能看的格式。
@@ -38,6 +39,10 @@ export const GROUPS = [
   // 「轨迹」排首位：分组视图的价值就在于它能看到 main + evaluator + 多 session
   // 的**全部**轨迹，而会话详情弹窗只认一条（取最大的那个 session 文件）。
   { id: 'traj', label: '轨迹' },
+  // 本地网关（llm_proxy_lite）的请求日志。按**路径**归组而不是扩展名：
+  // logs_proxy 下也是 .jsonl/.txt/.log，按扩展名会被拆进「数据」「文本」两个组，
+  // 而用户要看的是「这次任务经过网关的请求」，不是「一堆 jsonl」。
+  { id: 'gateway', label: '本地网关' },
   ...GROUP_RULES.map(g => ({ id: g.id, label: g.label })),
   { id: 'other', label: '其它' },
 ]
@@ -61,6 +66,7 @@ export function groupOf(name) {
  * rel 为空时退化成 groupOf(name)（纯扩展名判定）。
  */
 export function groupOfEntry(rel, name) {
+  if (rel && isGatewayEntry(rel)) return 'gateway'
   if (rel && detectTrajKind(rel)) return 'traj'
   return groupOf(name || rel || '')
 }
@@ -68,6 +74,13 @@ export function groupOfEntry(rel, name) {
 export function groupLabel(id) {
   const g = GROUPS.find(x => x.id === id)
   return g ? g.label : '其它'
+}
+
+// 带路径的预览类别：网关 JSONL 需要专用查看器，而它的扩展名和普通 jsonl 相同，
+// 只能按路径判定。其余文件沿用纯扩展名规则。
+export function previewKindOfEntry(rel, name) {
+  if (rel && isGatewayJsonl(rel)) return 'gateway'
+  return previewKindOf(name || rel || '')
 }
 
 // 预览类别：决定右侧用哪种渲染器
