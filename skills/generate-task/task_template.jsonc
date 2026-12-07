@@ -1,0 +1,49 @@
+{
+  // task.json 模板 —— generate-task 生成产物的目标形态（jsonc，生成时去掉注释并替换标注字段）。
+  // 字段约定见 SKILL.md 第 4.2 节。
+  "system": {
+    "platform": ["linux"],
+    "python": "3.12",
+    "tools": []
+  },
+  "harness_type": "openclaw",
+  "gateway_ws_url": "ws://127.0.0.1:18789/gateway",
+  "gateway_timeout": 1800,                  // 单任务最长执行时长，>= 1800
+  "workspace_base": "/home/ma-user/.openclaw",
+  "input_dir": {
+    "skill_dir": null,                     // 有任务专属技能时填技能目录名（默认 skills）
+    "agent_dir": null,                     // 启用行为约束时填 agent 目录名（默认 agents）
+    "user_dir": {
+      "path": "task-00000",                // 替换：test_profiles/ 下的环境包目录名
+      "profile_file": "user_profile.json",
+      "map_file": "MAP_Linux.json"         // 无数据盘任务置 null
+    }
+  },
+  "agents": [                              // 启用 evaluator 时追加 evaluator 条目（见 3.4）
+    {
+      "name": "main",
+      "config": [],                        // 行为约束 md 文件名（见 2.3），无则留空
+      "skills": []                         // 只列任务专属技能；serper 为默认技能不写
+    }
+  ],
+  "queries": [                              // 【核心】query 列表，一条 query 一条
+    {
+      "agent_name": "main",
+      "session_name": "task-00000",        // 替换：与 user_dir.path 一致
+      "text": "……",                        // 替换：任务提示词原文（本地路径已按 3.2 改写）
+      "use_simulator": true,                // 多轮交互（三件套见 3.3）
+      "timeout": 1800,                     // >= 1800
+      "evaluate": {                         // 可选 evaluator（启用 evaluator 时生成，见 3.4）
+        "agent_name": "evaluator",
+        "session_name": "task-00000-eval",
+        "eval_step": 1,
+        "to_simulator": true,
+        "rubrics_ref": "simple_eval_rubrics.json#/rubrics",
+        "scoring_ref": "simple_eval_rubrics.json#/scoring",
+        "oracle_ref": null                  // Ground Truth 相对路径，无 oracle_cmp rubric 则为 null
+      }
+    }
+  ],
+  "user_max_turn": 20,
+  "simulator_config": "configs/user_proxy_model.json"
+}

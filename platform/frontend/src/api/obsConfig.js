@@ -53,3 +53,13 @@ export function joinBucket(rel) {
   const clean = (rel || '').replace(/^\/+|\/+$/g, '')
   return state.bucket + (clean ? clean + '/' : '')
 }
+
+// 同 stripBucket，但保留沙箱本地绝对路径（/home/... 或 C:\...）。
+// 技能目录允许直填沙箱本地路径（hive 在沙箱内直接 cp，不走 OBS 下载），
+// 剥掉开头的 / 会让它被误当成 OBS 桶内相对路径。
+export function stripBucketKeepAbs(p) {
+  if (!p) return ''
+  const s = String(p)
+  if (s.startsWith('/') || /^[A-Za-z]:[\\/]/.test(s)) return s.replace(/[\\/]+$/, '')
+  return stripBucket(s)
+}

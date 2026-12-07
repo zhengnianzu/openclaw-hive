@@ -16,6 +16,7 @@ from io import BytesIO
 from urllib.parse import quote
 
 from .create_params import build_create_params
+from .obs_path import is_local_abs_path
 # 掩码口径统一在 services/secrets.py（实例详情的 /create-params、/configs 也用同一份）。
 # 这里重新导出，保持 task_export.mask_secret / MASK_PLACEHOLDER 的既有调用不变。
 from .secrets import MASK_PLACEHOLDER, mask_secret  # noqa: F401
@@ -215,14 +216,15 @@ def _write_header(ws, headers):
 
 
 def _obs_path(dir_path: str, bucket: str) -> str:
-    """OBS 相对目录拼上桶名；已是绝对路径或缺桶名则原样返回。
+    """OBS 相对目录拼上桶名；已是完整路径、沙箱本地绝对路径或缺桶名则原样返回。
 
     逻辑同前端 InstanceDetail.vue 的 obsPath()，保证与详情页显示一致。
+    skill_dir 允许填沙箱本地绝对路径（Linux 根路径或 Windows 盘符路径），不能拼桶名。
     """
     if not dir_path:
         return ""
     d = str(dir_path)
-    if "://" in d or not bucket:
+    if "://" in d or is_local_abs_path(d) or not bucket:
         return d
     b = str(bucket).rstrip("/")
     return f"{b}/{d.lstrip('/')}"

@@ -1137,9 +1137,12 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
 
     # 写入 config.yaml 的路径必须是相对路径（不含 obs://bucket/）。
     # 前端统一改为存完整路径后，这里需要剥桶名；历史相对路径剥完不变。
-    from ..services.obs_path import strip_bucket as _strip_obs
+    # 例外：skill_dir 支持沙箱本地绝对路径（/home/... 或 C:\...），hive 会
+    # 直接在沙箱内 cp 而不走 OBS 下载，剥桶会吃掉开头的 /，须原样保留。
+    from ..services.obs_path import (strip_bucket as _strip_obs,
+                                      strip_bucket_keep_abs as _strip_skill)
     if req.skill_dir:
-        base.run_config.obs.skill_download_path = _strip_obs(req.skill_dir)
+        base.run_config.obs.skill_download_path = _strip_skill(req.skill_dir)
     if req.default_skills:
         base.run_config.obs.default_skills = [s.strip() for s in req.default_skills.split(",") if s.strip()]
     if req.agent_dir:

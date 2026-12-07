@@ -740,9 +740,12 @@ async def create_experiment(req: BatchExperimentCreate, user: dict = Depends(req
 
     # OBS 目录由登记带出，不接受前端传入 —— 同一份数据集在不同实验里口径必须一致。
     # default_skills 是逗号分隔的技能名，不是路径，别 strip_bucket。
+    # skill_dir 例外：登记里可以填沙箱本地绝对路径（/home/... 或 C:\...），
+    # 须原样保留，剥桶会吃掉开头的 / 导致被误当成 OBS 桶内前缀。
+    from ..services.obs_path import strip_bucket_keep_abs as _strip_skill_keep_abs
     obs_from_reg = {
         "user_config_dir": test_set_path,
-        "skill_dir": _strip_bucket(reg.get("skill_dir_obs")),
+        "skill_dir": _strip_skill_keep_abs(reg.get("skill_dir_obs")),
         "agent_dir": _strip_bucket(reg.get("agent_dir_obs")),
         "user_profile_dir": _strip_bucket(reg.get("user_folder_obs")),
         "default_skills": (reg.get("default_skills") or "").strip(),

@@ -416,7 +416,7 @@ import QueuePicker from '../components/QueuePicker.vue'
 import ValidateModelResult from '../components/ValidateModelResult.vue'
 import { useAuthStore } from '../stores/auth'
 import { useHarnessStore } from '../stores/harness'
-import { obsBucket, stripBucket, joinBucket } from '../api/obsConfig'
+import { obsBucket, stripBucket, stripBucketKeepAbs, joinBucket } from '../api/obsConfig'
 import { toCores as cores } from '../utils/quantity'
 
 const router = useRouter()
@@ -819,7 +819,9 @@ function confirmRegSelect() {
 function applyRegistration(reg) {
   if (reg.task_name && !form.value.name) form.value.name = reg.task_name
   form.value.user_config_dir = stripBucket(reg.task_path_obs || '')
-  form.value.skill_dir = stripBucket(reg.skill_dir_obs || '')
+  // 技能目录例外：登记里可填沙箱本地绝对路径（/home/... 或 C:\...），
+  // 须原样保留，stripBucket 会吃掉开头的 /。
+  form.value.skill_dir = stripBucketKeepAbs(reg.skill_dir_obs || '')
   form.value.agent_dir = stripBucket(reg.agent_dir_obs || '')
   form.value.user_profile_dir = stripBucket(reg.user_folder_obs || '')
   form.value.default_skills = reg.default_skills || ''
