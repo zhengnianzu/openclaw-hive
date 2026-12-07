@@ -1137,9 +1137,12 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
 
     # 写入 config.yaml 的路径必须是相对路径（不含 obs://bucket/）。
     # 前端统一改为存完整路径后，这里需要剥桶名；历史相对路径剥完不变。
-    from ..services.obs_path import strip_bucket as _strip_obs
+    # 例外：skill_dir 支持沙箱本地绝对路径（/home/... 或 C:\...），hive 会
+    # 直接在沙箱内 cp 而不走 OBS 下载，剥桶会吃掉开头的 /，须原样保留。
+    from ..services.obs_path import (strip_bucket as _strip_obs,
+                                      strip_bucket_keep_abs as _strip_skill)
     if req.skill_dir:
-        base.run_config.obs.skill_download_path = _strip_obs(req.skill_dir)
+        base.run_config.obs.skill_download_path = _strip_skill(req.skill_dir)
     if req.default_skills:
         base.run_config.obs.default_skills = [s.strip() for s in req.default_skills.split(",") if s.strip()]
     if req.agent_dir:
@@ -2397,9 +2400,56 @@ async def _prepare_and_launch(instance_id: str, inst: dict):
               f"{cur_row['status'] if cur_row else 'deleted'}，放弃启动")
         return
 
+    # 启动前门禁：准备完成后先校验（T0–T06 材料包 + R01–R06 运行配置），
+    # 任一 gate fail 则实例置 failed、不拉起沙箱；校验点详情写入实例 main.log
+    # （hive.py 启动后以追加方式继续写同一文件）。门禁自身异常同样按未通过
+    # 处理——宁可停止启动，不在配置错误时浪费沙箱与排队资源。
+    config_path = inst["config_path"]  # 门禁与启动共用；须先于门禁赋值
+    try:
+        from ..services.prestart_gate import run_prestart_gate
+        gate = await run_prestart_gate(inst, config_path)
+    except Exception as e:
+        # 接线层异常兜底：门禁详情同样落实例 main.log，保证主日志可追溯
+        try:
+            from ..services.prestart_gate import append_main_log
+            append_main_log(
+                config_path,
+                f"===== 启动前门禁 {datetime.now():%Y-%m-%d %H:%M:%S} "
+                f"实例 {instance_id} =====\n"
+                f"[fail] GATE      启动前门禁          门禁未能执行，接线层内部错误: {e}\n"
+                f"门禁汇总: 1 fail / 0 warn / 0 skip / 1 项\n"
+                f"门禁结论: 未通过，停止启动（门禁接线层异常，请检查平台日志）")
+        except Exception:
+            pass
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE task_instances SET status='failed', error_summary=? "
+                "WHERE id=? AND status='preparing'",
+                (f"启动前门禁内部错误: {e}", instance_id),
+            )
+        _status_cache.pop(instance_id, None)
+        print(f"[start] 实例 {instance_id} 启动前门禁内部错误: {e}")
+        queue_id = inst.get("queue_id")
+        if queue_id:
+            asyncio.create_task(schedule_queue(queue_id))
+        return
+    if not gate["passed"]:
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE task_instances SET status='failed', error_summary=? "
+                "WHERE id=? AND status='preparing'",
+                (gate["error_summary"], instance_id),
+            )
+        _status_cache.pop(instance_id, None)
+        print(f"[start] 实例 {instance_id} 启动前门禁未通过，停止启动: "
+              f"{gate['error_summary']}")
+        queue_id = inst.get("queue_id")
+        if queue_id:
+            asyncio.create_task(schedule_queue(queue_id))
+        return
+
     # 启动 hive
     try:
-        config_path = inst["config_path"]
         output_dir = _get_output_dir(config_path)
         os.makedirs(output_dir, exist_ok=True)
         removed_logs = _clear_failed_task_logs(output_dir)

@@ -1715,6 +1715,8 @@ function maskKey(key) {
 function obsPath(dir) {
   if (!dir) return '-'
   if (dir.startsWith('obs://')) return dir
+  // 沙箱本地绝对路径（skill_dir 支持 /home/... 或 C:\...）：不走 OBS，原样展示
+  if (dir.startsWith('/') || /^[A-Za-z]:[\\/]/.test(dir)) return dir
   const bucket = createParams.value.obs_bucket
   if (!bucket) return dir
   return `${bucket.replace(/\/$/, '')}/${dir.replace(/^\//, '')}`

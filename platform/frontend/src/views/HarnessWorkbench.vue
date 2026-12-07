@@ -175,7 +175,7 @@
             <div class="history-left">
               <span class="history-dot" :class="{ on: v.status === 'published' }"></span>
               <div>
-                <div class="history-version">v{{ v.version }}</div>
+                <div class="history-version">v{{ v.version }} <span class="history-id">#{{ v.id }}</span></div>
                 <div class="history-time">{{ formatTime(v.created_at) }} · {{ v.created_by || '—' }}</div>
               </div>
             </div>
@@ -856,6 +856,7 @@ onMounted(async () => {
 .history-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--border-color); flex-shrink: 0; }
 .history-dot.on { background: #22c55e; }
 .history-version { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.history-id { font-weight: 400; font-size: 12px; color: var(--text-muted); margin-left: 4px; }
 .history-time { font-size: 11px; color: var(--text-muted); }
 
 .empty-hint { color: var(--text-muted); font-size: 13px; text-align: center; padding: 20px 0; }

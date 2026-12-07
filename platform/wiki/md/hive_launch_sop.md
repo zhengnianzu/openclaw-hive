@@ -1,128 +1,67 @@
 ---
-title: Hive 启动检验清单
-category: 平台使用
-tags:
-- 新手
-is_pinned: false
-sort_order: 100
-author: admin
-updated_by: admin
-created_at: '2026-12-01T17:30:13.264941'
-updated_at: '2026-12-01T17:30:44.177933'
+name: task-validate
+description: Hive 批跑启动前门禁：平台上**所有实例**在启动时先校验、通过后才运行 hive.py——权威实现为 scripts/prestart_gate.py（可直接覆盖 openclaw-hive 的 platform/api/services/prestart_gate.py，单一代码源；同一文件支持独立 CLI 模式对任意实例手工校验，结果写实例 main.log）。另附本地离线门禁 validate_tasks.py（提交前材料包预检）。当用户要求「校验实例 / 排查启动失败 / 部署启动门禁」时使用。
 ---
 
-# Hive 启动检验清单
+# Hive 批跑 · 三 task 校验（启动前门禁）
 
-> **适用范围**：OpenClaw Hive 平台在**启动实例之前**，对材料包（`task.json` 等）与运行配置（模型、工具、路径、TTL、沙箱）做的一轮门禁检查。
-> **目标**：任何一条 gate 不通过就不允许启动，避免实例起来后才在沙箱里报错，浪费资源与排队时间。
-> **依据**：`hive_launch_sop.md`（校验清单）。
-> **输入数据源约定**：`task.json`、`user_proxy_model.json`、`config.yaml` 为材料包/平台中的物理文件；`agent_model_config` 与 `obs_path` 为**内存字典**，均从 `platform.db` 的 `task_instances.create_params`（JSON）读取（字段映射见 1.5）。
-
-***
-
-## 一、前置准备
-
-### 1.1 确认四个输入源
-
-| 输入                         | 来源                                                                 | 读取方式                                   | 是否抽样           |
-| -------------------------- | ------------------------------------------------------------------ | -------------------------------------- | -------------- |
-| `task.json`                | OBS：`obs://{bucket_name}/{用户Config目录}/`                            | `obsutil cat` + `json.loads`           | **抽样**（默认 1 个） |
-| `agent_model_config`（内存字典） | SQLite：`platform.db` → 表 `task_instances` 字段 `create_params`（JSON） | `load_agent_model_config(instance_id)` | 全量             |
-| `obs_path`（内存字典）           | 同上                                                                 | `load_obs_path(instance_id)`           | 全量             |
-| `user_proxy_model.json`    | 平台固定文件 `configs/user_proxy_model.json`                             | 直接读文件                                  | 全量             |
-| `config.yaml`              | 平台配置（含 `s3.bucket_name`、`sandbox.env`、`resources`）                 | 直接读文件                                  | 全量             |
-
-样例见 `demo_files/`。
-
-### 1.2 解析桶名
-
-`obs_bucket` 统一写作 `obs://{bucket_name}/`，`bucket_name` 取自 `config.yaml` 的 `s3.bucket_name`。
-
-### 1.3 确定抽样数量
-
-| 项  | 取值                               |
-| -- | -------------------------------- |
-| 默认 | 前 **1** 个 `task.json`（同批由同一模板生成） |
-| 全量 | `TASK_CONFIG_SAMPLE_SIZE=0`      |
-| 指定 | `TASK_CONFIG_SAMPLE_SIZE=N`      |
-
-抽样策略只作用于 `task.json`；其余三个文件每次都全量校验。
-
-### 1.4 统一输出格式
-
-每条结果固定为：
-
-```json
-{"id": "T02.1", "category": "Agent 配置(agents)", "status": "pass|warn|fail|skip", "detail": "..."}
-```
-
-`skip` 表示上游条件不成立（例如未启用 Windows 沙箱），不计入失败。
-
-### 1.5 内存字典字段映射
-
-两个内存字典均由 `platform.db` 的 `task_instances.create_params`（JSON 字符串）读取、按下表改名后返回。
-
-**`agent_model_config`** —— 主 Agent 模型与 harness 信息：
-
-| 字典字段                     | SQLite 字段路径                            | 说明                       |
-| ------------------------ | -------------------------------------- | ------------------------ |
-| `harness_type`           | `create_params.harness_type`           | 字符串                      |
-| `base_url`               | `create_params.model_base_url`         | 字符串                      |
-| `api_key`                | `create_params.model_api_key`          | 字符串                      |
-| `model`                  | `create_params.model_id`               | 字符串                      |
-| `harness_config_version` | `create_params.harness_config_version` | 「Harness 配置」所选版本，R03 判定用 |
-
-**`obs_path`** —— OBS 路径（对应前端「OBS 配置」表单的落库值，均为桶内相对路径）：
-
-| 字典字段                         | SQLite 字段路径                      | 对应表单项       | 样例值                                  |
-| ---------------------------- | -------------------------------- | ----------- | ------------------------------------ |
-| `skill_download_path`        | `create_params.skill_dir`        | 技能目录        | `zengxiang/test_cases/test_skills`   |
-| `agents_download_path`       | `create_params.agent_dir`        | Agent目录     | `zengxiang/test_cases/test_agents`   |
-| `user_config_download_path`  | `create_params.user_config_dir`  | 用户Config目录  | `zengxiang/test/261130`              |
-| `user_profile_download_path` | `create_params.user_profile_dir` | 用户Profile目录 | `zengxiang/test_cases/test_profiles` |
-| `traj_save_path`             | `create_params.traj_save_path`   | 轨迹保存路径      | `taichu_trajs/traj_admin2611261520`  |
-
-读取实现：
-
-```python
-import json, sqlite3
-
-def _load_create_params(instance_id: str, db_path: str) -> dict:
-    row = sqlite3.connect(db_path).execute(
-        "SELECT create_params FROM task_instances WHERE id = ?", (instance_id,)
-    ).fetchone()
-    if not row or not row[0]:
-        raise ValueError(f"task_instances.create_params not found for id={instance_id}")
-    return json.loads(row[0])
+> 平台：`http://115.120.48.151:8087/`；OBS 桶：`obs://s3-asset-b-hd-cce-aifm-nlp-exp/`。
+> **应用场景**：不是创建任务时的同步校验，而是**实例启动链路的强制门禁**——平台上所有实例（不区分创建者、不区分任务类型）在「启动」时先过门禁、通过后才运行 `hive.py`；权威实现即本 skill 的 `scripts/prestart_gate.py`，直接覆盖平台同名文件即完成部署。
+> 校验脚本：`scripts/prestart_gate.py`（启动门禁权威实现，双模式——平台模式强制门禁、独立模式对任意实例手工校验）、`scripts/validate_tasks.py`（提交前的本地材料包离线门禁）。
+> 数据根为本 skill 目录的**上级目录**（用例目录，含 `待处理任务.xlsx`、`测试数据.rar`、`skills_library/`（技能库）、`task_configs/`、`test_profiles/`）。
 
 
-def load_agent_model_config(instance_id: str, db_path: str = "platform.db") -> dict:
-    p = _load_create_params(instance_id, db_path)
-    return {
-        "harness_type":           p.get("harness_type", ""),
-        "base_url":               p.get("model_base_url", ""),
-        "api_key":                p.get("model_api_key", ""),
-        "model":                  p.get("model_id", ""),
-        "harness_config_version": p.get("harness_config_version", ""),
-    }
+## 0. 目标与执行分工
 
+> 目标：任何一条 gate 不通过就不允许启动，避免实例起来后才在沙箱里报错，浪费资源与排队时间。
+> 提交前的本地离线校验由 `scripts/validate_tasks.py` 执行（见第 7 节）；实例校验与启动强制门禁由 `scripts/prestart_gate.py` 执行（R 类需实例 config.yaml / 平台 DB / 网络探测）。
 
-def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
-    p = _load_create_params(instance_id, db_path)
-    return {
-        "skill_download_path":       p.get("skill_dir", ""),
-        "agents_download_path":      p.get("agent_dir", ""),
-        "user_config_download_path": p.get("user_config_dir", ""),
-        "user_profile_download_path": p.get("user_profile_dir", ""),
-        "traj_save_path":            p.get("traj_save_path", ""),
-    }
-```
+### 1. 输入源
 
-后续步骤的 `agent_model_config` 与 `obs_path` 均指上述字典。
+| 输入 | 来源 | 读取方式 | 是否抽样 |
+|---|---|---|---|
+| `task.json` | OBS：`obs://{bucket_name}/{用户Config目录}/`（本地同 `task_configs/`） | `obsutil cat` + `json.loads` | **抽样**（默认 1 个） |
+| `create_params` | 平台 API：`GET /api/instances/{id}/create-params` | JSON | 全量 |
+| `user_proxy_model.json` | 平台固定文件 `configs/user_proxy_model.json` | 直接读文件 | 全量 |
+| `config.yaml` | 平台配置（含 `s3.bucket_name`、`sandbox.env`、`resources`） | 直接读文件 | 全量 |
 
-***
+**抽样策略**（只作用于 `task.json`）：默认前 **1** 个（同批由同一模板生成）；`TASK_CONFIG_SAMPLE_SIZE=0` 全量；`=N` 抽前 N 个。
 
-## 二、执行顺序
+**统一输出格式**：`{"id": "R02.1", "category": "serper工具校验", "status": "pass|warn|fail|skip", "detail": "..."}`；`skip` 表示上游条件不成立，不计入失败。
+
+**校验点细化类别**（校验输出与日志的 `category` 字段统一取细化名称，与 `scripts/` 实现同步）：
+
+| 校验点 | 细化类别 |
+|---|---|
+| T0.1 / T0.2 | 任务存在性(Config目录) / 任务存在性(JSON解析) |
+| T01.1 / T01.2 / T01.3 | 字段校验(system) / 字段校验(通信参数) / 字段校验(容器类型) |
+| T02.1 / T02.2 / T02.3 / T02.4 / T02.5 / T02.6 | Agent配置(agent_dir) / Agent配置(md文件) / Agent配置(skill_dir) / Agent配置(skill存在性) / Agent配置(name唯一) / Agent配置(model为空) |
+| T03.1 / T03.2 | queries配置(agent声明) / queries配置(三要素) |
+| T04.1 / T04.2 | Simulator配置(轮次上限) / Simulator配置(固定路径) |
+| T05.1–T05.5 | Evaluator(评估agent) / Evaluator(必需字段) / Evaluator(rubrics) / Evaluator(rubrics_ref) / Evaluator(scoring_ref) |
+| T06.1 / T06.2 / T06.3 / T06.4 | user_dir路径(首段) / user_dir路径(画像JSON) / user_dir路径(MAP JSON) / user_dir路径(数据盘) |
+| R01.1 / R01.2 / R01.3 / R01.4 / R01.5 | 主Agent模型校验 / user_simulator模型校验 / evaluator键校验 / provider字段校验(user_simulator) / provider字段校验(evaluator) |
+| R02.1 / R02.2 | serper工具校验 / image-reading工具校验 |
+| R03.1 | harness版本校验 |
+| R04.1 / R04.2 | 路径校验(桶前缀) / 路径校验(skill路径形态) |
+| R05.1 / R05.2 | TTL(max_ttl) / TTL(lease_ttl) |
+| R06.1 / R06.2 | Windows沙箱(资源) / Windows沙箱(env变量) |
+| 附加 MAP | 数据盘映射 |
+
+**`create_params` 字段映射**（构成 `agent_model_config` / `obs_path` 两个内存字典）：
+
+| 字典字段 | create_params 字段 | 说明 |
+|---|---|---|
+| `harness_type` | `harness_type` | 实例 harness |
+| `base_url` / `api_key` / `model` | `model_base_url` / `model_api_key` / `model_id` | 主 Agent 模型 |
+| `harness_config_version` | `harness_config_version` | R03 判定用 |
+| `skill_download_path` | `skill_dir` | 技能目录 |
+| `agents_download_path` | `agent_dir` | Agent 目录 |
+| `user_config_download_path` | `user_config_dir` | 用户Config目录 |
+| `user_profile_download_path` | `user_profile_dir` | 用户Profile目录 |
+| `traj_save_path` | `traj_save_path` | 轨迹保存路径 |
+
+### 2. 执行顺序
 
 ```text
 ① 前置：任务存在性        T0
@@ -133,11 +72,7 @@ def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
 
 建议**全量扫描后统一汇总**，而不是遇错即停——一次把问题报全，避免反复提交。
 
-***
-
-## 三、第一阶段：前置检验(任务存在性 T0)
-
-### 步骤 1 · T0 任务存在性
+### 3. 前置检验（任务存在性 T0）
 
 **规则描述**
 
@@ -147,18 +82,16 @@ def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
 
 **具体校验点**
 
-| 校验点  | 规则                                                        | 失败消息                     | 类型   |
-| ---- | --------------------------------------------------------- | ------------------------ | ---- |
-| T0.1 | 「用户Config目录」（`obs_path.user_config_download_path`）指向的目录为空 | `OBS 上未找到 {path}`        | gate |
-| T0.2 | 该 `task.json` 可解析为 JSON                                   | `{path} 不是合法 JSON：{err}` | gate |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| T0.1 | 「用户Config目录」（`obs_path.user_config_download_path`）指向的目录为空 | `OBS 上未找到 {path}` | gate |
+| T0.2 | 该 `task.json` 可解析为 JSON | `{path} 不是合法 JSON：{err}` | gate |
 
 **不通过时**：直接停止，先修正 OBS 路径或文件内容，不要继续后续步骤。
 
-***
+### 4. 任务 TASK 校验（T01–T06）
 
-## 四、第二阶段：任务 TASK 校验（T01–T06）
-
-### 步骤 2 · T01 字段校验
+#### 步骤 2 · T01 字段校验
 
 **规则描述**
 
@@ -175,7 +108,7 @@ def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
    ```jsonc
    "harness_type": "openclaw",
    "gateway_ws_url": "ws://127.0.0.1:18789/gateway",
-   "gateway_timeout": 7200
+   "gateway_timeout": 14400
    ```
 
 3. 顶层输入容器：`input_dir`（对象）、`agents`（数组）、`queries`（数组）。
@@ -184,13 +117,13 @@ def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
 
 **具体校验点**
 
-| 校验点   | 规则                                                           | 失败消息                            | 类型   |
-| ----- | ------------------------------------------------------------ | ------------------------------- | ---- |
-| T01.1 | `system` 是 dict 且含 `platform` 字段                             | `{src} system 必须是对象且含 platform` | gate |
-| T01.2 | 顶层 `harness_type` / `gateway_ws_url` / `gateway_timeout` 均存在 | `{src} 缺少 {field}`              | gate |
-| T01.3 | `input_dir` 是 dict；`agents`、`queries` 是 list                 | `{src} {field} 必须是 {type}`      | gate |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| T01.1 | `system` 是 dict 且含 `platform` 字段 | `{src} system 必须是对象且含 platform` | gate |
+| T01.2 | 顶层 `harness_type` / `gateway_ws_url` / `gateway_timeout` 均存在 | `{src} 缺少 {field}` | gate |
+| T01.3 | `input_dir` 是 dict；`agents`、`queries` 是 list | `{src} {field} 必须是 {type}` | gate |
 
-### 步骤 4 · T02 Agent 配置
+#### 步骤 4 · T02 Agent 配置
 
 **规则描述**
 
@@ -207,16 +140,16 @@ def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
 
 **具体校验点**
 
-| 校验点   | 规则                                                                 | 失败消息                                                                      | 类型          |
-| ----- | ------------------------------------------------------------------ | ------------------------------------------------------------------------- | ----------- |
-| T02.1 | `agents[].config` 非空 → `input_dir.agent_dir` 为非空字符串                | `{src} agents[{i}] 引用 md，但 agent_dir={val!r} 缺失`                          | gate        |
-| T02.2 | `agents[].config` 列举的md文件在 `obs_path.agents_download_path/` 下存在    | `{src} agents[{i}] 引用 md，但 {file} 不存在于 obs_path.agents_download_path/`    | gate        |
-| T02.3 | `agents[].skills` 非空 → `input_dir.skill_dir` 为非空字符串                | `{src} agents[{i}] 引用 skill，但 skill_dir={val!r} 缺失`                       | gate        |
-| T02.4 | `agents[].skills` 列举的skill文件夹在 `obs_path.skill_download_path/` 下存在 | `{src} agents[{i}] 引用 skill，但 {skill} 不存在于 obs_path.skill_download_path/` | gate        |
-| T02.5 | `agents[].name` 存在、非空且全局唯一                                         | `{src} agents[{i}].name={val!r} 为空，或与其他 agent 重复`                         | gate        |
-| T02.6 | `agents[].model` 必须缺失或为空                                           | `{src} agents[{i}].model={val!r} 应为空`                                     | **warning** |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| T02.1 | `agents[].config` 非空 → `input_dir.agent_dir` 为非空字符串 | `{src} agents[{i}] 引用 md，但 agent_dir={val!r} 缺失` | gate |
+| T02.2 | `agents[].config` 列举的md文件在 `obs_path.agents_download_path/` 下存在 | `{src} agents[{i}] 引用 md，但 {file} 不存在于 obs_path.agents_download_path/` | gate |
+| T02.3 | `agents[].skills` 非空 → `input_dir.skill_dir` 为非空字符串 | `{src} agents[{i}] 引用 skill，但 skill_dir={val!r} 缺失` | gate |
+| T02.4 | `agents[].skills` 列举的skill文件夹在 `obs_path.skill_download_path/` 下存在 | `{src} agents[{i}]：{skill} 不存在于 obs_path.skill_download_path/` | gate |
+| T02.5 | `agents[].name` 存在、非空且全局唯一 | `{src} agents[{i}].name={val!r} 为空，或与其他 agent 重复` | gate |
+| T02.6 | `agents[].model` 必须缺失或为空 | `{src} agents[{i}].model={val!r} 应为空` | **warning** |
 
-### 步骤 5 · T03 queries 配置
+#### 步骤 5 · T03 queries 配置
 
 **规则描述**
 
@@ -229,12 +162,12 @@ def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
 
 **具体校验点**
 
-| 校验点   | 规则                                                           | 失败消息                                                  | 类型   |
-| ----- | ------------------------------------------------------------ | ----------------------------------------------------- | ---- |
-| T03.1 | `queries[].agent_name` ∈ `agents[].name`                     | `{src} queries[{i}].agent_name={val!r} 未在 agents 中声明` | gate |
-| T03.2 | `queries[].agent_name` / `session_name` / `text` 三个字段必须存在且非空 | `{src} queries[{i}] 缺少 {field} 或值为空`                  | gate |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| T03.1 | `queries[].agent_name` ∈ `agents[].name` | `{src} queries[{i}].agent_name={val!r} 未在 agents 中声明` | gate |
+| T03.2 | `queries[].agent_name` / `session_name` / `text` 三个字段必须存在且非空 | `{src} queries[{i}] 缺少 {field} 或值为空` | gate |
 
-### 步骤 6 · T04 Simulator 配置
+#### 步骤 6 · T04 Simulator 配置
 
 **规则描述**
 
@@ -249,12 +182,12 @@ def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
 
 **具体校验点**
 
-| 校验点   | 规则                                                         | 失败消息                                                                  | 类型   |
-| ----- | ---------------------------------------------------------- | --------------------------------------------------------------------- | ---- |
-| T04.1 | 任一 `queries[].use_simulator=true` → 顶层 `user_max_turn > 1` | `{src} 启用 simulator，user_max_turn={val} 必须 >1`                        | gate |
-| T04.2 | `simulator_config == "configs/user_proxy_model.json"`      | `{src} simulator_config={val!r}，固定路径应为 configs/user_proxy_model.json` | gate |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| T04.1 | 任一 `queries[].use_simulator=true` → 顶层 `user_max_turn > 1` | `{src} 启用 simulator，user_max_turn={val} 必须 >1` | gate |
+| T04.2 | `simulator_config == "configs/user_proxy_model.json"` | `{src} simulator_config={val!r}，固定路径应为 configs/user_proxy_model.json` | gate |
 
-### 步骤 7 · T05 Evaluator 检测
+#### 步骤 7 · T05 Evaluator 检测
 
 **规则描述**
 
@@ -262,37 +195,38 @@ def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
 
 若需在 query 执行过程中加入 evaluator，须在 `queries[i]` 中定义 `evaluate` 对象（`evaluate` 缺失时整条规则 skip）。各字段独立约定如下：
 
-* **`agent_name`**：指定评估 agent，须在 `agents` 中声明定义。
-* **`session_name`**：评估会话标识，用于区分评估轨迹与执行轨迹。
-* **`eval_step`**：评估频率，每 N 轮对话触发一次评估，仅投喂最近 N 轮窗口。
-* **`to_simulator`**：布尔开关，决定评估结论是否回灌至 `user_simulator` 以引导后续追问。
-* **`rubrics`**：内联评分项数组，与 `rubrics_ref` 二选一。每条 rubric 为一个对象，包含以下字段：
-  * `id`：rubric 唯一标识（如 `C_DEV_0001`、`G1`），供 `scoring.bucket_map` 引用；
-  * `when`：触发时机，取值 `gate` / `per_turn` / `final`，仅 `gate` 参与一票否决，其余均为参与加权的评分项；
-  * `evaluator`：判定方式，取值 `llm_judge`（模型判定）/ `oracle_cmp`（与 ground-truth 精确比对）/ `program`（程序化判定）；
-  * `text`：rubric 自然语言描述，说明判什么；
-  * `formula`（可选）：半形式化判据（伪代码 DSL，非可执行代码），供 evaluator 依据语义精确比对；
-  * `gt_ref`（可选）：oracle 中对应 ground-truth 字段的引用路径，供 `oracle_cmp` 比对。
-* **`rubrics_ref`**：外部 JSON-Pointer 引用，形如 `<文件名>#/<指针>`，与 `rubrics` 二选一。引用文件存于 `obs_bucket/{user_profile_download_path}/{input_dir.user_dir.path}/` 下，指针所指向的内容须为合法 rubric 数组（结构同上），解引用后注入运行时。
-* **`scoring_ref`**：评分块的 JSON-Pointer 引用，形如 `<文件名>#/<指针>`，可为空。解引用后得到 `scoring` 对象，包含：
-  * `gate_zero`：布尔，任一 gate 项失败时总分是否归零；
-  * `weights`：各评分维度的权重映射（如 `correctness: 0.6`、`provenance: 0.2`、`process: 0.2`）；
-  * `bucket_map`：rubric id 到评分维度的分桶映射（如 `correctness: ["C_DEV_0001", ...]`）。
-* **`oracle_ref`**：Ground Truth 文件的相对路径，可为空。该文件承载 `oracle_cmp` / `program` 类 rubric 比对所需的真值数据，`gt_ref` 指向其中的具体字段；未配置 oracle 时应避免定义 `oracle_cmp` 类 rubric。
+- **`agent_name`**：指定评估 agent，须在 `agents` 中声明定义。
+- **`session_name`**：评估会话标识，用于区分评估轨迹与执行轨迹。
+- **`eval_step`**：评估频率，每 N 轮对话触发一次评估，仅投喂最近 N 轮窗口。
+- **`to_simulator`**：布尔开关，决定评估结论是否回灌至 `user_simulator` 以引导后续追问。
+- **`rubrics`**：内联评分项数组，与 `rubrics_ref` 二选一。每条 rubric 为一个对象，包含以下字段：
+  - `id`：rubric 唯一标识（如 `C_DEV_0001`、`G1`），供 `scoring.bucket_map` 引用；
+  - `when`：触发时机，取值 `gate` / `per_turn` / `final`，仅 `gate` 参与一票否决，其余均为参与加权的评分项；
+  - `evaluator`：判定方式，取值 `llm_judge`（模型判定）/ `oracle_cmp`（与 ground-truth 精确比对）/ `program`（程序化判定）；
+  - `text`：rubric 自然语言描述，说明判什么；
+  - `formula`（可选）：半形式化判据（伪代码 DSL，非可执行代码），供 evaluator 依据语义精确比对；
+  - `gt_ref`（可选）：oracle 中对应 ground-truth 字段的引用路径，供 `oracle_cmp` 比对。
+- **`rubrics_ref`**：外部 JSON-Pointer 引用，形如 `<文件名>#/<指针>`，与 `rubrics` 二选一。引用文件存于 `obs_bucket/{user_profile_download_path}/{input_dir.user_dir.path}/` 下，指针所指向的内容须为合法 rubric 数组（结构同上），解引用后注入运行时。
+- **`scoring_ref`**：评分块的 JSON-Pointer 引用，形如 `<文件名>#/<指针>`，可为空。解引用后得到 `scoring` 对象，包含：
+  - `gate_zero`：布尔，任一 gate 项失败时总分是否归零；
+  - `weights`：各评分维度的权重映射（如 `correctness: 0.6`、`provenance: 0.2`、`process: 0.2`）；
+  - `bucket_map`：rubric id 到评分维度的分桶映射（如 `correctness: ["C_DEV_0001", ...]`）。
+- **单文件约定**：`rubrics_ref` 与 `scoring_ref` 可同时指向同一文件（脚本缺省即此形态）——`simple_eval_rubrics.json` 内定义 `rubrics` 与 `scoring` 两个顶层键，分别以 `#/rubrics`、`#/scoring` 指针解引用。
+- **`oracle_ref`**：Ground Truth 文件的相对路径，可为空。该文件承载 `oracle_cmp` / `program` 类 rubric 比对所需的真值数据，`gt_ref` 指向其中的具体字段；未配置 oracle 时应避免定义 `oracle_cmp` 类 rubric。
 
 **输入**：`task.json`；`obs_path`（`user_profile_download_path`）；`rubrics_ref` / `scoring_ref` 引用的 OBS 文件。
 
 **具体校验点**
 
-| 校验点   | 规则                                                                                              | 失败消息                                                     | 类型   |
-| ----- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------- | ---- |
-| T05.1 | `evaluate.agent_name` 出现在 `agents[].name`                                                       | `{src} evaluate.agent_name={val!r} 未在 agents 中声明`        | gate |
-| T05.2 | `agent_name` / `session_name` / `eval_step` / `to_simulator` 四个字段必须存在且非空                        | `{src} evaluate 缺少必需字段 {field}`                          | gate |
-| T05.3 | `rubrics` 或 `rubrics_ref` 至少一个存在且值非空                                                            | `{src} evaluate 缺少 rubrics / rubrics_ref`                | gate |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| T05.1 | `evaluate.agent_name` 出现在 `agents[].name` | `{src} evaluate.agent_name={val!r} 未在 agents 中声明` | gate |
+| T05.2 | `agent_name` / `session_name` / `eval_step` / `to_simulator` 四个字段必须存在且非空 | `{src} evaluate 缺少必需字段 {field}` | gate |
+| T05.3 | `rubrics` 或 `rubrics_ref` 至少一个存在且值非空 | `{src} evaluate 缺少 rubrics / rubrics_ref` | gate |
 | T05.4 | `rubrics_ref` 引用的文件存在于 `{bucket}/{user_profile_download_path}/{user_dir.path}/`，且顶层包含 `rubrics` | `{src} rubrics_ref 引用的 {path} 在 OBS 上不存在，或缺失 rubrics 字段` | gate |
 | T05.5 | `scoring_ref` 引用的文件存在于 `{bucket}/{user_profile_download_path}/{user_dir.path}/`，且顶层包含 `scoring` | `{src} scoring_ref 引用的 {path} 在 OBS 上不存在，或缺失 scoring 字段` | gate |
 
-### 步骤 8 · T06 user_dir 路径校验
+#### 步骤 8 · T06 user_dir 路径校验
 
 **规则描述**
 
@@ -300,10 +234,10 @@ def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
 
 1. `path`：资料根目录在桶内的相对位置，形如 `environments/task-00000`，首段为分类目录；与 `user_profile_download_path` 共同决定实际 OBS 地址 `obs_bucket/{user_profile_download_path}/{user_dir.path}/`。
 2. `profile_file`：用户画像文件名，须存在于 `path` 下，且为合法 JSON。文件内容为模拟用户的结构化人设，按主题分块组织，常见块包括：
-   * **基本信息**（对象）：姓名、性别、年龄、职业、所在地、家庭情况、收入水平等静态属性；
-   * **生活喜好 / 学习工作喜好**（数组）：以第一人称描述的行为习惯与偏好，塑造回复的语气与选择倾向；
-   * **常用电脑工具 / 常用网站**（数组）：用户熟悉的工具与信息渠道，影响其对 agent 产出形式的预期（如偏好 PPT、Excel）；
-   * **理财情况**等业务领域块（对象/数组）：按任务领域定制，如金融类任务定义风险偏好、投资经验、理财目标。
+   - **基本信息**（对象）：姓名、性别、年龄、职业、所在地、家庭情况、收入水平等静态属性；
+   - **生活喜好 / 学习工作喜好**（数组）：以第一人称描述的行为习惯与偏好，塑造回复的语气与选择倾向；
+   - **常用电脑工具 / 常用网站**（数组）：用户熟悉的工具与信息渠道，影响其对 agent 产出形式的预期（如偏好 PPT、Excel）；
+   - **理财情况**等业务领域块（对象/数组）：按任务领域定制，如金融类任务定义风险偏好、投资经验、理财目标。
 3. `map_file`：映射文件名，须存在于 `path` 下，且为合法 JSON。文件内容为「源相对路径 → 沙箱目标路径」的键值对集合：key 是数据盘子目录下文件（或目录）相对于 `path` 的相对路径，value 是其在沙箱的目标位置，`~` 前缀由运行时解析为执行 agent 的 workspace 根目录。装配阶段逐条读取该映射，将数据盘文件复制到 agent workspace 的对应位置，使 agent 在任务开始时即可访问这些文件。
 4. **依赖约束**：`path` 下的同名子目录承载数据盘文件；若该子目录不存在，视为任务无数据盘输入，此时 `map_file` 须为空。
 
@@ -311,20 +245,18 @@ def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
 
 **具体校验点**
 
-| 校验点   | 规则                                                                                              | 失败消息                                                                     | 类型   |
-| ----- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ---- |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
 | T06.1 | `input_dir.user_dir.path` 的首段（如 `environments`）存在于 `obs_bucket/{user_profile_download_path}/` 下 | `user_profile_download_path={cur!r} 的子目录中未找到 user_dir.path 的首段 {head!r}` | gate |
-| T06.2 | `profile_file` 配置时，`{profile_obs}/{profile_file}` 存在且可解析为 JSON                                  | `{path} 不存在或不是合法 JSON`                                                   | gate |
-| T06.3 | `map_file` 配置时，对应文件可解析为 JSON                                                                    | `{path} 不是合法 JSON`                                                       | gate |
-| T06.4 | 若 `{profile_obs}/{profile_obs.stem}` 目录不存在，则 `map_file` 必须为空                                    | `未找到源文档目录 {dir}，但 map_file={val!r} 非空`                                   | gate |
+| T06.2 | `profile_file` 配置时，`{profile_obs}/{profile_file}` 存在且可解析为 JSON | `{path} 不存在或不是合法 JSON` | gate |
+| T06.3 | `map_file` 配置时，对应文件可解析为 JSON | `{path} 不是合法 JSON` | gate |
+| T06.4 | 若 `{profile_obs}/{profile_obs.stem}` 目录不存在，则 `map_file` 必须为空 | `未找到源文档目录 {dir}，但 map_file={val!r} 非空` | gate |
 
 > 到这里，一个完整合格的 `task.json` 才算定义完成。
 
-***
+### 5. 运行配置校验（R01–R06）
 
-## 五、第三阶段：运行配置校验（R01–R06）
-
-### 步骤 9 · R01 模型校验
+#### 步骤 9 · R01 模型校验
 
 **规则描述**
 
@@ -332,7 +264,7 @@ def load_obs_path(instance_id: str, db_path: str = "platform.db") -> dict:
 
 1. **配置存在性**：若 `use_simulator=true`，则 `user_simulator` 须为 `user_proxy_model.json` 的一个 key；若 `queries[i].evaluate` 存在，则 `evaluate.agent_name` 亦须为 `user_proxy_model.json` 的一个 key。
 2. **模型可用性**：对主 Agent、`user_simulator`、evaluator 各执行一次**探测命令**，验证是否可用。
-3. **结构约束**：`user_simulator` 条目不得出现 `provider` 字段。
+3. **结构约束**：`user_simulator` 条目不得出现 `provider` 字段；**evaluator 条目必须包含非空 `provider` 字段**（无默认值：提交经 `--evaluator-provider` 提供或继承最近实例的 evaluator provider，两者皆无时脚本中止并显式提示需提供的参数；平台约定取值 `local-evaluator`）。
 
 **输入**：`agent_model_config`；`user_proxy_model.json`；`task.json`。
 
@@ -355,21 +287,22 @@ curl -sS --max-time 3 -X POST "${BASE_URL}/v1/messages" \
 
 **具体校验点**
 
-| 校验点   | 规则                                                                                         | 失败消息                                                                   | 类型   |
-| ----- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------- | ---- |
-| R01.1 | 主 Agent 读 `agent_model_config` 的 `base_url` / `api_key` / `model`（可选 `api`），实打一次返回 200     | `主 Agent 模型探测失败：{url} HTTP {code} / {err}`                             | gate |
-| R01.2 | `use_simulator=true` 时，`user_simulator` 是 `user_proxy_model.json` 的 key，且实打一次返回 200        | `user_simulator 未在 user_proxy_model.json 中定义，或探测失败：{err}`              | gate |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| R01.1 | 主 Agent 读 `agent_model_config` 的 `base_url` / `api_key` / `model`（可选 `api`），实打一次返回 200 | `主 Agent 模型探测失败：{url} HTTP {code} / {err}` | gate |
+| R01.2 | `use_simulator=true` 时，`user_simulator` 是 `user_proxy_model.json` 的 key，且实打一次返回 200 | `user_simulator 未在 user_proxy_model.json 中定义，或探测失败：{err}` | gate |
 | R01.3 | `queries[].evaluate` 存在时，`evaluate.agent_name` 是 `user_proxy_model.json` 的 key，且实打一次返回 200 | `evaluate.agent_name={val!r} 未在 user_proxy_model.json 中定义，或探测失败：{err}` | gate |
-| R01.4 | `user_simulator` 条目不能出现 `provider` 字段                                                      | `user_simulator 不应包含 provider 字段（实际 {val!r}）`                          | gate |
+| R01.4 | `user_simulator` 条目不能出现 `provider` 字段 | `user_simulator 不应包含 provider 字段（实际 {val!r}）` | gate |
+| R01.5 | `queries[].evaluate` 存在时，`user_proxy_model.json` 的 evaluator 条目必须包含**非空 `provider` 字段**（平台约定取值 `local-evaluator`；提交侧由 `--evaluator-provider` 提供或继承最近实例，无来源时中止并显式提示） | `evaluator 条目缺少非空 provider 字段: {names}（提交时需 --evaluator-provider，平台约定取值 local-evaluator）` | gate |
 
-### 步骤 10 · R02 工具校验
+#### 步骤 10 · R02 工具校验
 
 **规则描述**
 
 工具是 agent 在沙箱内执行任务所依赖的外部能力，凭证由平台经 `config.yaml` 的 `sandbox.env` 注入。本步骤同时校验凭证的存在性与可用性。
 
 1. **serper 工具**：`SERPER_API_URL` 与 `SERPER_API_KEY` 均须定义且可连通。
-2. **image-reading 工具**：`IMAGE_READING=on` 时，`VL_API_URL`、`VL_API_KEY`、`VL_MODEL_ID` 均须定义且可连通；不使用时应显式置 `off`。
+2. **image-reading 工具**：仅 `IMAGE_READING=on` 时校验——`VL_API_URL`、`VL_API_KEY`、`VL_MODEL_ID` 均须定义且可连通（凭证缺失/探测失败的报错附「显式置 `off`」指引）；**显式 `off` 记 skip（无 VL 可校验）；未显式配置记 pass（平台默认即 `off`）**。
 
 **输入**：`config.yaml`（`sandbox.env`）。
 
@@ -389,12 +322,12 @@ curl -sS --max-time 3 -X POST "${VL_API_URL}/v1/chat/completions" \
 
 **具体校验点**
 
-| 校验点   | 规则                                                                                  | 失败消息                                       | 类型   |
-| ----- | ----------------------------------------------------------------------------------- | ------------------------------------------ | ---- |
-| R02.1 | `SERPER_API_URL` + `SERPER_API_KEY` 存在且可连通（200）                                     | `serper 不可用：{url} HTTP {code} / {err}`     | gate |
-| R02.2 | `IMAGE_READING=on` 时，`VL_API_URL` + `VL_API_KEY` + `VL_MODEL_ID` 存在且可连通；不用建议置 `off` | `IMAGE_READING=on 但 VL 变量缺失或不连通：{missing}` | gate |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| R02.1 | `SERPER_API_URL` + `SERPER_API_KEY` 存在且可连通（200） | `serper 不可用：{url} HTTP {code} / {err}` | gate |
+| R02.2 | 仅 `IMAGE_READING=on` 时校验 VL 三变量存在且可连通；显式 `off`=**skip**；未显式配置=**pass**（平台默认 off）；失败消息附置 `off` 指引 | `VL 探测失败: {err}；本实例不使用图片理解时应显式置 IMAGE_READING=off` | gate |
 
-### 步骤 11 · R03 harness 版本
+#### 步骤 11 · R03 harness 版本
 
 **规则描述**
 
@@ -402,15 +335,15 @@ harness 配置定义 agent 的运行时行为模板，涵盖工具集、系统�
 
 本规则为**提示类**而非阻断类：版本差异不构成启动阻断条件。判定依据为前端「Harness 配置」所选版本与平台该 harness 最新已发布版本的一致性，推荐使用最新已发布版本。
 
-**输入**：`agent_model_config`（`harness_config_version`）
+**输入**：`agent_model_config`（`harness_config_version`）。
 
 **具体校验点**
 
-| 校验点   | 规则                                                              | 失败消息                                     | 类型          |
-| ----- | --------------------------------------------------------------- | ---------------------------------------- | ----------- |
-| R03.1 | `agent_model_config.harness_config_version`等于该 harness 的最新已发布版本 | `当前 harness 版本 {cur}，最新版本 {latest}，建议升级` | **warning** |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| R03.1 | `agent_model_config.harness_config_version` 等于该 harness 的最新已发布版本 | `当前 harness 版本 {cur}，最新版本 {latest}，建议升级` | **warning** |
 
-### 步骤 12 · R04 路径校验
+#### 步骤 12 · R04 路径校验
 
 **规则描述**
 
@@ -422,30 +355,30 @@ harness 配置定义 agent 的运行时行为模板，涵盖工具集、系统�
 
 **具体校验点**
 
-| 校验点   | 规则                                                                                                                                                                      | 失败消息                                                                | 类型   |
-| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ---- |
-| R04.1 | 下列字段的非空值不得携带 `obs://` / `bucket_name` 前缀：`traj_save_path` / `skill_download_path` / `user_config_download_path` / `user_profile_download_path` / `agents_download_path` | `{field}={val!r} 不得携带 obs:// 或 bucket 前缀，应为桶内相对路径`                  | gate |
-| R04.2 | `skill_download_path` 若为绝对路径，必须是合法的 Linux `/...` 或 Windows 盘符路径（`C:\...`）                                                                                               | `skill_download_path={val!r} 既不是桶内相对路径，也不是合法的 Linux / Windows 绝对路径` | gate |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| R04.1 | 下列字段的非空值不得携带 `obs://` / `bucket_name` 前缀：`traj_save_path` / `skill_download_path` / `user_config_download_path` / `user_profile_download_path` / `agents_download_path` | `{field}={val!r} 不得携带 obs:// 或 bucket 前缀，应为桶内相对路径` | gate |
+| R04.2 | `skill_download_path` 若为绝对路径，必须是合法的 Linux `/...` 或 Windows 盘符路径（`C:\...`） | `skill_download_path={val!r} 既不是桶内相对路径，也不是合法的 Linux / Windows 绝对路径` | gate |
 
-### 步骤 13 · R05 高级配置(TTL)
+#### 步骤 13 · R05 高级配置(TTL)
 
 **规则描述**
 
 对于长程任务，须通过 TTL 设置控制任务执行的最长与最短周期：
 
-* `lease_ttl_seconds`（沙箱探活检测周期）：要求 ≥ 900s。
-* `max_ttl_seconds` / `max_ttl_second`（单次执行的最长存活时间）：要求 ≥ 1800s。
+- `lease_ttl_seconds`（沙箱探活检测周期）：要求 ≥ 900s。
+- `max_ttl_seconds` / `max_ttl_second`（单次执行的最长存活时间）：要求 ≥ 1800s。
 
 **输入**：`config.yaml (sandbox.x86_cpu / sandbox.windows)`。
 
 **具体校验点**
 
-| 校验点   | 规则                                                 | 失败消息                                    | 类型   |
-| ----- | -------------------------------------------------- | --------------------------------------- | ---- |
-| R05.1 | `max_ttl_second` 与 `max_ttl_seconds` 均为正整数且 ≥ 1800 | `{field}={val} 必须是正整数且 >=1800`          | gate |
-| R05.2 | `lease_ttl_seconds`（沙箱探活周期）为正整数且 ≥ 900             | `lease_ttl_seconds={val} 必须是正整数且 >=900` | gate |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| R05.1 | `max_ttl_second` 与 `max_ttl_seconds` 均为正整数且 ≥ 1800 | `{field}={val} 必须是正整数且 >=1800` | gate |
+| R05.2 | `lease_ttl_seconds`（沙箱探活周期）为正整数且 ≥ 900 | `lease_ttl_seconds={val} 必须是正整数且 >=900` | gate |
 
-### 步骤 14 · R06 沙箱校验(Windows)
+#### 步骤 14 · R06 沙箱校验(Windows)
 
 **规则描述**
 
@@ -459,25 +392,23 @@ Windows 沙箱运行于虚拟机，资源开销显著高于 Linux 容器，平�
 
 **具体校验点**
 
-| 校验点   | 规则                                                                                                                                   | 失败消息                                                           | 类型   |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- | ---- |
-| R06.1 | `resources.requests.cpu >= 16`、`requests.memory >= 32Gi`；`resources.limits` 不得低于 `requests`                                          | `windows 沙箱 {field}={actual!r} 低于下限 {expected!r}`              | gate |
+| 校验点 | 规则 | 失败消息 | 类型 |
+|---|---|---|---|
+| R06.1 | `resources.requests.cpu >= 16`、`requests.memory >= 32Gi`；`resources.limits` 不得低于 `requests` | `windows 沙箱 {field}={actual!r} 低于下限 {expected!r}` | gate |
 | R06.2 | `env` 必须包含以下 4 个**变量名**：`WIN11_LEGACY_API_SECRET` / `WIN11_GO_AGENT_VERSION` / `WIN11_GO_AGENT_BUILD_SHA` / `WIN11_GUEST_HTTP_PORTS` | `windows 沙箱 env 缺少变量 {missing}；请确认【高级配置】-【沙箱配置】开启了 windows 沙箱` | gate |
 
-***
+### 6. 汇总裁决
 
-## 六、汇总裁决
+#### 6.1 放行条件
 
-### 6.1 放行条件
-
-| 条件                | 结论                       |
-| ----------------- | ------------------------ |
-| 所有 gate = pass    | ✅ 允许启动                   |
-| 有 gate = fail     | ❌ 拒绝启动，必须修复后重跑           |
+| 条件 | 结论 |
+|---|---|
+| 所有 gate = pass | ✅ 允许启动 |
+| 有 gate = fail | ❌ 拒绝启动，必须修复后重跑 |
 | 无 fail，但有 warning | ✅ 允许启动，报告中列出 warning 供参考 |
-| 有 `skip`          | 不计失败；需在报告中注明跳过原因         |
+| 有 `skip` | 不计失败；需在报告中注明跳过原因 |
 
-### 6.2 跨多文件合并
+#### 6.2 跨多文件合并
 
 抽样多个 `task.json` 时，每条规则按最严结果合并：
 
@@ -486,3 +417,47 @@ Windows 沙箱运行于虚拟机，资源开销显著高于 Linux 容器，平�
 否则有 warn   → 该规则 warn
 否则          → pass
 ```
+
+### 7. 本地离线校验脚本
+
+```bash
+python3 -I scripts/validate_tasks.py [--task-dir task_configs] [--profile-dir test_profiles] [--sample N|0]
+```
+
+覆盖：T0.2（JSON 可解析）、T01–T04、**T05.1–T05.5**（T05.4/T05.5 为 rubrics_ref / scoring_ref 引用文件的本地口径，平台侧对 OBS 同一文件复核）、T06（本地材料包口径：`profile_dir` 即 `user_profile_download_path`，`user_dir.path` 相对它解析）、MAP key ↔ 数据盘文件一致性、`queries[].timeout` 与 `gateway_timeout` ≥ 14400。R01–R06 需实例侧输入（实例 config.yaml / 平台 DB / 网络探测），由 `scripts/prestart_gate.py` 独立模式执行（见附章；同一套代码即启动强制门禁，报错原样显示、逐点检测不中断，末尾打印全部校验点详情与汇总裁决）；`validate_tasks.py` 的本地门禁详情写入 `validate_tasks.log`。
+
+
+---
+
+## 附：启动前门禁 prestart_gate.py（权威实现）
+
+**单一代码源与部署方式**：本 skill 的 `scripts/prestart_gate.py` 就是平台启动门禁本身——部署/升级只需把它**直接覆盖**到 openclaw-hive 的 `platform/api/services/prestart_gate.py`，平台按 `api.services.prestart_gate` 导入，接口不变；
+
+**生效范围**：
+1. 平台上启动链路——`platform/api/routers/instances.py` 的 `_prepare_and_launch` 在准备完成（OBS 下载、配置落盘）后、拉起 `hive.py` 之前调用 `run_prestart_gate()`；
+2. 任一 gate fail → 实例置 `failed`并**直接停止**，不拉起沙箱、不占排队资源；门禁自身异常同样按未通过处理。
+3. 校验点详情写入实例 `outputs/config/logs/main.log`，结论行标记「通过，继续启动」或「未通过，停止启动」。
+
+**双模式（同一文件、同一套规则）**：
+
+| 模式 | 方式 | 说明 |
+|---|---|---|
+| 平台模式 | 平台内 `from ..services.prestart_gate import run_prestart_gate` 导入 | obsutil 取平台 settings；R03 harness 版本比对读平台 DB |
+| 独立模式 | 命令行直接运行 | **对平台上任意已创建实例手工校验**，结果打印到终端并写该实例 main.log；exit 0=通过 / 1=未通过 |
+
+```bash
+# 独立模式：给定实例配置与 create_params
+python3 -I scripts/prestart_gate.py \
+  --config <实例目录>/config.yaml \
+  --create-params <create_params.json 文件或内联 JSON> \
+  [--obsutil <obsutil路径>] [--db-path <platform.db>]
+
+# 独立模式：按实例 ID 从平台 DB 自动取 create_params（含 R03 版本比对）
+python3 -I scripts/prestart_gate.py \
+  --instance-id <实例ID> --db-path <openclaw-hive>/platform/platform.db \
+  [--config <实例目录>/config.yaml]        # 缺省 --config 时用 DB 中的 config_path
+```
+
+- `--db-path` 未提供时 R03.1（harness 版本比对）降级为 warn 跳过，其余校验点不受影响；
+- 抽样：`task.json` 校验默认只取第 1 个（同批同模板），特殊情况全量——平台模式经环境变量 `TASK_CONFIG_SAMPLE_SIZE`（0=全量 / N=前 N 个），独立模式经 `--sample`；
+- 平台侧实现差异：直接读实例本地 `config.yaml` / `user_proxy_model.json` / `create_params` 与平台 DB，不回环调用平台 HTTP API；OBS 侧（user_profile / 技能目录）经 obsutil 读取；模型探测超时自动重试一次（鉴权类 401 不重试，如实 fail）。
