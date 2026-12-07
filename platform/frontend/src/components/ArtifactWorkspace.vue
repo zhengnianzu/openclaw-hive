@@ -107,7 +107,7 @@
                 @click="onNodeClick(f)">
                 <span class="aw-file-icon" :class="g.id">{{ iconOf(f.name, f.rel) }}</span>
                 <span class="aw-file-body">
-                  <span class="aw-file-name">{{ f.name }}</span>
+                  <span class="aw-file-name">{{ g.id === 'gateway' ? gwLabelOf(f.rel) : f.name }}</span>
                   <span class="aw-file-meta">{{ f.rel }} · {{ fmtSize(f.size) }}</span>
                 </span>
                 <span v-if="f.size === 0" class="aw-empty-tag" title="0 字节文件">空</span>
@@ -200,6 +200,12 @@
             <TrajBlocks v-else-if="isTrajView" :blocks="trajBlocks"
               :header="trajHeader" :truncated-note="trajTruncNote" :scroll="false" />
 
+            <!-- 本地网关：把 logs_proxy 的请求/响应按「请求列表 + 分类详情」渲染，
+                 不再让用户对着整行 JSON 找 messages。 -->
+            <GatewayViewer v-else-if="kind === 'gateway'" :key="selected.rel"
+              :sources="gatewaySources" :focus-rel="selected.rel"
+              :truncated="gatewayTruncated" />
+
             <!-- JSON：格式化 + 语法高亮。内容来自本实例的沙箱产出、已全部转义，
                  v-html 在这里是安全的（highlightJson 先 escapeHtml 再加 span）。 -->
             <div v-else-if="kind === 'json'" class="aw-json">
@@ -277,12 +283,16 @@ import api from '../api'
 import MarkdownView from './MarkdownView.vue'
 import TrajBlocks from './TrajBlocks.vue'
 import JsonlViewer from './JsonlViewer.vue'
+import GatewayViewer from './GatewayViewer.vue'
 import { detectTrajKind, parseTrajectory } from '../utils/trajectory.js'
 import {
-  fmtSize, fmtTime, groupOfEntry, groupLabel, previewKindOf,
+  fmtSize, fmtTime, groupOfEntry, groupLabel, previewKindOf, previewKindOfEntry,
   GROUPS, collectLocalRefs, rewriteLocalRefs,
   formatJson, highlightJson,
 } from '../utils/artifacts'
+import {
+  GATEWAY_INDEX_REL, fileLabelOf, isGatewayDataEntry, isGatewayEntry, isGatewayJsonl,
+} from '../utils/gateway'
 
 const props = defineProps({
   instanceId: { type: String, required: true },
@@ -335,6 +345,12 @@ const downloading = ref(false)
 const pdfState = ref('idle')
 const pdfLoading = ref(false)
 
+// 本地网关查看器的数据源：该 task 下所有 logs_proxy/traj JSONL 的文本。
+// 读路径仍是 /content（本地磁盘），一次点开把同 task 的 index + 各小时文件一起拉，
+// 这样左列表能覆盖整个任务，而不是只有当前文件里的那几条。
+const gatewaySources = ref([])
+const gatewayTruncated = ref(false)
+
 let assetBlobUrls = []
 
 // office → PDF 的会话内缓存。转换一次要十几秒到几十秒，用户在同一 tab 里来回
@@ -343,12 +359,14 @@ let assetBlobUrls = []
 // 这里持有的 blob URL 生命周期归本 Map 所有：切文件时不 revoke，只切 task / 卸载时清空。
 const pdfCache = new Map()
 
-const kind = computed(() => (selected.value ? previewKindOf(selected.value.name) : ''))
+const kind = computed(() =>
+  (selected.value ? previewKindOfEntry(selected.value.rel, selected.value.name) : ''))
 
 // 「原始内容」tab 只对文本类文件有意义：office/图片/PDF 是二进制，
 // loadPreview 里根本不会去取文本，硬渲染只会得到一块空的深色框。
+// 网关 JSONL 也是文本，保留原文 tab 作为兜底（专用视图在「预览」里）。
 const sourceable = computed(() =>
-  ['text', 'table', 'markdown', 'json', 'jsonl', 'html'].includes(kind.value))
+  ['text', 'table', 'markdown', 'json', 'jsonl', 'html', 'gateway'].includes(kind.value))
 
 // iframe 型预览（html / pdf / 已转换的 office）要撑满整个面板：外层不能再滚，
 // 否则 iframe 自己的滚动条和外层滚动条会打架。
@@ -390,7 +408,8 @@ const isTrajView = computed(() => !!trajInfo.value && trajBlocks.value.length > 
 // 那两种情况走的是别的分支，仍需要外层正常滚动与内边距。
 const isFillBody = computed(() =>
   tab.value === 'preview' && !previewError.value
-  && kind.value === 'jsonl' && !isTrajView.value && !isEmptyText.value)
+  && ((kind.value === 'jsonl' && !isTrajView.value && !isEmptyText.value)
+      || kind.value === 'gateway'))
 
 const trajHeader = computed(() => {
   if (!isTrajView.value) return ''
@@ -707,6 +726,11 @@ const grouped = computed(() => {
     const gid = groupOfEntry(f.rel, f.name)
     ;(map.get(gid) || map.get('other')).push(f)
   }
+  // 本地网关组按业务顺序排：请求总览（index）在最前，其次是各小时文件（新的在前），
+  // 最后才是运行日志/用量汇总。目录遍历给的是字典序，直接展示会让入口落在中间。
+  const gwRank = rel => (rel === GATEWAY_INDEX_REL ? 0 : isGatewayDataEntry(rel) ? 1 : 2)
+  const gw = map.get('gateway')
+  if (gw) gw.sort((a, b) => gwRank(a.rel) - gwRank(b.rel) || b.rel.localeCompare(a.rel))
   return GROUPS.map(g => ({ ...g, items: map.get(g.id) || [] })).filter(g => g.items.length)
 })
 
@@ -727,11 +751,19 @@ function toggleGroup(id) {
 }
 
 function iconOf(name, rel) {
+  // 网关请求日志：和普通 .jsonl 同扩展名，靠路径区分，给一个 GW 徽标。
+  if (rel && isGatewayEntry(rel)) return 'GW'
   // 轨迹文件单独给个图标：它和普通 .json/.jsonl 同扩展名，但点开是对话气泡。
   if (rel && detectTrajKind(rel)) return '💬'
   return { html: 'H', markdown: 'M', json: '{}', image: '▧', office: 'W', pdf: 'PDF',
            text: '≡', binary: '?' }[
     previewKindOf(name)] || '?'
+}
+
+// 「本地网关」组里显示业务名（请求总览 / 20:00 时段请求 / 网关运行日志），
+// 真实相对路径仍保留在第二行，方便复制和下载。
+function gwLabelOf(rel) {
+  return fileLabelOf(rel)
 }
 
 // ── 预览 ──────────────────────────────────────────────────────────────────
@@ -777,6 +809,8 @@ function resetPreview() {
   htmlSrcdoc.value = ''
   pdfState.value = 'idle'
   pdfLoading.value = false
+  gatewaySources.value = []
+  gatewayTruncated.value = false
 }
 
 async function onNodeClick(data) {
@@ -795,7 +829,9 @@ async function loadPreview() {
   try {
     // json / jsonl 也走文本读取：后端 media_type() 返回 text/plain，
     // 字节层与 text 完全相同，只是前端多做一步解析 + 高亮。
-    if (kind.value === 'text' || kind.value === 'table'
+    if (kind.value === 'gateway') {
+      await loadGatewaySources()
+    } else if (kind.value === 'text' || kind.value === 'table'
         || kind.value === 'markdown' || kind.value === 'json'
         || kind.value === 'jsonl') {
       const res = await api.get(`/artifacts/${props.instanceId}/content`, {
@@ -836,10 +872,58 @@ async function loadPreview() {
   }
 }
 
+// ── 本地网关数据源 ─────────────────────────────────────────────────────────
+// 一次把同 task 的 index.jsonl + 各小时 data/*.jsonl 拉齐，交给 GatewayViewer。
+// 上限按「文件数 + 字节数」双重约束：网关日志单文件实测 0.5–1 MB，
+// 长任务按小时切分后可能有几十个文件，全拉会拖慢首屏。
+const GW_MAX_FILES = 24
+const GW_MAX_BYTES = 6 * 1024 * 1024
+
+async function loadGatewaySources() {
+  const selectedRel = selected.value?.rel || ''
+  const files = flatEntries.value.filter(e => isGatewayJsonl(e.rel))
+  const index = files.find(f => f.rel === GATEWAY_INDEX_REL) || null
+  const data = files.filter(f => f.rel !== GATEWAY_INDEX_REL)
+
+  const picked = []
+  const chosen = new Set()
+  let bytes = index?.size || 0
+
+  // 用户点开的文件必须纳入，即便它落在后面的截断边界之外
+  const first = data.find(f => f.rel === selectedRel)
+  if (first) { picked.push(first); chosen.add(first.rel); bytes += first.size || 0 }
+
+  for (const f of data) {
+    if (chosen.has(f.rel)) continue
+    if (picked.length >= GW_MAX_FILES || bytes + (f.size || 0) > GW_MAX_BYTES) {
+      gatewayTruncated.value = true
+      break
+    }
+    picked.push(f)
+    chosen.add(f.rel)
+    bytes += f.size || 0
+  }
+  picked.sort((a, b) => a.rel.localeCompare(b.rel))
+  const ordered = [...(index ? [index] : []), ...picked]
+
+  const sources = await Promise.all(ordered.map(async f => {
+    const res = await api.get(`/artifacts/${props.instanceId}/content`, {
+      params: { task: task.value, key: f.rel, limit: CONTENT_MAX_CHARS }, silent: true,
+    })
+    if (res.has_more || res.truncated_file) gatewayTruncated.value = true
+    return { rel: f.rel, text: res.text || '' }
+  }))
+  gatewaySources.value = sources
+
+  // 「原始内容」tab 仍显示当前点开的那个文件
+  const cur = sources.find(s => s.rel === selectedRel)
+  text.value = cur?.text || ''
+  source.value = text.value
+}
+
 // 交付件里的相对资源在 srcdoc 下没有 base URL，会 404；把同目录下真实存在的
 // 引用取回来换成 blob: URL 再注入。
-async function rewriteSiblingAssets(html, rel) {
-  const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : ''
+async function rewriteSiblingAssets(html, rel) {  const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : ''
   const names = flatEntries.value
     .filter(e => {
       const d = e.rel.includes('/') ? e.rel.slice(0, e.rel.lastIndexOf('/')) : ''
@@ -1039,6 +1123,7 @@ onBeforeUnmount(() => { stopPoll(); revokeBlob(); clearPdfCache() })
   border-radius: 5px; background: #eaf0fe; color: #5273c8; font-size: 9px; font-weight: 700;
 }
 .aw-file-icon.traj { color: #6366f1; background: #eef0ff; font-size: 11px; }
+.aw-file-icon.gateway { color: #0f8f86; background: #e6f7f5; font-size: 9px; }
 .aw-file-icon.html { color: #a863cd; background: #f6edff; }
 .aw-file-icon.image { color: #448cce; background: #e9f6ff; }
 .aw-file-icon.office { color: #d36b36; background: #fff0e5; }

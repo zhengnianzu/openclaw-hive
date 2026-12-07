@@ -15,6 +15,10 @@
       <el-select v-model="osFilter" placeholder="操作系统" clearable size="default" style="width:140px">
         <el-option v-for="o in OS_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
       </el-select>
+      <el-select v-model="defaultFilter" placeholder="默认项" clearable size="default" style="width:140px">
+        <el-option label="仅默认镜像" value="default" />
+        <el-option label="仅非默认镜像" value="non-default" />
+      </el-select>
     </div>
 
     <div class="glass-card" style="padding:0;overflow:hidden">
@@ -42,9 +46,10 @@
             <span v-else class="remark-empty">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="启用" width="80" align="center">
+        <el-table-column label="状态" width="90" align="center">
           <template #default="{ row }">
-            <el-switch :model-value="row.enabled !== false" @change="v => toggleEnabled(row, v)" />
+            <el-tag v-if="row.enabled !== false" type="success" size="small">已启用</el-tag>
+            <el-tag v-else type="info" size="small">已停用</el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="created_by" label="注册人" width="120" />
@@ -57,7 +62,10 @@
                 <el-button size="small">更多<el-icon style="margin-left:2px"><ArrowDown /></el-icon></el-button>
                 <template #dropdown>
                   <el-dropdown-menu>
-                    <el-dropdown-item command="delete" style="color:#f56c6c">删除</el-dropdown-item>
+                    <el-dropdown-item command="toggle">
+                      {{ row.enabled !== false ? '停用' : '启用' }}
+                    </el-dropdown-item>
+                    <el-dropdown-item command="delete" divided style="color:#f56c6c">删除</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
@@ -173,6 +181,7 @@ const dialogVisible = ref(false)
 const editVisible = ref(false)
 const typeFilter = ref('')
 const osFilter = ref('')
+const defaultFilter = ref('')
 const currentPage = ref(1)
 const pageSize = ref(10)
 const images = ref([])
@@ -199,10 +208,16 @@ function osTagType(os) {
 }
 
 const filteredImages = computed(() => {
-  return images.value.filter(i =>
-    (!typeFilter.value || (i.harness_types || []).includes(typeFilter.value)) &&
-    (!osFilter.value || (i.os || 'linux') === osFilter.value)
-  )
+  return images.value.filter(i => {
+    if (typeFilter.value && !(i.harness_types || []).includes(typeFilter.value)) return false
+    if (osFilter.value && (i.os || 'linux') !== osFilter.value) return false
+    // 「默认」口径与表格 ★ 一致：在任一 harness 上是默认即算默认
+    if (defaultFilter.value) {
+      const isDefault = (i.defaults || []).length > 0
+      if (defaultFilter.value === 'default' ? !isDefault : isDefault) return false
+    }
+    return true
+  })
 })
 
 const pagedImages = computed(() => {
@@ -211,15 +226,19 @@ const pagedImages = computed(() => {
 })
 
 // 换筛选条件或每页条数时回到第一页，否则会停在一个空页上
-watch([typeFilter, osFilter, pageSize], () => { currentPage.value = 1 })
+watch([typeFilter, osFilter, defaultFilter, pageSize], () => { currentPage.value = 1 })
 // 删除导致当前页越界时回退（例如在最后一页删掉唯一一条）
 watch(() => filteredImages.value.length, (n) => {
   const maxPage = Math.max(1, Math.ceil(n / pageSize.value))
   if (currentPage.value > maxPage) currentPage.value = maxPage
 })
 
-// 启用开关: 只影响创建页下拉可见性; 存量实例引用的是地址快照, 不受影响
-async function toggleEnabled(row, v) {
+// 启用/停用: 只影响创建页下拉可见性; 存量实例引用的是地址快照, 不受影响
+//
+// 入口是「更多」里的菜单项（文案随当前状态切换），不再由开关传新值，
+// 所以这里按当前状态自己取反，与代码管理保持一致。
+async function toggleEnabled(row) {
+  const v = row.enabled === false
   try {
     await api.patch(`/images/${row.id}`, { enabled: v })
     row.enabled = v
@@ -289,7 +308,8 @@ async function handleUpdate() {
 }
 
 function handleMore(cmd, row) {
-  if (cmd === 'delete') handleDelete(row)
+  if (cmd === 'toggle') toggleEnabled(row)
+  else if (cmd === 'delete') handleDelete(row)
 }
 
 async function handleDelete(row) {
