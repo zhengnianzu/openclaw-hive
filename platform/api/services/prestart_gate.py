@@ -24,7 +24,8 @@ import yaml
 
 from ..core.config import settings
 from ..core.database import get_connection
-from ..services.obs_path import is_local_abs_path, strip_bucket
+from ..services.obs_path import strip_bucket
+from ..services.proxy import normalize_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -313,31 +314,76 @@ class PrestartGate:
         return await self._obs_call("cat", key)
 
     # ---------- 模型探测 ----------
-    async def probe_chat(self, client: httpx.AsyncClient, base_url: str,
-                         api_key: str, model: str) -> None:
-        """OpenAI 兼容协议实打；超时/连接错误重试一次，其余错误直接抛出。"""
-        url = f"{str(base_url).rstrip('/')}/chat/completions"
+    @staticmethod
+    def _probe_protocols(api_type: str) -> list[str]:
+        """按 api_type 决定尝试顺序；未指定则先 anthropic 再 openai。
+
+        与 routers.harness_meta._probe_protocols 同规则（避免 services → routers 反向依赖，
+        这里复制一份）。子串 + 忽略大小写匹配：openjiuwen 的选项值是 Anthropic/OpenAI，
+        其余 harness 是 anthropic-messages/openai-completions。
+        """
+        text = (api_type or "").strip().lower()
+        if "anthropic" in text:
+            return ["anthropic"]
+        if "openai" in text:
+            return ["openai"]
+        return ["anthropic", "openai"]
+
+    @staticmethod
+    def _probe_payload(proto: str, base: str, model: str, api_key: str) -> tuple:
+        """返回 (url, headers, json_body)。base 已 normalize（无 /v1 后缀）。"""
         body = {"model": model, "max_tokens": 16,
                 "messages": [{"role": "user", "content": "回复 OK 就行"}]}
-        headers = {"Authorization": f"Bearer {api_key}"}
-        last_exc: Exception | None = None
-        for _ in range(2):
+        if proto == "anthropic":
+            return (
+                f"{base}/v1/messages",
+                {"x-api-key": api_key, "anthropic-version": "2023-06-01",
+                 "content-type": "application/json"},
+                body,
+            )
+        return (
+            f"{base}/v1/chat/completions",
+            {"Authorization": f"Bearer {api_key}", "content-type": "application/json"},
+            body,
+        )
+
+    async def probe_chat(self, client: httpx.AsyncClient, base_url: str,
+                         api_key: str, model: str, api_type: str = "") -> None:
+        """与平台「验证模型」同逻辑：按 api_type 决定协议顺序实打。
+
+        每协议一次；网络错误 / HTTP 非 2xx / 响应非 JSON 都吞掉进下一协议。
+        所有协议都失败时把每次失败的汇总文本作为 RuntimeError 抛出。
+        base_url 用 normalize_base_url 剥尾斜杠与 /v1，由 _probe_payload 补回协议子路径。
+        """
+        base = normalize_base_url(base_url)
+        protocols = self._probe_protocols(api_type)
+        errors: list[str] = []
+        for proto in protocols:
+            url, headers, body = self._probe_payload(proto, base, model, api_key)
             try:
                 resp = await client.post(url, headers=headers, json=body)
-                resp.raise_for_status()
-                _, err = parse_json(resp.text)
-                if err:
-                    raise RuntimeError(f"响应不是合法 JSON: {err}")
-                return
-            except (httpx.TimeoutException, httpx.ConnectError) as exc:
-                last_exc = exc
-        raise last_exc  # type: ignore[misc]
+            except Exception as exc:
+                errors.append(f"[{proto}] {url}: {type(exc).__name__}: {exc}")
+                continue
+            if resp.status_code // 100 != 2:
+                errors.append(
+                    f"[{proto}] {url}: HTTP {resp.status_code} {resp.text[:200]}")
+                continue
+            try:
+                resp.json()
+            except Exception as exc:
+                errors.append(
+                    f"[{proto}] {url}: 响应不是合法 JSON {type(exc).__name__}: {exc} "
+                    f"body={resp.text[:200]!r}")
+                continue
+            return
+        raise RuntimeError("; ".join(errors) or "model probe failed")
 
     async def _probe_ok(self, client: httpx.AsyncClient, cid: str,
                         base_url: str, api_key: str, model: str,
-                        label: str) -> None:
+                        label: str, api_type: str = "") -> None:
         """实打一个模型；通过时给 cid 记 pass（异常交给 _guard 记 fail）。"""
-        await self.probe_chat(client, base_url, api_key, model)
+        await self.probe_chat(client, base_url, api_key, model, api_type=api_type)
         self.add(cid, "pass", f"{label} 实打返回 200")
 
     # ---------- 校验点 ----------
@@ -366,9 +412,11 @@ class PrestartGate:
         sampled = entries[:n_sample]
         bad = [f"{f}: {err}" for f, c, err in sampled if err]
         parsed = [(f, c) for f, c, err in sampled if c is not None]
+        sampled_names = ", ".join(f for f, _, _ in sampled)
         self.check("T0.2", not bad, "; ".join(bad)[:300],
                    f"抽样 {len(parsed)}/{len(files)} 个 task.json 均可解析"
-                   f"（{'全量' if self.sample_size == 0 else '默认抽 1 个，特殊情况可全量'}）")
+                   f"（{'全量' if self.sample_size == 0 else '默认抽 1 个，特殊情况可全量'}）"
+                   f"；抽到: {sampled_names}")
         if not parsed:
             return
 
@@ -428,12 +476,6 @@ class PrestartGate:
 
             async def t02_4():
                 rel = cp.get("skill_dir") or ""
-                # 沙箱本地绝对路径（/home/... 或 C:\...）：技能在沙箱内，
-                # 平台侧无法核验存在性，跳过 OBS 列举（与 R04.2 的形态判定一致）。
-                if is_local_abs_path(rel):
-                    self.add("T02.4", "skip",
-                             f"skill 路径为沙箱本地绝对路径 {rel!r}，跳过 OBS 存在性校验")
-                    return
                 listing = await self.obs_names(rel)
                 miss = [s for s in skills_needed if s not in listing]
                 self.check("T02.4", not miss, f"技能不存在于 {rel}: {miss}",
@@ -489,23 +531,36 @@ class PrestartGate:
                 self.add(cid, "skip", "无 evaluate 块")
 
         # ---- T05.4-5 / T06（OBS：user_profile_download_path） ----
-        # 每个校验点必输出一行：user_dir 未配置时 T05.4/5 按依赖 skip、
-        # T06.1 fail、其余按依赖 skip（编号序：T05.4 → T06.4）
+        # 每个校验点必输出一行：
+        #   - user_dir.path 未配置（用户主动不引用环境包）→ T06.x 全 skip，T05.4/5 按引用决定
+        #   - user_profile_dir 未配置（平台登记缺失）→ T06.1 fail，T06.2/3/4 按依赖 skip
+        # （编号序：T05.4 → T06.4）
         upd = cp.get("user_profile_dir") or ""
         if not (ud.get("path") and upd):
-            reason = ("user_dir.path 未配置" if not ud.get("path")
+            no_user_dir = not ud.get("path")
+            reason = ("user_dir.path 未配置" if no_user_dir
                       else "user_profile_dir 未配置")
             for cid, field in (("T05.4", "rubrics_ref"), ("T05.5", "scoring_ref")):
                 refs = [e.get(field) for e in evals if e.get(field)]
+                # user_dir.path 未配置但 evaluate 里引用了 rubrics_ref/scoring_ref：
+                # 引用是 task.json 显式声明的，必然依赖环境包，仍按 fail 报；
+                # 无引用则 skip。
                 self.add(cid, "fail" if refs else "skip",
                          f"{reason}，无法解析 {len(refs)} 个引用"
                          if refs else f"{field} 未配置")
-            self.add("T06.1", "fail", f"{reason}，无法定位环境包")
+            if no_user_dir:
+                self.add("T06.1", "skip", "user_dir.path 未配置，任务不引用环境包")
+            else:
+                self.add("T06.1", "fail", f"{reason}，无法定位环境包")
             for cid in ("T06.2", "T06.3", "T06.4"):
                 self.add(cid, "skip", f"{reason}，跳过")
         if ud.get("path") and upd:
             env_rel = f"{upd}/{ud['path']}"
             stem = ud["path"].rstrip("/").split("/")[-1]
+            # T06.1 语义：user_dir.path 首段（如 environments）必须存在于
+            # obs_bucket/{user_profile_download_path}/ 下。首段即 ud.path 按 '/' 切的首段。
+            first_seg = ud["path"].lstrip("/").split("/", 1)[0]
+            first_seg_rel = f"{upd}/{first_seg}" if first_seg else ""
 
             async def t06():
                 names_obs = await self.obs_names(env_rel)
@@ -519,10 +574,12 @@ class PrestartGate:
                     bad_refs = self._check_pointer_refs(refs, names_obs, env_rel)
                     self.check(cid, not bad_refs, "; ".join(bad_refs),
                                f"{len(refs)} 个引用文件均含对应顶层键")
-                # T06.1：环境包目录非空
-                self.check("T06.1", bool(names_obs),
-                           f"OBS 上未找到 {env_rel}",
-                           f"{env_rel} 共 {len(names_obs)} 个条目")
+                # T06.1：user_dir.path 首段在 obs_bucket/{upd}/ 下存在
+                first_seg_names = await self.obs_names(first_seg_rel) \
+                    if first_seg_rel else set()
+                self.check("T06.1", bool(first_seg_names),
+                           f"OBS 上未找到首段目录 {first_seg_rel}",
+                           f"首段 {first_seg_rel} 存在，共 {len(first_seg_names)} 个条目")
                 # T06.2：画像 JSON
                 pf = ud.get("profile_file")
                 if not pf:
@@ -601,7 +658,8 @@ class PrestartGate:
                                    f"model_id: {base_url!r}/{model!r}")
             await self._probe_ok(client, "R01.1", base_url,
                                  cp.get("model_api_key") or "", model,
-                                 f"主模型 {model}")
+                                 f"主模型 {model}",
+                                 api_type=cp.get("model_api_type") or "")
         await self._guard("R01.1", r01_1())
 
         async def r01_2():
@@ -613,7 +671,8 @@ class PrestartGate:
             self.add("R01.2", "pass", "user_simulator 已定义")
             await self._probe_ok(client, "R01.2", sim.get("base_url") or "",
                                  sim.get("api_key") or "", sim.get("model") or "",
-                                 "user_simulator")
+                                 "user_simulator",
+                                 api_type=sim.get("api") or sim.get("api_type") or "")
         await self._guard("R01.2", r01_2())
 
         # R01.3：evaluate agent 键存在 + 实打
@@ -629,10 +688,12 @@ class PrestartGate:
                            f"evaluate.agent_name {uniq} 均已定义")
                 for a in uniq:
                     if a in upm:
+                        ea = upm[a] or {}
                         await self._probe_ok(
-                            client, "R01.3", (upm[a] or {}).get("base_url") or "",
-                            (upm[a] or {}).get("api_key") or "",
-                            (upm[a] or {}).get("model") or "", a)
+                            client, "R01.3", ea.get("base_url") or "",
+                            ea.get("api_key") or "",
+                            ea.get("model") or "", a,
+                            api_type=ea.get("api") or ea.get("api_type") or "")
             await self._guard("R01.3", r01_3())
         else:
             self.add("R01.3", "skip", "无 evaluate 块")
@@ -664,12 +725,28 @@ class PrestartGate:
             if not url or not key:
                 raise RuntimeError(
                     "sandbox.env 缺少 SERPER_API_URL/SERPER_API_KEY")
-            resp = await client.post(
-                f"{str(url).rstrip('/')}/search",
-                headers={"Authorization": f"Bearer {key}"},
-                json={"q": "openai", "num": 1})
-            resp.raise_for_status()
-            self.add("R02.1", "pass", "serper 实打返回 200")
+            # serper 偶发 ReadTimeout / 上游 5xx，重试 3 次更稳妥；
+            # 4xx 凭证/参数错误不重试，直接报错。
+            target = f"{str(url).rstrip('/')}/search"
+            headers = {"Authorization": f"Bearer {key}"}
+            body = {"q": "openai", "num": 1}
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    resp = await client.post(target, headers=headers, json=body)
+                    resp.raise_for_status()
+                    self.add("R02.1", "pass",
+                             f"serper 实打返回 200（第 {attempt + 1} 次）")
+                    return
+                except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                    last_exc = exc
+                except httpx.HTTPStatusError as exc:
+                    if 500 <= exc.response.status_code < 600:
+                        last_exc = exc
+                    else:
+                        # 4xx 凭证 / 参数错误：不重试，直接抛出
+                        raise
+            raise last_exc if last_exc else RuntimeError("serper probe failed")
         await self._guard("R02.1", r02_1())
 
         async def r02_2():
