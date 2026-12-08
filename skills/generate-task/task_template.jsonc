@@ -8,7 +8,7 @@
   },
   "harness_type": "openclaw",
   "gateway_ws_url": "ws://127.0.0.1:18789/gateway",
-  "gateway_timeout": 1800,                  // 单任务最长执行时长，>= 1800
+  "gateway_timeout": 7200,
   "workspace_base": "/home/ma-user/.openclaw",
   "input_dir": {
     "skill_dir": null,                     // 有任务专属技能时填技能目录名（默认 skills）

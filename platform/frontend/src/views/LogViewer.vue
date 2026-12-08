@@ -235,7 +235,7 @@ onUnmounted(() => {})
 .log-container {
   background: #1e293b; color: #e2e8f0; padding: 12px; border-radius: var(--radius-md);
   height: calc(100vh - 260px); overflow-y: auto; overflow-x: auto;
-  font-family: 'Cascadia Code', 'Fira Code', monospace; font-size: 13px;
+  font-family: 'Sarasa Mono SC', 'Cascadia Code', 'Fira Code', monospace; font-size: 13px;
 }
 .log-line { padding: 1px 0; white-space: pre-wrap; word-break: break-all; }
 .log-raw {

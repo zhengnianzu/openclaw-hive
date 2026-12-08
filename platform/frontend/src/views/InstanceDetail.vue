@@ -3476,7 +3476,7 @@ onUnmounted(() => {
 .log-container {
   background: #1e293b; color: #e2e8f0; padding: 12px; border-radius: var(--radius-md);
   height: calc(100vh - 340px); overflow-y: auto; overflow-x: auto;
-  font-family: 'Cascadia Code', 'Fira Code', monospace; font-size: 13px;
+  font-family: 'Sarasa Mono SC', 'Cascadia Code', 'Fira Code', monospace; font-size: 13px;
 }
 .log-line { padding: 1px 0; white-space: pre-wrap; word-break: break-all; }
 .log-raw {
@@ -3567,10 +3567,12 @@ onUnmounted(() => {
 .logc-mid { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 /* 中栏多了任务信息卡，日志区要相应让出高度（默认 .log-container 是 100vh-340px） */
 /* 日志区吃满中栏剩余高度（信息卡/工具栏之外的全部），不再写死 calc */
-.logc-mid .log-container { height: auto; flex: 1; min-height: 0; overflow-x: hidden; }
-/* 长行自动换行：日志里常有超长的 JSON/路径，默认 white-space:pre 会把整个
-   浏览区撑出横向滚动条，读起来要来回拖。改为保留缩进但允许折行。 */
-.logc-mid .log-raw { white-space: pre-wrap; overflow-wrap: anywhere; }
+.logc-mid .log-container { height: auto; flex: 1; min-height: 0; overflow-x: auto; }
+/* 等宽排版（启动前门禁的失败点表格）依赖整行不折行——折行会把表格折叠得
+   没法读。改为长行横向滚动（white-space: pre），行结构不再被破坏；
+   长行读不完时左右拖动即可。 */
+.logc-mid .log-raw,
+.logc-mid .log-line { white-space: pre; overflow-wrap: normal; word-break: normal; }
 
 /* ---- 中栏 tab：文件日志 / 沙箱实时 ---- */
 /* .logc-mid 是 flex column，两个 tab 面板都要能吃满剩余高度，
@@ -3742,7 +3744,7 @@ onUnmounted(() => {
 .log-panel {
   background: #1e293b; color: #e2e8f0; padding: 12px;
   border-radius: var(--radius-sm); max-height: 420px; overflow: auto;
-  font-family: 'Cascadia Code', 'Fira Code', monospace; font-size: 12px;
+  font-family: 'Sarasa Mono SC', 'Cascadia Code', 'Fira Code', monospace; font-size: 12px;
   white-space: pre-wrap; word-break: break-all; margin: 0;
 }
 .verdict-panel {

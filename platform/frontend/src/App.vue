@@ -3,6 +3,19 @@
 </template>
 
 <style>
+/* 等距更纱黑体（Sarasa Mono SC）：中文恰好 = 2× 半角宽。
+   日志区等宽排版（如启动前门禁的失败点表格）按「中文=2列」补空格，
+   普通浏览器字体栈里中文实际约 1.66× 半角宽，会导致表格错位；日志容器
+   的 font-family 把本字体放在最前，中文与 ASCII 用同一字体渲染即可对齐。
+   woff2 由 SarasaMonoSC-Regular.ttf 裁剪（ASCII+常用符号+CJK），2.9MB。 */
+@font-face {
+  font-family: 'Sarasa Mono SC';
+  src: url('./assets/fonts/sarasa-mono-sc-regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   --bg-primary: #f0f2f5;
   --bg-secondary: #ffffff;

@@ -9,7 +9,7 @@ model_api_keys、suffix_api_keys、settings.PUBLIC_API_KEYS 已经占着这个�
   - 那个校验的是 settings.PUBLIC_API_KEYS —— .env 里的全局固定串，不入库、
     无主体、无法单独吊销，只服务 /openapi/v1 下两个**只读**查询接口。保持原样。
   - 本模块校验的是入库的 key：绑定用户、带 scope、可吊销可过期，用于
-    /openapi/v1 的**写**接口（创建任务）与按 key 归因的查询。
+    /openapi/v1 的写接口（创建任务）与按 key 归因的查询。
 
 拒绝口径与 public_api.require_api_key 对齐，只多一档 scope：
     缺 X-API-Key 头  → 401

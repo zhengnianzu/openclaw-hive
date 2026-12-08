@@ -9,7 +9,7 @@
 
 1. 密码是人的主凭据，进了脚本就无法单独吊销——作废只能改密码，会同时打断本人所有会话。
 2. 改密码**不会**让已签发的 token 失效（JWT 只装 `sub`+`exp`，无 jti），泄漏的 token 最长可用 24h 且无法主动吊销。
-3. 权限过粗：拿到的是完整身份，能创建也能停止、删除；admin 的密码还能建号、改角色、重置他人密码。
+3. 权限过粗：拿到的是完整身份，页面能做什么它就能做什么（删除实例、改全局配置）；admin 的密码还能建号、改角色、重置他人密码。
 4. 无法归因：`created_by` 只记人名，分不清是本人点的还是哪个脚本提交的。
 
 AK 解决的正是这四条：绑定用户、带 scope、可单独吊销与过期、每次调用可追溯到具体哪把 key。
@@ -18,12 +18,12 @@ AK 解决的正是这四条：绑定用户、带 scope、可单独吊销与过�
 
 | | `PUBLIC_API_KEYS`（.env 固定串） | `openapi_keys` 表 |
 |---|---|---|
-| 用于 | `/openapi/v1/task-output-path`、`/list_key_tasks`（只读查询） | `/openapi/v1/tasks`（提交、查状态） |
+| 用于 | `/openapi/v1/task-output-path`、`/list_key_tasks`（只读查询） | `/openapi/v1/tasks`（提交、查状态）及候选查询 |
 | 存储 | .env 明文，逗号分隔多个 | 库里只存 sha256，明文签发时返回一次 |
 | 主体 | 无 | 绑定 `owner_username` |
 | 吊销 | 改 .env + 重启，影响全部调用方 | 单把置 `is_active=0`，立即生效 |
 
-老调用方的固定 AK 行为完全不变，也开不了下面这两个接口。
+老调用方的固定 AK 行为完全不变，也开不了下面这些接口。
 
 另注：`POST /api/generate-api-key` 是向上游网关申请**模型** key 的旧入口，与平台鉴权无关，别按名字认亲。
 
@@ -43,9 +43,10 @@ curl -sS -X POST "$BASE/api/openapi-keys/me" -H "Authorization: Bearer $JWT"
   用旧 key 的脚本会立刻开始收 401。
 - `DELETE /api/openapi-keys/me` 吊销自己那把。
 
-自助签发的 scope 固定为 `task:create,task:read`、不设过期。「每人只有一把有效 key」
-由局部唯一索引 `idx_openapi_keys_owner_active`（`WHERE is_active = 1`）在库层兜底，
-并发点两次「重新生成」会得到 409 而不是两把并存；已吊销的行保留做审计。
+自助签发的 scope 固定为 `task:create,task:read`（SELF_SCOPES）、不设过期。
+「每人只有一把有效 key」由局部唯一索引 `idx_openapi_keys_owner_active`（`WHERE is_active = 1`）
+在库层兜底，并发点两次「重新生成」会得到 409 而不是两把并存；已吊销的行保留做审计。
+启动、停止、删除不对外开放，仍由页面 operator 操作。
 
 管理员另有 `GET /api/openapi-keys`（只读全量，含已吊销的），用于排查「这个实例是谁的 key 建的」。
 
@@ -72,10 +73,27 @@ printf 'header = "X-API-Key: %s"\n' "$HIVE_API_KEY" | curl -sS -K - \
 
 **只创建，不启动。**实例落在 `created` 状态，拉起仍由平台页面或队列做。
 
-## 查询状态
+## 候选查询（提交前选参数）
 
 ```
-GET /openapi/v1/tasks/{instance_id}        scope: task:read
+GET /openapi/v1/registrations                       scope: task:read
+GET /openapi/v1/harness-configs[?harness_type=]
+GET /openapi/v1/harness-configs/{config_id}/versions
+GET /openapi/v1/sandbox-configs[?sandbox_type=&enabled_only=]
+GET /openapi/v1/images[?harness_type=&os=]
+GET /openapi/v1/code-repos[?tag=&version=]
+GET /openapi/v1/queues
+```
+
+逐个镜像登录态 `/api/*` 的只读列表，实现直接复用对应路由函数，可见口径与 owner 登录时
+一致：`registrations` 的 `api_key`、`sandbox-configs` 的 `controlplane_api_key` 等敏感字段
+仍按 owner 的角色脱敏（`_mask_api_key` / `_can_see_secrets`），AK 这条路不做任何放宽。
+
+## 查询状态 / 任务列表
+
+```
+GET /openapi/v1/tasks                 scope: task:read   —— 自己（key 绑定用户）创建的全部任务，倒序
+GET /openapi/v1/tasks/{instance_id}   scope: task:read   —— 单个任务进度
 ```
 
 返回 `status` / `total_tasks` / `completed_tasks` / `failed_tasks` / `error_summary` /
@@ -99,4 +117,5 @@ GET /openapi/v1/tasks/{instance_id}        scope: task:read
 
 ```bash
 cd platform && python -m unittest discover -s test -p 'test_openapi_keys.py' -v
+cd platform && python -m unittest discover -s test -p 'test_openapi_task_ops.py' -v
 ```
