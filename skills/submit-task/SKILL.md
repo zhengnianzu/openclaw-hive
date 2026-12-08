@@ -334,55 +334,6 @@ for t in d["items"]:
 | 400 | 字段不合法，或引用的沙箱配置/队列不存在 | 回到第 2 步核对 id |
 | 404 | 查询的 instance_id 不存在 | 核对提交响应里的 id |
 
-## 基于已有实例快速重提
-
-用户说「按上一个实例再提一个」「复制某个实例」「把上次那个任务换些参数再跑一遍」时走这条捷径：
-以已有实例的请求体为底稿，只改用户点名的字段，不必从第 1 步重新选起。
-
-**1）定位目标实例**。任务列表按创建时间倒序返回 key 绑定用户自己提交的任务，
-按用户口径选底稿：
-
-- 「上一个 / 最近一次」→ `items[0]`（倒序第一条即最新提交）；
-- 用户点名了实例 id → 在 `items` 里精确匹配该 id；
-- 用户只给了名称关键词 → 按 `name` / `id` 关键词检索，命中多条把候选
-  （id、时间、名称、状态）列给用户选，不要自己挑。
-
-```bash
-hive "$HIVE_API_BASE/openapi/v1/tasks" | python3 -c '
-import json,sys
-items = json.load(sys.stdin)["items"]
-t = items[0]                       # 上一个实例 = 倒序第一条
-print(t["id"], t["created_at"], t["name"], t["status"])
-kw = ""                            # 按名称/id 关键词检索时填这里
-for t in items:
-    if kw and kw in (t["name"] or "") + (t["id"] or ""):
-        print(t["id"], t["created_at"], t["name"], t["status"])'
-```
-
-示例：用户拿 `HIVE_API_KEY=hk_...` 说「按我的上一个实例，把 harness_type 改成
-openclaw-tui 再提一个」→ 取倒序第一条作底稿；说「复制实例 2612081530-xxx」
-→ 按 id 精确匹配那条作底稿。
-
-**2）拿原请求体**。对外 API 有意不回读 create_params（含模型 key 原文），按序取：
-
-1. 本会话提交过该实例 → 请求体就在对话上下文里，直接复用；
-2. 用户留着当时提交的参数副本；
-3. 都没有 → 请用户在页面复制，或走 JWT 登录态回读
-   `GET /api/instances/{id}/create-params`（第 2 步的兜底路径），回显必须脱敏。
-
-**3）改字段并连带核对**。改完点名字段，受牵连的候选必须回第 2 步重查，别只改一个字段就提交：
-
-| 改动 | 连带核对 |
-|---|---|
-| `harness_type`（如 openclaw → openclaw-tui） | Harness 配置方案/已发布版本（2.2）、镜像（2.3 按 harness_type 的默认） |
-| 模型 / 网关 | 第 3 步四件套 + `suffix_api_keys` + agents[] 各模型 |
-| 测试集 / OBS 路径 | 2.1 的五条路径字段与映射 |
-| 沙箱 | 2.3 `sandbox_config_id` |
-
-**4）换标识重新提交**。`name` / `task_name` 必须生成**新值**（按 4.1 / 4.2，
-如 `task_name=zengxiang2612081602`），不要沿用底稿实例名——实例 id、OBS 运行目录都由它派生。
-OBS 材料路径内容没变可复用；材料改了必须传新版本目录。提交前照 4.3 走脱敏摘要确认。
-
 ## 边界
 
 - **只创建，不启动。** 新实例落在 `created` 状态，拉起由平台页面或队列调度做。

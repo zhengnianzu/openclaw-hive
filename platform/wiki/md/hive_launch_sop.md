@@ -95,7 +95,7 @@ description: Hive 批跑启动前门禁：平台上所有实例在启动链路�
 
 2. 顶层通信参数 `harness_type` / `gateway_ws_url` / `gateway_timeout`：同样不校验，hive.py 自动补全（port 注入优先，否则默认 `ws://127.0.0.1:18789/gateway` / 7200）。
 
-3. 顶层输入容器：`input_dir`（对象）、`agents`（数组）、`queries`（数组）——**这是 T01.1 校验的全部内容**。
+3. 顶层输入容器：`input_dir`（对象，**允许缺失/为空**——任务不引用 agent/skill/环境包目录时可不配置，此时 T01.1 记 skip）、`agents`（数组，必填）、`queries`（数组，必填）——**这是 T01.1 校验的全部内容**。
 
 **输入**：抽样的 `task.json`。
 
@@ -103,7 +103,7 @@ description: Hive 批跑启动前门禁：平台上所有实例在启动链路�
 
 | 校验点 | 规则 | 失败消息 | 类型 |
 |---|---|---|---|
-| T01.1 | `input_dir` 是 dict；`agents`、`queries` 是 list | `类型错误: {bad_fields}` | gate |
+| T01.1 | `agents`、`queries` 是 list（必填）；`input_dir` 已配置时必须是 dict，缺失/为空记 skip | `类型错误: {bad_fields}` | gate |
 
 #### 步骤 4 · T02 Agent 配置
 

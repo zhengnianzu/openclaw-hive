@@ -538,12 +538,23 @@ class PrestartGate:
                           if query.get("evaluate")]
 
         # ---- T01：顶层字段 ----
+        # input_dir 允许缺失/为空（任务不引用 agent/skill/环境包目录，下游一律
+        # `get("input_dir") or {}` 容错）：此时 input_dir 不参与类型校验、整点
+        # 记 skip；agents / queries 仍必须存在且为 list，已配置的 input_dir
+        # 必须为 dict。
+        input_dir_value = task_config.get("input_dir")
         bad_type_fields = [field_name for field_name, field_type in
-                         (("input_dir", dict), ("agents", list),
-                          ("queries", list))
+                         (("agents", list), ("queries", list))
                          if not isinstance(task_config.get(field_name), field_type)]
-        self.check("T01.1", not bad_type_fields,
-                        f"类型错误: {bad_type_fields}", "容器类型正确")
+        if input_dir_value and not isinstance(input_dir_value, dict):
+            bad_type_fields.append("input_dir")
+        if bad_type_fields:
+            self.add("T01.1", "fail", f"类型错误: {bad_type_fields}")
+        elif not input_dir_value:
+            self.add("T01.1", "skip",
+                           "input_dir 未配置（允许为空），agents/queries 为 list")
+        else:
+            self.add("T01.1", "pass", "容器类型正确")
 
         # ---- T02.1 / T02.2：agent md 引用与文件存在性 ----
         md_agent_refs = [(index, agent) for index, agent in enumerate(agent_list)
