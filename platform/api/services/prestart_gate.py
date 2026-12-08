@@ -689,7 +689,8 @@ class PrestartGate:
         #   - user_profile_dir 未配置（平台登记缺失）→ T06.1 fail，
         #     T06.2/3/4 按依赖 skip
         # （编号序：T05.4 → T06.4）
-        user_profile_dir = create_params.get("user_profile_dir") or ""
+        # user_profile_dir 经 strip_bucket 归一（去首尾斜杠 / 剥 obs:// 前缀）
+        user_profile_dir = strip_bucket(create_params.get("user_profile_dir") or "")
         if not (user_dir_config.get("path") and user_profile_dir):
             no_user_dir = not user_dir_config.get("path")
             skip_reason = ("user_dir.path 未配置" if no_user_dir
@@ -713,7 +714,9 @@ class PrestartGate:
             for check_id in ("T06.2", "T06.3", "T06.4"):
                 self.add(check_id, "skip", f"{skip_reason}，跳过")
         if user_dir_config.get("path") and user_profile_dir:
-            env_package_rel = f"{user_profile_dir}/{user_dir_config['path']}"
+            # user_dir.path 同样去首尾斜杠后拼接，杜绝 `//`（OBS 按字面量匹配）
+            env_package_rel = f"{user_profile_dir}/" \
+                              f"{str(user_dir_config['path']).strip('/')}"
             env_stem_name = user_dir_config["path"].rstrip("/").split("/")[-1]
             # T06.1 语义：user_dir.path 首段（如 environments）必须存在于
             # obs_bucket/{user_profile_download_path}/ 下。首段即 path 按 '/' 切的首段。
