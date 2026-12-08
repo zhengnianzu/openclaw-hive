@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""对外 API（/openapi/v1）：给外部调用方按 AK 查询任务沙箱输出路径。
+"""对外 API（/openapi/v1）：AK 鉴权的外部调用方入口。
 
-与 /api/* 的区别：
-  - 鉴权走固定 AK（settings.PUBLIC_API_KEYS，X-API-Key 头），不涉及用户身份/JWT；
-  - 不依赖 platform.db（接口要在库还没同步时也能用），直接从实例目录的
-    configs/**/*.json 与 config.yaml 推导。
+两套鉴权并存：
+  - settings.PUBLIC_API_KEYS（.env 固定串）：老调用方的只读输出路径查询；
+  - openapi_keys 表（绑用户 + scope，X-API-Key 头）：任务提交（task:create）、
+    候选查询与状态/列表（task:read）。启动/停止/删除不开放，仍由页面 operator 做。
 
 「q1」的定义：任务配置文件里 queries[0].text，即该任务的首条 query 正文。
 「沙箱输出路径」：hive.py 上传轨迹时用的 OBS 目录
@@ -334,13 +334,11 @@ def list_key_tasks(
 # ============ 任务提交 / 状态（入库 AK，不是 PUBLIC_API_KEYS）============
 #
 # 上面两个接口用的是 settings.PUBLIC_API_KEYS —— .env 里的全局固定串，
-# 只读、无主体。下面两个是**写入口与归因查询**，必须能单独吊销、能知道是谁提交的，
-# 所以走 openapi_keys 表（services/openapi_key_auth.py）。两套鉴权并存，互不影响：
-# 老调用方的固定 AK 继续只开那两个只读接口，开不了下面这两个。
+# 只读、无主体。下面的写入口与归因查询走 openapi_keys 表
+# （services/openapi_key_auth.py）——绑定用户、可单独吊销，两套并存：
+# 老调用方的固定 AK 继续只开那两个只读接口，开不了下面这些。
 #
-# 这里只有「提交」和「查状态」。启动 / 停止 / 删除不对外开放 ——
-# 破坏性操作仍只在前端 operator 手里，一把泄漏的 key 最多灌任务，停不掉别人的。
-
+# 这里原有「提交」和「查状态」，后放开候选查询与自己的任务列表（task:read）。
 import logging  # noqa: E402  （放在分区内：本段是后加的对外写接口，与上面的只读索引无关）
 
 from ..models.instance import InstanceCreate, InstanceInfo  # noqa: E402
@@ -373,6 +371,137 @@ async def submit_task(
         info.id, owner, key_row["name"], key_row["key_prefix"],
     )
     return info
+
+
+# ============ 候选项查询（入库 AK，scope: task:read）============
+#
+# 提交任务前要选测试集登记 / Harness 版本 / 沙箱 / 镜像 / code repo / 队列，
+# 这些候选原先只在登录态 /api/* 里开放，导致外部脚本被迫再要一把 JWT。
+# 现在在 /openapi/v1 下镜像出**只读列表**，鉴权走 openapi_keys（task:read），
+# 实现直接复用 /api/* 对应路由函数：owner 的可见口径与其登录时一致——
+# registrations 的 api_key、sandbox 的 controlplane_api_key 仍按 owner 的
+# role 脱敏（_mask_api_key / _can_see_secrets），这里不做任何「AK 放宽」。
+
+def _owner_user(owner: str) -> dict:
+    """取 key 绑定用户的 users 行，传给复用的 /api/* 实现函数做口径判断。
+
+    用户行没了（被删）时按 viewer 合成——脱敏逻辑宁可多打码不漏原文。
+    """
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE username = ?", (owner,)
+        ).fetchone()
+    if row is not None:
+        return dict(row)
+    return {"username": owner, "role": "viewer"}
+
+
+@router.get("/registrations")
+def openapi_list_registrations(
+    key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_READ)),
+):
+    """测试集登记列表（等价 GET /api/registrations）。scope: task:read"""
+    from .registrations import list_registrations
+
+    return list_registrations(user=_owner_user(key_row["owner_username"]))
+
+
+@router.get("/harness-configs")
+def openapi_list_harness_configs(
+    harness_type: str | None = Query(default=None),
+    key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_READ)),
+):
+    """Harness 配置方案列表（等价 GET /api/harness-configs）。scope: task:read"""
+    from .harness_configs import list_harness_configs
+
+    return list_harness_configs(harness_type=harness_type, user=_owner_user(key_row["owner_username"]))
+
+
+@router.get("/harness-configs/{config_id}/versions")
+def openapi_list_harness_versions(
+    config_id: int,
+    key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_READ)),
+):
+    """某方案的全部版本（等价 GET /api/harness-configs/{id}/versions）。scope: task:read"""
+    from .harness_configs import list_versions
+
+    return list_versions(config_id, user=_owner_user(key_row["owner_username"]))
+
+
+@router.get("/sandbox-configs")
+def openapi_list_sandbox_configs(
+    sandbox_type: str | None = Query(default=None),
+    enabled_only: bool = Query(default=False),
+    key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_READ)),
+):
+    """沙箱配置列表（等价 GET /api/sandbox-configs）。scope: task:read"""
+    from .sandbox_configs import list_sandbox_configs
+
+    return list_sandbox_configs(
+        sandbox_type=sandbox_type, enabled_only=enabled_only,
+        user=_owner_user(key_row["owner_username"]),
+    )
+
+
+@router.get("/images")
+def openapi_list_images(
+    harness_type: str | None = Query(default=None),
+    os: str | None = Query(default=None),
+    key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_READ)),
+):
+    """镜像列表（等价 GET /api/images）。scope: task:read"""
+    from .images import list_images
+
+    return list_images(harness_type=harness_type, os=os, user=_owner_user(key_row["owner_username"]))
+
+
+@router.get("/code-repos")
+def openapi_list_code_repos(
+    tag: str | None = Query(default=None),
+    version: str | None = Query(default=None),
+    key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_READ)),
+):
+    """代码仓列表（等价 GET /api/code-repos）。scope: task:read"""
+    from .code_repos import list_code_repos
+
+    return list_code_repos(tag=tag, version=version, user=_owner_user(key_row["owner_username"]))
+
+
+@router.get("/queues")
+async def openapi_list_queues(
+    key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_READ)),
+):
+    """队列列表（等价 GET /api/queues）。scope: task:read"""
+    from .queues import list_queues
+
+    return await list_queues(current_user=_owner_user(key_row["owner_username"]))
+
+
+# ============ 自己的任务列表（scope: task:read）============
+
+_TASK_LIST_FIELDS = (
+    "id, name, status, created_by, created_at, started_at, stopped_at, "
+    "total_tasks, completed_tasks, failed_tasks, error_summary, queue_id"
+)
+
+
+@router.get("/tasks")
+def openapi_list_tasks(
+    key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_READ)),
+):
+    """列出 key 绑定用户创建的全部任务（倒序），供外部脚本自查已提交的任务。
+
+    列有意与 GET /tasks/{instance_id} 的进度口径一致：不带 config_snapshot /
+    create_params（含模型 key 原文，脱敏也不如不发）。
+    """
+    owner = key_row["owner_username"]
+    with get_connection() as conn:
+        rows = conn.execute(
+            f"SELECT {_TASK_LIST_FIELDS} FROM task_instances "
+            "WHERE created_by = ? ORDER BY created_at DESC, id DESC",
+            (owner,),
+        ).fetchall()
+    return {"owner": owner, "total": len(rows), "items": [dict(r) for r in rows]}
 
 
 @router.get("/tasks/{instance_id}")

@@ -2414,11 +2414,14 @@ async def _prepare_and_launch(instance_id: str, inst: dict):
             from ..services.prestart_gate import append_main_log
             append_main_log(
                 config_path,
-                f"===== 启动前门禁 {datetime.now():%Y-%m-%d %H:%M:%S} "
-                f"实例 {instance_id} =====\n"
-                f"[fail] GATE      启动前门禁          门禁未能执行，接线层内部错误: {e}\n"
-                f"门禁汇总: 1 fail / 0 warn / 0 skip / 1 项\n"
-                f"门禁结论: 未通过，停止启动（门禁接线层异常，请检查平台日志）")
+                f"{'=' * 24} 启动前门禁 "
+                f"{datetime.now():%Y-%m-%d %H:%M:%S} "
+                f"实例 {instance_id} {'=' * 24}\n"
+                f"{datetime.now():%Y-%m-%d %H:%M:%S}|GATE|✗ fail| "
+                f"门禁未能执行，接线层内部错误: {e}\n"
+                f"状态: ✗ fail=阻断启动 / ⚠ warn=提示 / ✓ pass=通过 / – skip=不适用\n"
+                f"门禁汇总: 1 fail / 0 warn / 0 skip / 0 pass / 1 项\n"
+                f"门禁结论: ✗ 未通过，停止启动（门禁接线层异常，请检查平台日志）")
         except Exception:
             pass
         with get_connection() as conn:

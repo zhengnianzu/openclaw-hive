@@ -210,8 +210,8 @@ class TaskFileHandler(logging.Handler):
 class DropSandboxDetailFilter(logging.Filter):
     """
     过滤器: 丢掉带 record.sandbox_detail=True 的记录。
-    应用在 main.log 的 handler 上——沙箱执行 stdout/stderr 详情只写 task-<idx>.log,
-    不污染 main.log。
+    应用在控制台 StreamHandler 上——沙箱执行 stdout/stderr 详情只写 task-<idx>.log,
+    不刷进 nohup.log, 也不出现在门禁专用 main.log（后者本就不再接收 hive 日志）。
     """
     def filter(self, record: logging.LogRecord) -> bool:
         return not getattr(record, "sandbox_detail", False)
@@ -813,11 +813,14 @@ class OpenClawDistillationTask:
         """集中改写 task config，保存独立副本后上传沙箱。
 
         所有运行时字段都在这里注入：
-        - platform: sandbox_type == windows 时为 windows，否则为 linux；
+        - system: platform 按 sandbox_type 取 windows/linux，python 缺省
+          3.12、tools 缺省空列表（存在则复用）；
         - harness_type: 当前 run_config.harness_type；
         - agents[].config: 仅给 queries[].agent_name 对应的 agent 插入
           harness_md 的 __default__ 路径；
-        - gateway_ws_url: port 不为空时写入本次 OpenClaw gateway 端口。
+        - gateway_ws_url: port 不为空时写入本次 OpenClaw gateway 端口，
+          否则存在则复用、缺失补默认 ws://127.0.0.1:18789/gateway；
+        - gateway_timeout: 存在则复用、缺失补默认 7200。
 
         改写后的文件保存在 task_output_path/sandbox_task_configs/，
         不修改原始 task config。
@@ -833,11 +836,23 @@ class OpenClawDistillationTask:
             )
 
         data = json.loads(Path(config_file).read_text(encoding="utf-8"))
-        # platform 写在 system.platform(列表)
-        data.setdefault("system", {})["platform"] = [
+        # system 块：platform 总是按沙箱类型写（windows/linux）；
+        # python / tools 存在则复用、缺失补默认（3.12 / 空列表）。
+        system_conf = data.setdefault("system", {})
+        system_conf["platform"] = [
             "windows" if sandbox_type == "windows" else "linux"
         ]
+        system_conf.setdefault("python", "3.12")
+        system_conf.setdefault("tools", [])
+        # harness_type 按平台选择注入（总是写平台值）。
         data["harness_type"] = self.config.sandbox_config.harness_type
+        # 顶层通信字段「存在则复用、缺失则补默认」：
+        #   gateway_ws_url：port 注入优先（本次 gateway 端口），否则默认 18789；
+        #   gateway_timeout：缺省 7200。
+        if port is not None:
+            data["gateway_ws_url"] = f"ws://127.0.0.1:{port}/gateway"
+        data.setdefault("gateway_ws_url", "ws://127.0.0.1:18789/gateway")
+        data.setdefault("gateway_timeout", 7200)
 
         harness_configs = [
             f"__default__/{os.path.basename(md_path)}"
@@ -868,9 +883,6 @@ class OpenClawDistillationTask:
                 agent["config"] = harness_configs + [
                     item for item in agent_configs if item not in harness_configs
                 ]
-
-        if port is not None:
-            data["gateway_ws_url"] = f"ws://127.0.0.1:{port}/gateway"
 
         # 单 query 超时: 只改上传副本, 原始任务配置保持原样。
         # 放在这里而不是平台侧的配置准备流程, 是因为这是所有运行时
@@ -1203,7 +1215,7 @@ class OpenClawDistillationTask:
         sandbox_failed = (result.code != ErrorCode.SUCCESS[0]
                          or result.data["exit_code"] != 0)
 
-        # 无论成功/失败, 沙箱执行详情都进 task-<idx>.log (main.log 已过滤掉)
+        # 无论成功/失败, 沙箱执行详情都进 task-<idx>.log (控制台/其余 handler 已过滤掉)
         title = ("script execution failed" if sandbox_failed else "script execution OK")
         _log_sandbox_detail(self.logger, f"{title} — {python_file}", result,
                             level=(logging.ERROR if sandbox_failed else logging.INFO))
@@ -1630,7 +1642,7 @@ class OpenClawDistillationTask:
             recover_task_id = task_ids[-1]
 
         # 普通日志只保留一行摘要；完整 stdout/stderr 使用项目统一的边框样式，
-        # 且带 sandbox_detail 标记，不污染 main.log。
+        # 且带 sandbox_detail 标记，不会刷进 nohup.log。
         result_data = result.data or {}
         self.logger.error(
             f"[upload_traj] upload FAILED | attempts={attempt}/{attempts} | "
@@ -2237,11 +2249,11 @@ async def run_tasks(
 
     fmt = logger.handlers[0].formatter if logger.handlers else None
 
-    main_handler = logging.FileHandler(os.path.join(logs_dir, "main.log"), encoding='utf-8')
-    main_handler.setFormatter(fmt)
-    main_handler.addFilter(DropSandboxDetailFilter())  # sandbox 详情不进 main.log
-    logger.addHandler(main_handler)
-
+    # main.log 只保留启动前门禁的内容：门禁由 prestart_gate.py 在 hive 拉起前
+    # 直接写 main.log，hive 不再往里写主流程日志——控制台 StreamHandler 已把
+    # 主流程完整落到实例 nohup.log（平台拉起时 stdout/stderr 重定向，见
+    # instances.py 的 nohup.log），任务粒度内容另有 task-<idx>.log；此前
+    # 三处写两份纯属重复，且大实例（4000+ 任务）的 main.log 体积可观。
     task_handler = TaskFileHandler(logs_dir)
     task_handler.setFormatter(fmt)
     logger.addHandler(task_handler)
@@ -2315,11 +2327,9 @@ async def run_tasks(
     await _upload_records_to_obs(config)
 
     # Cleanup per-task handlers
-    logger.removeHandler(main_handler)
     logger.removeHandler(task_handler)
     ec_logger.removeHandler(task_handler)
     make_logger.removeHandler(task_handler)
-    main_handler.close()
     task_handler.close()
 
     logger.info("所有任务执行完毕！")

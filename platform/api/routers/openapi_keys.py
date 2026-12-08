@@ -31,10 +31,9 @@ from ..services import openapi_key_auth
 
 router = APIRouter(prefix="/api/openapi-keys", tags=["openapi-keys"])
 
-# 自助签发的固定 scope：提交任务 + 查自己任务的状态。
-# 不让用户自选——scope 是给以后细分用的，现在对外只有这两个接口，
-# 给个选项只会让人选错然后来问为什么 403。
-SELF_SCOPES = f"{openapi_key_auth.SCOPE_TASK_CREATE},{openapi_key_auth.SCOPE_TASK_READ}"
+# 自助签发的固定 scope：提交任务、查候选与状态。
+# 不让用户自选——给个选项只会让人选错然后来问为什么 403。
+SELF_SCOPES = ",".join(openapi_key_auth.VALID_SCOPES)
 
 
 class ApiKeyInfo(BaseModel):
