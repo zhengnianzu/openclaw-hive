@@ -538,12 +538,23 @@ class PrestartGate:
                           if query.get("evaluate")]
 
         # ---- T01：顶层字段 ----
+        # input_dir 允许缺失/为空（任务不引用 agent/skill/环境包目录，下游一律
+        # `get("input_dir") or {}` 容错）：此时 input_dir 不参与类型校验、整点
+        # 记 skip；agents / queries 仍必须存在且为 list，已配置的 input_dir
+        # 必须为 dict。
+        input_dir_value = task_config.get("input_dir")
         bad_type_fields = [field_name for field_name, field_type in
-                         (("input_dir", dict), ("agents", list),
-                          ("queries", list))
+                         (("agents", list), ("queries", list))
                          if not isinstance(task_config.get(field_name), field_type)]
-        self.check("T01.1", not bad_type_fields,
-                        f"类型错误: {bad_type_fields}", "容器类型正确")
+        if input_dir_value and not isinstance(input_dir_value, dict):
+            bad_type_fields.append("input_dir")
+        if bad_type_fields:
+            self.add("T01.1", "fail", f"类型错误: {bad_type_fields}")
+        elif not input_dir_value:
+            self.add("T01.1", "skip",
+                           "input_dir 未配置（允许为空），agents/queries 为 list")
+        else:
+            self.add("T01.1", "pass", "容器类型正确")
 
         # ---- T02.1 / T02.2：agent md 引用与文件存在性 ----
         md_agent_refs = [(index, agent) for index, agent in enumerate(agent_list)
@@ -678,7 +689,8 @@ class PrestartGate:
         #   - user_profile_dir 未配置（平台登记缺失）→ T06.1 fail，
         #     T06.2/3/4 按依赖 skip
         # （编号序：T05.4 → T06.4）
-        user_profile_dir = create_params.get("user_profile_dir") or ""
+        # user_profile_dir 经 strip_bucket 归一（去首尾斜杠 / 剥 obs:// 前缀）
+        user_profile_dir = strip_bucket(create_params.get("user_profile_dir") or "")
         if not (user_dir_config.get("path") and user_profile_dir):
             no_user_dir = not user_dir_config.get("path")
             skip_reason = ("user_dir.path 未配置" if no_user_dir
@@ -702,7 +714,9 @@ class PrestartGate:
             for check_id in ("T06.2", "T06.3", "T06.4"):
                 self.add(check_id, "skip", f"{skip_reason}，跳过")
         if user_dir_config.get("path") and user_profile_dir:
-            env_package_rel = f"{user_profile_dir}/{user_dir_config['path']}"
+            # user_dir.path 同样去首尾斜杠后拼接，杜绝 `//`（OBS 按字面量匹配）
+            env_package_rel = f"{user_profile_dir}/" \
+                              f"{str(user_dir_config['path']).strip('/')}"
             env_stem_name = user_dir_config["path"].rstrip("/").split("/")[-1]
             # T06.1 语义：user_dir.path 首段（如 environments）必须存在于
             # obs_bucket/{user_profile_download_path}/ 下。首段即 path 按 '/' 切的首段。
