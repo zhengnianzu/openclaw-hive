@@ -11,6 +11,10 @@
     </div>
 
     <div class="filter-bar">
+      <el-input v-model="idQuery" placeholder="搜索 ID" clearable size="default" style="width:140px"
+        @keyup.enter="applyFilters" @clear="applyFilters">
+        <template #prefix><el-icon><Search /></el-icon></template>
+      </el-input>
       <el-input v-model="versionQuery" placeholder="搜索版本" clearable size="default" style="width:220px"
         @keyup.enter="applyFilters" @clear="applyFilters">
         <template #prefix><el-icon><Search /></el-icon></template>
@@ -23,7 +27,7 @@
         <el-option v-for="c in creatorOptions" :key="c" :label="c" :value="c" />
       </el-select>
       <el-button @click="applyFilters">搜索</el-button>
-      <el-button v-if="versionQuery || tagFilter || creatorFilter" text @click="resetFilters">重置</el-button>
+      <el-button v-if="idQuery || versionQuery || tagFilter || creatorFilter" text @click="resetFilters">重置</el-button>
     </div>
 
     <div class="glass-card" style="padding:0;overflow:hidden">
@@ -352,6 +356,7 @@ const downloadingId = ref(null)
 const currentPage = ref(1)
 const pageSize = ref(10)
 
+const idQuery = ref('')
 const versionQuery = ref('')
 const tagFilter = ref('')
 const tags = ref([])
@@ -425,8 +430,11 @@ async function toggleEnabled(row) {
 async function loadRepos({ silent = false } = {}) {
   if (!silent) loading.value = true
   try {
-    // 筛选交给后端做，避免前端只在当前页内过滤
+    // 筛选交给后端做，避免前端只在当前页内过滤。
+    // id 非空就传给后端校验：填了非数字会得到 400「代码仓 ID 必须是数字」，
+    // 比静默忽略（界面看似没生效）更诚实。
     const params = {}
+    if (idQuery.value.trim()) params.id = idQuery.value.trim()
     if (versionQuery.value.trim()) params.version = versionQuery.value.trim()
     if (tagFilter.value) params.tag = tagFilter.value
     repos.value = await api.get('/code-repos', { params })
@@ -455,6 +463,7 @@ function applyFilters() {
 }
 
 function resetFilters() {
+  idQuery.value = ''
   versionQuery.value = ''
   tagFilter.value = ''
   creatorFilter.value = ''

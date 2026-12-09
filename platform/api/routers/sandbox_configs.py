@@ -5,7 +5,9 @@
   global + sandbox + sandbox_namespace + s3）。
 - 菜单里的每一条「沙箱配置」= 一个派生文件 settings/sandbox/<type>_<id>.yaml。
   由对应模板（linux.yaml / windows.yaml）复制而来，并按界面上的字段改写。
-- 创建任务时，把该派生文件的这些段整段替换进实例的 config.yaml。
+- 创建任务时，把该派生文件的这些段整段替换进实例的 config.yaml；
+  唯一例外是 sandbox.<key>.sandbox.env —— 以 harness 模板里的定义为准，
+  同名覆盖、独有追加（见 apply_sandbox_to_config）。
 
 DB 的 sandbox_configs 表只是索引：id / name / type / sandbox_key / file / is_default / enabled。
 不存资源、环境变量等业务字段——那些以文件为准，避免两处真相。
@@ -266,6 +268,8 @@ def _apply_summary(cfg: dict, sandbox_key: str, data: dict) -> dict:
 
 # ============================================================================
 # 任务侧：把派生文件的沙箱段整段替换进实例 config.yaml
+# （唯一例外：sandbox.<key>.sandbox.env 以 harness 模板定义为准，见
+#   apply_sandbox_to_config 里的 env 合并。）
 # ============================================================================
 
 # 从派生文件整段搬进实例 config.yaml 的顶层键，**顺序即写入 config.yaml 的顺序**：
@@ -312,6 +316,48 @@ def rewrite_config_sections(base, sections: dict = None):
     return base
 
 
+def _template_env_for_key(base, sandbox_key: str) -> list:
+    """从 harness 模板（base，OmegaConf）里取 sandbox.<key>.sandbox.env 列表。
+
+    返回纯 Python dict 的列表（便于和派生文件解析出的 env 合并）。
+    模板里没有该 sandbox key 或没有 env 时返回空列表——
+    例如模板只定义了 x86_cpu，而本次选了 windows 沙箱配置，此时
+    x86 模板 env 不应混进 windows 沙箱，跳过合并。
+    """
+    node = OmegaConf.select(base, f"sandbox.{sandbox_key}.sandbox.env")
+    if node is None:
+        return []
+    try:
+        plain = OmegaConf.to_container(node, resolve=True)
+    except Exception:
+        return []
+    if not isinstance(plain, list):
+        return []
+    return [dict(item) for item in plain if isinstance(item, dict)]
+
+
+def _merge_env(sandbox_env: list, harness_env: list) -> list:
+    """env 合并：harness 模板定义为准，同名覆盖、独有追加。
+
+    - 同名变量：harness 模板的 value 覆盖沙箱配置里的（覆盖在原有位置，
+      保持沙箱配置的变量顺序不变）；
+    - 模板独有的变量：追加到列表末尾。
+    - 非字典形态的条目（历史脏数据）原样保留，不参与同名判断。
+    """
+    merged = [dict(item) if isinstance(item, dict) else item
+              for item in (sandbox_env or [])]
+    name_index = {
+        item["name"]: pos for pos, item in enumerate(merged)
+        if isinstance(item, dict) and item.get("name")}
+    for entry in (harness_env or []):
+        name = entry.get("name")
+        if name and name in name_index:
+            merged[name_index[name]] = dict(entry)
+        else:
+            merged.append(dict(entry))
+    return merged
+
+
 def apply_sandbox_to_config(base, row: dict):
     """把沙箱配置对应的派生文件里的沙箱段，整段替换进 base（实例 config.yaml）。
 
@@ -320,6 +366,11 @@ def apply_sandbox_to_config(base, row: dict):
 
     写入规则：先按 CONFIG_SECTION_ORDER 重建顶层顺序（global/sandbox/sandbox_id_prefix/
     sandbox_namespace/s3 在前，run_config 在最后），再整体替换 base 的顶层键。
+
+    例外——env 以 harness 模板为准：整段替换会丢掉 harness 模板里
+    sandbox.<key>.sandbox.env 定义的运行所需变量（如 IMAGE_READING /
+    VL_API_URL 等），所以替换前先取出模板里该 key 的 env，同名变量用
+    模板值覆盖派生文件里的，模板独有的追加到末尾。
 
     注意：镜像**不在这里处理**。镜像独立于沙箱配置，由 apply_image() 统一写当前实例。
     """
@@ -336,6 +387,15 @@ def apply_sandbox_to_config(base, row: dict):
     sections = {k: cfg[k] for k in SANDBOX_SECTIONS if k in cfg}
     # sandbox_id_prefix 由任务表单决定（用户定稿），派生文件里的值不参与
     sections.pop("sandbox_id_prefix", None)
+
+    # env 以 harness 模板定义为准：同名覆盖、独有追加（见函数 docstring）。
+    # 必须在 rewrite_config_sections 覆盖之前从 base 里取——重排后模板的
+    # sandbox 段已被派生文件的替换掉了。
+    harness_env = _template_env_for_key(base, sandbox_key)
+    if harness_env:
+        inner = ((sections.get("sandbox") or {}).get(sandbox_key) or {})
+        inner.setdefault("sandbox", {})["env"] = _merge_env(
+            (inner.get("sandbox") or {}).get("env"), harness_env)
 
     base.sandbox_active_key = sandbox_key      # 先就位，重排时才会被放到 s3 之后
     rewrite_config_sections(base, sections)

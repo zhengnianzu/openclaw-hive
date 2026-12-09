@@ -26,6 +26,7 @@ router = APIRouter(prefix="/api/code-repos", tags=["code-repos"])
 def list_code_repos(
     tag: Optional[str] = Query(None, description="按标签精确筛选"),
     version: Optional[str] = Query(None, description="按版本模糊搜索"),
+    id: Optional[str] = Query(None, description="按 ID 精确筛选（数字）"),
     user: dict = Depends(get_current_user),
 ):
     sql = "SELECT * FROM code_repos"
@@ -36,6 +37,13 @@ def list_code_repos(
     if version:
         where.append("version LIKE ?")
         params.append(f"%{version.strip()}%")
+    if id and id.strip():
+        # 逐字符校验而不是 int() 兜异常：非数字时给出明确报错，
+        # 而不是 422 的结构化错误（前端拦截器只取 detail 字符串）。
+        if not id.strip().isdigit():
+            raise HTTPException(status_code=400, detail="代码仓 ID 必须是数字")
+        where.append("id = ?")
+        params.append(int(id.strip()))
     if where:
         sql += " WHERE " + " AND ".join(where)
     # 默认代码仓置顶：is_default DESC 让唯一那条默认记录排最前，其余仍按时间倒序。

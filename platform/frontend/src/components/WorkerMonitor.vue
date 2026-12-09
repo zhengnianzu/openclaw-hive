@@ -285,6 +285,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
 import api from '../api'
+import { copyText } from '../utils/clipboard'
 import EChart from './EChart.vue'
 
 const props = defineProps({
@@ -617,7 +618,7 @@ async function copyHint() {
   const t = logInfo.value.shell_hint
   if (!t) return
   try {
-    await navigator.clipboard.writeText(t)
+    await copyText(t)
     ElMessage.success('已复制')
   } catch {
     ElMessage.warning('复制失败，请手动选取')

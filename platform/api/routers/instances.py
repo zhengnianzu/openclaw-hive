@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -41,6 +42,11 @@ from . import sandbox_configs
 from . import resource_pools
 
 router = APIRouter(prefix="/api/instances", tags=["instances"])
+
+# 与 batch_experiments / public_api 等模块同一口径。此前本文件的
+# logger.info（镜像短名归一化）引用了未定义的 logger，只在该分支触发所以
+# 潜伏了很久——真实建实例填到镜像短名就会 NameError。
+logger = logging.getLogger(__name__)
 
 JIUWENSWARM_TYPES = {"jiuwenswarm", "jiuwenswarm-dev", "jiuwenswarm-xiaoyi"}
 DEFAULT_MAX_TTL_SECOND = 36000
@@ -1105,7 +1111,9 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
 
     # --- 沙箱配置：把派生文件的沙箱段整段替换进 config.yaml ---
     # 派生文件在 settings/sandbox/<type>_<id>.yaml，其 global/sandbox/sandbox_namespace/s3
-    # 整段覆盖到 base 上。未选沙箱配置时只重排顺序，内容用模板原样。
+    # 整段覆盖到 base 上；唯一例外是 sandbox.<key>.sandbox.env——以 harness 模板
+    # 里的定义为准（同名覆盖、独有追加），避免丢掉该 harness 运行所需的变量。
+    # 未选沙箱配置时只重排顺序，内容用模板原样。
     if req.sandbox_config_id:
         with get_connection() as conn:
             sb_row = conn.execute(

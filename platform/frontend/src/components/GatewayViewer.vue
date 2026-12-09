@@ -311,6 +311,7 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { highlightJson } from '../utils/artifacts'
+import { copyText } from '../utils/clipboard'
 import {
   buildGatewayModel, extractResponse, fmtGap, fmtGatewayTs,
   maskSecrets, normalizeMessages, maskSecret,
@@ -679,7 +680,7 @@ function fmtPct(v) {
 }
 async function copyRaw() {
   try {
-    await navigator.clipboard.writeText(rawText.value)
+    await copyText(rawText.value)
     ElMessage.success('已复制（鉴权字段已打码）')
   } catch {
     ElMessage.info('复制失败，请手动选择内容')

@@ -285,6 +285,7 @@ import TrajBlocks from './TrajBlocks.vue'
 import JsonlViewer from './JsonlViewer.vue'
 import GatewayViewer from './GatewayViewer.vue'
 import { detectTrajKind, parseTrajectory } from '../utils/trajectory.js'
+import { copyText } from '../utils/clipboard'
 import {
   fmtSize, fmtTime, groupOfEntry, groupLabel, previewKindOf, previewKindOfEntry,
   GROUPS, collectLocalRefs, rewriteLocalRefs,
@@ -1018,7 +1019,7 @@ async function copyPath() {
   if (!selected.value) return
   const p = `${task.value}/${selected.value.rel}`
   try {
-    await navigator.clipboard.writeText(p)
+    await copyText(p)
     ElMessage.success('路径已复制')
   } catch { ElMessage.info(p) }
 }

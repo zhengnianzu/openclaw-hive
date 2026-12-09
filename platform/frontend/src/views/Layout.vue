@@ -157,6 +157,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api'
+import { copyText } from '../utils/clipboard'
 import { useAuthStore } from '../stores/auth'
 import { useHarnessStore } from '../stores/harness'
 import { useNotificationStore } from '../stores/notification'
@@ -267,7 +268,7 @@ async function revokeKey() {
 
 async function copyKey() {
   try {
-    await navigator.clipboard.writeText(newKey.value)
+    await copyText(newKey.value)
     ElMessage.success('已复制')
   } catch {
     // http 下 clipboard API 不可用（非安全上下文），提示手动复制而不是静默失败
