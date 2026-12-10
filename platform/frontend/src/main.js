@@ -4,7 +4,7 @@ import { ElLoading } from 'element-plus'
 import 'element-plus/dist/index.css'
 import {
   ArrowDown, Bell, Box, CircleCheckFilled, CircleCloseFilled, Coin, Cpu, DataAnalysis,
-  Delete, Document, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, List,
+  Delete, Document, Download, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, List,
   Loading, Lock, Monitor, Notebook, Plus, Reading, Search, Setting, SwitchButton, Timer,
   Tools, User,
 } from '@element-plus/icons-vue'
@@ -30,7 +30,7 @@ app.use(ElLoading)
 
 const icons = {
   ArrowDown, Bell, Box, CircleCheckFilled, CircleCloseFilled, Coin, Cpu, DataAnalysis,
-  Delete, Document, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, List,
+  Delete, Document, Download, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, List,
   Loading, Lock, Monitor, Notebook, Plus, Reading, Search, Setting, SwitchButton, Timer,
   Tools, User,
 }

@@ -14,6 +14,11 @@
           <el-button v-if="authStore.isAdmin" type="primary" @click="openPublish">
             发布为通知
           </el-button>
+          <!-- 下载走带 JWT 的 axios 拿 blob，不能直接 <a href>（会 401）；
+               后端生成自包含 HTML：内联 CSS、图片 base64 内嵌，离线可直接打开 -->
+          <el-button @click="downloadDoc" :loading="downloading">
+            <el-icon><Download /></el-icon> 下载
+          </el-button>
         </div>
       </template>
     </el-page-header>
@@ -150,6 +155,31 @@ async function doPublish() {
     }
   } finally {
     publishing.value = false
+  }
+}
+
+// 下载：走带 JWT 的 axios 拿 blob（直接 <a href> 会 401），再就地保存。
+// 后端固定返回自包含 HTML（内联 CSS、图片 base64），文件名按标题拼
+// （与后端 _download_filename 的非法字符口径一致）。
+const downloading = ref(false)
+async function downloadDoc() {
+  downloading.value = true
+  try {
+    const blob = await api.get(`/wiki/documents/${doc.value.slug}/download`, {
+      responseType: 'blob',
+    })
+    const safeName = (doc.value.title || doc.value.slug || 'document')
+      .replace(/[\\/:*?"<>|\r\n\t]/g, '_').replace(/^[. ]+|[. ]+$/g, '')
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `${safeName || 'document'}.html`
+    a.click()
+    URL.revokeObjectURL(a.href)
+    ElMessage.success(`已下载 ${a.download}`)
+  } catch {
+    ElMessage.error('下载失败')
+  } finally {
+    downloading.value = false
   }
 }
 

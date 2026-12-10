@@ -16,8 +16,8 @@ from datetime import datetime
 from io import BytesIO
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from ..core.database import get_connection
@@ -330,6 +330,168 @@ def get_document(slug: str, user: dict = Depends(get_current_user)):
     return WikiDocumentDetail(
         **_to_list_item(rec, {rec.get("category_id"): rec.get("category", "")}).model_dump(),
         content_md=rec["content_md"],
+    )
+
+
+# ============================================================================
+# 下载：md 原文 / 自包含 html
+# ============================================================================
+
+# 文件名里这些字符在 Windows/macOS/Linux 至少一家是非法的，一律替换成下划线
+_BAD_FILENAME_RE = re.compile(r'[\\/:*?"<>|\r\n\t]')
+
+
+def _download_filename(rec: dict, ext: str) -> str:
+    name = _BAD_FILENAME_RE.sub("_", (rec.get("title") or "").strip())
+    name = name.strip(" .") or (rec.get("slug") or "document")
+    return f"{name}.{ext}"
+
+
+# html 里 <img src="/api/wiki/assets/x.webp">
+_HTML_IMG_ASSET_RE = re.compile(r'src="(/api/wiki/assets/([A-Za-z0-9._-]+))"')
+# 以及 <a href="/api/wiki/assets/x.webp">（img 之外的超链接，内嵌没意义，改绝对 URL）
+_HTML_HREF_ASSET_RE = re.compile(r'(href=")(/api/wiki/assets/[A-Za-z0-9._-]+)(")')
+
+# 内嵌总量上限：图片已压到最长边 1600px 的 WebP（单图一般 <300KB），一篇文档
+# 16MB 封顶——超过的图不再内嵌、退回绝对 URL，避免下载文件大到打不开。
+_MAX_INLINE_ASSET_BYTES = 16 * 1024 * 1024
+
+
+def _inline_html_assets(html: str, base: str) -> str:
+    """把 HTML 里的站内图片 <img> 内嵌为 data URI，其余资源链接改绝对 URL。
+
+    内嵌后整个文件不再依赖平台：离线双击打开图片照常显示。
+    图片文件缺失 / 超总量上限时退回 `<base>/api/wiki/assets/…` 绝对 URL。
+    """
+    import base64
+
+    inlined_total = 0
+
+    def _img_repl(m):
+        nonlocal inlined_total
+        fallback = f'src="{base}{m.group(1)}"' if base else m.group(0)
+        name = m.group(2)
+        path = os.path.join(assets_dir(), name)
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return fallback                       # 图片文件不在了：退绝对 URL
+        if inlined_total + len(data) > _MAX_INLINE_ASSET_BYTES:
+            return fallback                       # 超上限：不再内嵌
+        inlined_total += len(data)
+        mime = "image/gif" if name.endswith(".gif") else "image/webp"
+        encoded = base64.b64encode(data).decode("ascii")
+        return f'src="data:{mime};base64,{encoded}"'
+
+    html = _HTML_IMG_ASSET_RE.sub(_img_repl, html)
+    if base:
+        html = _HTML_HREF_ASSET_RE.sub(
+            lambda m: f"{m.group(1)}{base}{m.group(2)}{m.group(3)}", html)
+    return html
+
+
+def _doc_to_standalone_html(rec: dict) -> str:
+    """把一篇文档渲染成**自包含** HTML（内联 CSS，无外部依赖，可离线打开）。
+
+    用后端的 python-markdown 渲染（extensions=extra 覆盖表格/围栏代码/脚注）。
+    与前端 markdown-it 的渲染细节略有差异（如无高亮），但下载的是离线快照，
+    保真目标是「干净可读」而非与界面逐像素一致。
+
+    文档正文仅 admin 可写（wiki 写权限），所以渲染结果不做 HTML 清洗——
+    信任级别与正文本身一致。
+    """
+    import html as _html
+    import markdown as _markdown
+
+    body_html = _markdown.markdown(
+        rec.get("content_md") or "",
+        extensions=["extra", "sane_lists", "toc"],
+    )
+    title = _html.escape(rec.get("title") or rec.get("slug") or "文档")
+    meta_bits = []
+    for label, key in (("分类", "category"), ("标签", "tags"), ("作者", "author"),
+                       ("最后更新", "updated_at")):
+        val = (rec.get(key) or "").strip()
+        if val:
+            meta_bits.append(f"{_html.escape(label)}：{_html.escape(val)}")
+    meta_html = " · ".join(meta_bits)
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+  body {{ box-sizing: border-box; margin: 0; padding: 40px 16px;
+         font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         color: #1f2328; line-height: 1.7; background: #fff; }}
+  .container {{ max-width: 860px; margin: 0 auto; }}
+  h1 {{ font-size: 28px; border-bottom: 1px solid #d0d7de;
+       padding-bottom: 8px; margin-top: 8px; }}
+  h2 {{ font-size: 22px; border-bottom: 1px solid #d0d7de; padding-bottom: 6px; }}
+  h3 {{ font-size: 18px; }} h4 {{ font-size: 16px; }}
+  .meta {{ color: #656d76; font-size: 13px; margin-bottom: 24px; }}
+  a {{ color: #0969da; text-decoration: none; }}
+  a:hover {{ text-decoration: underline; }}
+  code {{ background: #f6f8fa; padding: 2px 6px; border-radius: 4px;
+         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+         font-size: 90%; }}
+  pre {{ background: #f6f8fa; border-radius: 8px; padding: 14px; overflow-x: auto; }}
+  pre code {{ background: none; padding: 0; font-size: 13px; }}
+  blockquote {{ margin: 0; padding: 4px 16px; color: #656d76;
+               border-left: 4px solid #d0d7de; }}
+  table {{ border-collapse: collapse; }} th, td {{ padding: 6px 13px;
+          border: 1px solid #d0d7de; }} th {{ background: #f6f8fa; }}
+  img {{ max-width: 100%; }}
+  hr {{ border: none; border-top: 1px solid #d0d7de; }}
+</style>
+</head>
+<body>
+<div class="container">
+<h1>{title}</h1>
+<div class="meta">{meta_html}</div>
+{body_html}
+</div>
+</body>
+</html>
+"""
+
+
+@router.get("/documents/{slug}/download")
+def download_document(
+    slug: str,
+    request: Request = None,
+    user: dict = Depends(get_current_user),
+):
+    """下载单篇文档：自包含 HTML（内联 CSS、图片 base64 内嵌，离线可直接打开）。
+
+    读权限与 GET /documents/{slug} 一致（所有登录用户）。
+    Content-Disposition 用 RFC 5987（filename*=UTF-8''…）——标题通常是中文，
+    旧式 filename= 会变成下划线。
+
+    图片的站内路径（/api/wiki/assets/<uuid>.webp，免登录读取）在离线文件里
+    不可用，这里把 <img> 内嵌为 data URI（真·离线自包含，无需平台可达）；
+    图片缺失或超出内嵌总量上限时退回 `<base>/api/wiki/assets/…` 绝对 URL。
+    基地址取请求方实际访问的 host（request.base_url），不读配置——平台可能
+    以多个入口（域名/IP）被访问，配置写死只会猜错其中一些。
+    """
+    from urllib.parse import quote
+
+    _check_slug(slug)
+    rec = wiki_store.load_doc(slug)
+    if not rec:
+        raise HTTPException(status_code=404, detail="文档不存在")
+
+    base = str(request.base_url).rstrip("/") if request is not None else ""
+    content = _inline_html_assets(_doc_to_standalone_html(rec), base)
+    filename = _download_filename(rec, "html")
+    return Response(
+        content=content,
+        media_type="text/html; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+        },
     )
 
 
