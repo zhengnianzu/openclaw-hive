@@ -2088,6 +2088,9 @@ async function prefillFromCopy(batchId) {
       for (const k of ('concurrent_num','max_ttl_second','start_index','suffix_api_keys','proxy_enable')) {
         if (common[k] !== undefined && common[k] !== null) form.value.common[k] = common[k]
       }
+      // 本地网关：与单实例「复制」一致，老实验继承来的 false 不算用户显式关闭，
+      // 复制一律回到默认开启；真要关再自己切。
+      form.value.common.proxy_enable = true
       form.value.common.sandbox_config_id = common.sandbox_config_id ?? 0
       form.value.common.code_repo_id = common.code_repo_id ?? null
       if (Array.isArray(common.agents)) {

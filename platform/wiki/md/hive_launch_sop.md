@@ -1,6 +1,15 @@
 ---
-name: task-validate
-description: Hive 批跑启动前门禁：平台上所有实例在启动链路中先校验、通过后才运行 hive.py。权威实现为平台内建模块 platform/api/services/prestart_gate.py（instances.py 的 _prepare_and_launch 在实例准备完成后、拉起 hive.py 之前调用，任一 gate 校验不过即置实例 failed、不启动沙箱）；校验点的类别与门禁类型由 platform/settings/prestart_gate_checks.json 配置，改完下次启动即生效。当用户要求「校验实例 / 排查启动失败 / 调整门禁校验点」时使用。
+title: Hive 批跑——启动前门禁
+category: 平台使用
+tags:
+- 批跑
+summary: Hive 批跑 · 启动前门禁详细说明
+is_pinned: true
+sort_order: 100
+author: admin
+updated_by: admin
+created_at: '2026-12-09T11:06:47.139029'
+updated_at: '2026-12-09T11:06:47.139040'
 ---
 
 # Hive 批跑 · 启动前门禁

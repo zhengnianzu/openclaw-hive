@@ -22,6 +22,7 @@ import re
 import random
 import shutil
 import subprocess
+import tarfile
 import threading
 import time
 import traceback
@@ -86,6 +87,34 @@ _current_task_idx = contextvars.ContextVar('current_task_idx', default=None)
 OBS_DOWNLOAD_TIMEOUT = 1200
 OBS_UPLOAD_TIMEOUT = 900
 THROTTLE_FLOOR = 50
+
+# 本地网关（llm_proxy_lite）随 main_code_tar 分发，并非所有代码包都带它：
+# 历史 openclaw-task 版本和 DSH 分支都没有这个模块（实测 60 个 tar 里只有少数几个有）。
+# proxy_enable 默认开启后，必须先确认代码包真的自带该模块，否则改写 URL 到
+# 127.0.0.1:5001 会把任务全跑挂，所以按 tar 路径缓存一次索引扫描结果。
+_PROXY_TAR_CACHE: dict[str, bool] = {}
+
+
+def _code_tar_has_llm_proxy(tar_path: str) -> bool:
+    """main_code_tar 里是否包含 llm_proxy_lite/app.py。
+
+    只看 tar 的文件名索引（不读内容），单个 tar 约 1 MB、几十毫秒；
+    结果按路径缓存，一个实例（多 task）只扫一次。异常一律当「没有」，
+    宁可少一层网关，也不要让任务因为探测失败而中止。
+    """
+    if not tar_path:
+        return False
+    cached = _PROXY_TAR_CACHE.get(tar_path)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        with tarfile.open(tar_path, "r:*") as tf:
+            ok = any(n.endswith("llm_proxy_lite/app.py") for n in tf.getnames())
+    except Exception:
+        ok = False
+    _PROXY_TAR_CACHE[tar_path] = ok
+    return ok
 
 
 @dataclass(frozen=True)
@@ -425,11 +454,34 @@ class OpenClawDistillationTask:
     _run_main_script_windows = _run_main_script_windows
     _read_remote_log = _read_remote_log
 
+    def _proxy_active(self) -> bool:
+        """本地网关是否真正生效：开关打开 **且** 代码包自带 llm_proxy_lite。
+
+        proxy_enable 现在默认开启（新建/复制实例都默认带上网关日志），但历史
+        openclaw-task 版本和 DSH 分支的 tar 里没有 llm_proxy_lite。那种情况必须
+        整体跳过：_prepare_local_configs 会先把 base_url 改写到 127.0.0.1:5001，
+        再在沙箱里 python llm_proxy_lite/app.py —— 模块不存在时每个任务都会 C005，
+        模型流量也会指向不存在的本地端口，等于把整个实例跑挂。
+        跳过一次只警告一行，避免多 task 刷屏。
+        """
+        if not self.config.proxy_enable:
+            return False
+        if _code_tar_has_llm_proxy(self.config.main_code_tar):
+            return True
+        if not self._proxy_warned:
+            self._proxy_warned = True
+            self.logger.warning(
+                "proxy_enable=true 但 main_code_tar 不含 llm_proxy_lite，已跳过本地网关: "
+                f"{self.config.main_code_tar}"
+            )
+        return False
+
     def __init__(self, config: TaskConfig):
         self.logger = logger
         self.config = config
         self.complete_record_file: str = ""
         self.failed_record_file: str = ""
+        self._proxy_warned = False
 
         yaml_config = load_yaml_config(self.config.run_config_file)
         self.global_config = yaml_config
@@ -517,7 +569,7 @@ class OpenClawDistillationTask:
         shutil.copy2(self.config.sandbox_config.user_proxy_model_local_file, self.local_model_config_file)
 
         # 1) 可选代理 URL 改写：和 suffix_api_keys 一样只修改当前沙箱副本。
-        if self.config.proxy_enable:
+        if self._proxy_active():
             self.local_proxy_config_file = str(local_dir / PROXY_CONFIG_NAME)
             try:
                 proxy_config = build_proxy_config_and_rewrite(
@@ -582,7 +634,7 @@ class OpenClawDistillationTask:
 
     async def _upload_proxy_config(self) -> None:
         """Upload per-sandbox proxy_config.json into the extracted main code."""
-        if not self.config.proxy_enable:
+        if not self._proxy_active():
             return
         PathCls = (
             PureWindowsPath
@@ -602,7 +654,7 @@ class OpenClawDistillationTask:
 
     async def _setup_llm_proxy(self, data_config_file: str, sandbox_type: str) -> None:
         """Prepare configs, upload routing and start the optional proxy plugin."""
-        if not self.config.proxy_enable:
+        if not self._proxy_active():
             return
         await asyncio.to_thread(self._prepare_local_configs, data_config_file, None)
         await self._upload_proxy_config()
@@ -739,7 +791,7 @@ class OpenClawDistillationTask:
 
     async def _start_llm_proxy(self, sandbox_type: str) -> None:
         """Start openclaw-task's bundled llm_proxy_lite module in the sandbox."""
-        if not self.config.proxy_enable:
+        if not self._proxy_active():
             return
         if not self.proxy_ports:
             raise HiveError("C005", detail="llm proxy config has no listener ports")
@@ -1719,7 +1771,7 @@ class OpenClawDistillationTask:
             (sandbox_cfg.result_workdir, bucket_path),
             (task_logs, bucket_path),
         ]
-        if self.config.proxy_enable:
+        if self._proxy_active():
             # 用量统计: 时机/路径/尽力而为语义见 _gen_proxy_summary 注释
             await self._gen_proxy_summary(
                 sandbox_type, str(PathCls(sandbox_cfg.workspace, code_stem))
@@ -2391,7 +2443,13 @@ def main() -> None:
     print(f"  Start index: {start_index}, Total: {total_num}, Concurrent: {concurrent_num}")
     print(f"  OBS user_config: {run_cfg.obs.user_config_download_path}")
     print(f"  OBS user_profile: {run_cfg.obs.user_profile_download_path}")
-    print(f"  LLM proxy: {'enabled' if bool(run_cfg.get('proxy_enable', False)) else 'disabled'}")
+    _proxy_on = bool(run_cfg.get("proxy_enable", False))
+    _proxy_supported = _code_tar_has_llm_proxy(str(task_dict.get("main_code_tar") or ""))
+    if _proxy_on and not _proxy_supported:
+        _proxy_desc = "requested but skipped (main_code_tar 不含 llm_proxy_lite)"
+    else:
+        _proxy_desc = "enabled" if _proxy_on else "disabled"
+    print(f"  LLM proxy: {_proxy_desc}")
     print(f"  Output dir: {task_dict['task_output_path']}")
     print("=" * 60)
 

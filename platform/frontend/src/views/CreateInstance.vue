@@ -296,7 +296,8 @@
           <el-form-item label="启动本地代理">
             <el-switch v-model="form.proxy_enable" active-text="开启" inactive-text="关闭" />
             <div style="font-size:12px;color:#999;margin-top:4px">
-              开启后沙箱内启动本地代理：模型流量经本地端口转发并记录轨迹日志。默认关闭
+              开启后沙箱内启动本地代理：模型流量经本地端口转发，并在交付物里记录完整请求日志（logs_proxy）。默认开启；
+              代码包不含 llm_proxy_lite 时会自动跳过
             </div>
           </el-form-item>
 
@@ -526,7 +527,10 @@ const form = ref({
   max_ttl_second: 36000,
   model_api_key: '', model_base_url: '', model_api_type: '', model_id: '',
   suffix_api_keys: true,
-  proxy_enable: false,
+  // 本地网关默认开启：网关日志（logs_proxy）是「交付物 → 本地网关」与
+  // 代理用量统计的唯一来源，默认关掉会让大多数实例没有这份数据。
+  // 需要关掉时用户显式切到「关闭」。
+  proxy_enable: true,
   user_proxy_model_name: '', user_proxy_api_key: '', user_proxy_base_url: '',
   harness_type: 'openclaw',
   code_repo_id: null,
@@ -969,6 +973,9 @@ onMounted(async () => {
       // 历史实例的 suffix_api_keys 统一是 false（迁移默认值），直接继承会让
       // 「复制」出来的新任务默认关闭后缀。复制时回到当前默认值，用户仍可手动改。
       form.value.suffix_api_keys = true
+      // 本地网关同理：proxy_enable 过去默认 false，历史实例直接继承会让复制出的
+      // 新任务丢掉网关日志。复制一律回到「默认开启」，用户要关再自己切。
+      form.value.proxy_enable = true
       form.value.name = params.name + '-copy'
       form.value.task_name = genTaskId()
       // 重跑失败场景: 透传 copy_complete_from, 后端创建时搬源实例 complete.jsonl
