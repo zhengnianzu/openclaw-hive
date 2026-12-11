@@ -95,7 +95,7 @@ query 依赖数据文件（表格、文档、图片等）时，须提供**源文
    - `to_simulator`：评估结论是否回灌 `user_simulator`；生成固定 `true`。
 2. **评分材料单文件约定**：全部评分材料写入**一个文件** `simple_eval_rubrics.json`（随环境包生成于 `user_dir.path` 下），内含两个顶层键：
    - **`rubrics`**：评分项数组，每条——`id`（唯一标识，如 `G1`/`C1`，供 bucket_map 引用）；`when`（`gate` / `per_turn` / `final`，**仅 gate 参与一票否决**）；`evaluator`（`llm_judge` / `oracle_cmp` / `program`）；`text`（判定内容描述）；`formula`（可选，半形式化判据）；`gt_ref`（可选，ground-truth 引用路径，仅 `oracle_cmp` 需要）；
-   - **`scoring`**：`gate_zero`（gate 失败总分归零，生成固定 `true`）；`weights`（维度权重映射，如 `{"correctness": 0.6, "process": 0.2, "provenance": 0.2}`）；`bucket_map`（rubric id → 评分维度分桶）。
+   - **`scoring`**：`gate_zero`（gate 失败总分归零，生成固定 `true`）；`weights`（维度权重映射，如 `{"correctness": 0.6, "process": 0.2, "provenance": 0.2}`）；`bucket_map`（**评分维度 → rubric id 列表**，如 `{"correctness": ["C1", "C2"]}`）。方向只有这一种：键是维度名、值是 rubric id 数组
 3. **引用与解引用**：`rubrics_ref="simple_eval_rubrics.json#/rubrics"`、`scoring_ref="simple_eval_rubrics.json#/scoring"` 同时指向该文件，`#` 后为 JSON-Pointer。合规形态：引用形如 `<文件名>#/<指针>`；引用文件必须存在于 `user_dir.path` 下、可解析为合法 JSON、含指针首段指定的顶层键。
 4. **rubrics 定制**：可按任务序号提供自定义 rubric 数组；缺省用通用模板——1 条 `gate`（核心交付物已产出，一票否决）+ `correctness` / `process` 加权评分项，按 id 首字母分桶（`G`=gate、`C`=correctness、`P`=process、`V`=provenance），空桶自动剔除。
 

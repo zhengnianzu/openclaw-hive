@@ -19,6 +19,8 @@ platform/settings/sandbox/
         ▼
 创建任务时：把派生文件的 global/sandbox/sandbox_namespace/s3
            **整段替换**进实例 config.yaml
+           （例外：sandbox.<key>.sandbox.env 以 harness 模板定义为准，
+             同名覆盖、独有追加，避免丢掉该 harness 运行所需变量）
         │
         ▼
 instances/<id>/config.yaml
@@ -26,6 +28,8 @@ instances/<id>/config.yaml
    env_make: ...        ← 来自 harness 模板（保留不动）
    run_config: ...      ← 来自 harness 模板 + 平台改写
    global/sandbox/sandbox_namespace/s3  ← 来自派生文件（整段替换）
+   sandbox.<key>.sandbox.env            ← 沙箱配置 env + harness 模板 env 合并
+                                         （同名以 harness 模板为准，模板独有的追加在末尾）
 ```
 
 **DB 只存索引**（`sandbox_configs` 表）：`id / name / sandbox_type / sandbox_key / file / is_default / enabled / description`。
@@ -40,7 +44,7 @@ instances/<id>/config.yaml
 | [api/core/database.py](api/core/database.py) | `sandbox_configs` 索引表（只 9 列） |
 | [api/models/sandbox_config.py](api/models/sandbox_config.py) | `Create` / `Update` / `Info` / `FileContent` |
 | [api/routers/sandbox_configs.py](api/routers/sandbox_configs.py) | CRUD + `apply_sandbox_to_config()` + 文件读写 + `ensure_defaults()` |
-| [api/routers/instances.py](api/routers/instances.py) | `create_instance` 调 `apply_sandbox_to_config()` 整段替换 |
+| [api/routers/instances.py](api/routers/instances.py) | `create_instance` 调 `apply_sandbox_to_config()` 整段替换（env 例外，以 harness 模板为准合并） |
 | [../hive.py](../hive.py) | 解除 `build_make_config("x86_cpu")` 硬编码，改读 `sandbox_active_key` |
 | [frontend/src/views/SandboxConfigs.vue](frontend/src/views/SandboxConfigs.vue) | 列表页 + 五面板编辑弹窗 + 源文件面板 |
 | [frontend/src/views/CreateInstance.vue](frontend/src/views/CreateInstance.vue) | 「沙箱配置」下拉 |

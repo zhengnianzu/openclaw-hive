@@ -15,7 +15,12 @@ MASK_PLACEHOLDER = "****"
 
 # create_params 里承载 key 的字段。顶层两个 + agents[] 里的 api_key。
 # 抽样 400 个实例遍历全部字段路径确认：除这三处外没有别的 key 字段。
-CREATE_PARAM_KEY_FIELDS = ("model_api_key", "user_proxy_api_key")
+# 环境变量配置新增的 serper_api_key / vl_api_key（注入 config.yaml 的 env）同列：
+# mask_create_params 与 collect_secret_values 共用这份清单，缺了会漏脱敏。
+CREATE_PARAM_KEY_FIELDS = (
+    "model_api_key", "user_proxy_api_key",
+    "serper_api_key", "vl_api_key",
+)
 AGENT_KEY_FIELD = "api_key"
 
 
@@ -60,6 +65,17 @@ def mask_create_params(params: dict) -> dict:
                 a = {**a, AGENT_KEY_FIELD: mask_secret(a[AGENT_KEY_FIELD])}
             new_agents.append(a)
         masked["agents"] = new_agents
+    # 自定义环境变量里名字带 KEY/TOKEN/SECRET/PASSWORD 的，值同样按 key 打码
+    extra_envs = masked.get("extra_envs")
+    if isinstance(extra_envs, list):
+        new_envs = []
+        for ev in extra_envs:
+            if (isinstance(ev, dict) and ev.get("value")
+                    and any(k in str(ev.get("name") or "").upper()
+                            for k in ("KEY", "TOKEN", "SECRET", "PASSWORD"))):
+                ev = {**ev, "value": mask_secret(ev["value"])}
+            new_envs.append(ev)
+        masked["extra_envs"] = new_envs
     return masked
 
 
@@ -79,6 +95,13 @@ def collect_secret_values(params: dict) -> list[str]:
     for a in (params.get("agents") or []):
         if isinstance(a, dict):
             values.append(a.get(AGENT_KEY_FIELD))
+    # 环境变量配置的自定义环境变量：名字带 KEY/TOKEN/SECRET/PASSWORD 的，
+    # 值会原样进 config.yaml 的 env，配置文件 tab 要一并替换脱敏。
+    for ev in (params.get("extra_envs") or []):
+        if isinstance(ev, dict):
+            name = str(ev.get("name") or "").upper()
+            if any(k in name for k in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
+                values.append(ev.get("value"))
     seen = set()
     out = []
     for v in values:

@@ -43,6 +43,7 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ArrowRight, CopyDocument } from '@element-plus/icons-vue'
+import { copyText } from '../utils/clipboard'
 
 const props = defineProps({
   // [{ key, title, icon, desc, columns: [{ prop, label, width?, minWidth? }], rows, data? }]
@@ -76,7 +77,7 @@ async function copyActive() {
   const g = activeGroup.value
   if (!g) return
   try {
-    await navigator.clipboard.writeText(JSON.stringify(g.data ?? g.rows, null, 2))
+    await copyText(JSON.stringify(g.data ?? g.rows, null, 2))
     ElMessage.success('已复制到剪贴板')
   } catch {
     ElMessage.warning('复制失败，请手动选择文本')

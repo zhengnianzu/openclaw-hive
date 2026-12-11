@@ -1024,10 +1024,8 @@ def _classify_task_stdout(stdout: str) -> tuple[str, str]:
       1. 存在「Task_Done」标记（hermes: 任务完成【Task_Done】/ pi、openclaw 等：
          【Task_Done】）→ 一票通过，返回无错误 —— 中间过程的工具报错
          （Traceback / ModuleNotFound 等）都只是 agent 的正常试错，不算失败；
-      2. hermes 完成语「🎉 Conversation completed after N ... API call(s)」
-         → 视为正常结束（hermes 无 Task_Done 标记时以它为准），同样一票通过；
-      3. 以上都没有时，倒序查找 T 类错误短语（最后出现者优先）；
-      4. 兜底 Traceback → T010。
+      2. 以上都没有时，倒序查找 T 类错误短语（最后出现者优先）；
+      3. 兜底 Traceback → T010。
     """
     stdout = _strip_api_use_lines(stdout)
     if not stdout:
@@ -1035,11 +1033,6 @@ def _classify_task_stdout(stdout: str) -> tuple[str, str]:
 
     # ---- 优先级 1: Task_Done 一票决定权（两种标记形态都认） ----
     if "【Task_Done】" in stdout or "任务完成【Task_Done】" in stdout:
-        return "", ""
-
-    # ---- 优先级 2: hermes 完成语 ----
-    # 示例: "🎉 Conversation completed after 18 OpenAI-compatible API call(s)"
-    if re.search(r"🎉 Conversation completed after \d+ .{0,40}API call", stdout):
         return "", ""
 
     best_pos = -1

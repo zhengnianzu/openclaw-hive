@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -41,6 +42,11 @@ from . import sandbox_configs
 from . import resource_pools
 
 router = APIRouter(prefix="/api/instances", tags=["instances"])
+
+# 与 batch_experiments / public_api 等模块同一口径。此前本文件的
+# logger.info（镜像短名归一化）引用了未定义的 logger，只在该分支触发所以
+# 潜伏了很久——真实建实例填到镜像短名就会 NameError。
+logger = logging.getLogger(__name__)
 
 JIUWENSWARM_TYPES = {"jiuwenswarm", "jiuwenswarm-dev", "jiuwenswarm-xiaoyi"}
 DEFAULT_MAX_TTL_SECOND = 36000
@@ -1106,7 +1112,9 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
 
     # --- 沙箱配置：把派生文件的沙箱段整段替换进 config.yaml ---
     # 派生文件在 settings/sandbox/<type>_<id>.yaml，其 global/sandbox/sandbox_namespace/s3
-    # 整段覆盖到 base 上。未选沙箱配置时只重排顺序，内容用模板原样。
+    # 整段覆盖到 base 上；唯一例外是 sandbox.<key>.sandbox.env——以 harness 模板
+    # 里的定义为准（同名覆盖、独有追加），避免丢掉该 harness 运行所需的变量。
+    # 未选沙箱配置时只重排顺序，内容用模板原样。
     if req.sandbox_config_id:
         with get_connection() as conn:
             sb_row = conn.execute(
@@ -1131,10 +1139,62 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     _img_req = _normalize_image_name(req.image_name or "")
     if _img_req != (req.image_name or ""):
         logger.info(f"实例 {req.name} 镜像短名归一化: {req.image_name!r} → {_img_req!r}")
+    # 镜像必须启用：停用（enabled=0）的镜像只在高级配置下拉里被过滤，但复制实例
+    # 会从源实例把 image_name 原样带回来，仍可能指向一个已停用的地址。这里按
+    # images 表反查后强拦，覆盖前端 + 批量 + openapi 全部创建路径。查不到（手填
+    # 未注册地址）保持原样，与 _normalize_image_name 的「不遮掩」口径一致。
+    if _img_req:
+        with get_connection() as conn:
+            _img_enabled = conn.execute(
+                "SELECT enabled FROM images WHERE address = ?", (_img_req,)
+            ).fetchone()
+        if _img_enabled is not None and not _img_enabled["enabled"]:
+            raise HTTPException(
+                status_code=400,
+                detail="镜像已被停用，请使用推荐版镜像和代码仓",
+            )
     sandbox_configs.apply_image(base, _img_req)
     # 三层超时全部由沙箱 TTL 派生，不依赖任务 configs 内容，创建阶段即是终值，
     # 启动准备阶段不再重算（因此用户手改实例 config.yaml 的超时能保留下来）。
     _apply_timeout_settings(base, max_ttl_second)
+
+    # --- 环境变量配置：注入/覆盖生效沙箱的 env ---
+    # 语义见 InstanceCreate 字段注释：空 = 不干预（沿用 harness 模板与沙箱配置
+    # 合并出的 env）；填了 = 同名覆盖、不存在追加。必须放在 apply_sandbox_to_config
+    # 之后 —— 那一步会整段替换 sandbox 段，先注入会被覆盖掉。
+    tool_env = []
+    if (req.serper_api_url or "").strip():
+        tool_env.append(
+            {"name": "SERPER_API_URL", "value": req.serper_api_url.strip()})
+    if (req.serper_api_key or "").strip():
+        tool_env.append(
+            {"name": "SERPER_API_KEY", "value": req.serper_api_key.strip()})
+    if req.image_reading:
+        # 开启才强制 VL 三件套；关闭 = 完全不干预（保留 harness 模板的 IMAGE_READING 值）
+        vl_missing = [
+            label for label, v in (
+                ("VL_API_URL", req.vl_api_url),
+                ("VL_API_KEY", req.vl_api_key),
+                ("VL_MODEL_ID", req.vl_model_id),
+            ) if not (v or "").strip()
+        ]
+        if vl_missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"开启 image-reading 后 {'、'.join(vl_missing)} 为必填",
+            )
+        tool_env.append({"name": "IMAGE_READING", "value": "on"})
+        tool_env.append({"name": "VL_API_URL", "value": req.vl_api_url.strip()})
+        tool_env.append({"name": "VL_API_KEY", "value": req.vl_api_key.strip()})
+        tool_env.append({"name": "VL_MODEL_ID", "value": req.vl_model_id.strip()})
+    for ev in (req.extra_envs or []):
+        name = (ev.name or "").strip()
+        if not name:
+            continue           # 空名行跳过（前端加了行没填就提交）
+        tool_env.append({"name": name, "value": ev.value or ""})
+    if tool_env:
+        applied = sandbox_configs.apply_env_overrides(base, tool_env)
+        logger.info(f"实例 {req.name} 环境变量配置注入 env: {applied}")
 
     # 写入 config.yaml 的路径必须是相对路径（不含 obs://bucket/）。
     # 前端统一改为存完整路径后，这里需要剥桶名；历史相对路径剥完不变。
@@ -1203,6 +1263,13 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
             repo_row = conn.execute("SELECT * FROM code_repos WHERE id = ?", (req.code_repo_id,)).fetchone()
         if repo_row:
             repo = dict(repo_row)
+            # 代码仓必须启用：前端下拉已过滤 enabled=0，但复制实例/批量/openapi
+            # 会把源实例的 code_repo_id 原样带回来，可能指向已停用的仓。
+            if not repo.get("enabled"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="代码仓已被停用，请使用推荐版镜像和代码仓",
+                )
             # 两种来源的 tar 路径规则一致（不含 commit 层），这里不做下载，
             # 真正的拉取/打包留给准备阶段（见 _prepare_instance）。
             tar_path = repo_tar_path(repo)
@@ -1782,8 +1849,14 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
             entry = {}
             if ag.model:
                 entry["model"] = ag.model
-            if ag.provider:
-                entry["provider"] = ag.provider
+            # 非 user_simulator 的 agent 自动注入 provider=local-{agent-name}。
+            # 前端已不提供 provider 字段，此处统一后端生成（evaluator 等多角色共用）；
+            # user_simulator 保持无 provider（prestart_gate R01.4 校验该约束），
+            # 即便模板/历史数据带了 provider 也一并忽略。
+            provider_name = (ag.name or "").strip()
+            if provider_name and provider_name != "user_simulator":
+                entry["provider"] = f"local-{provider_name}"
+                ag.provider = entry["provider"]  # 回写，create_params 记录生效值
             if ag.base_url:
                 entry["base_url"] = ag.base_url
             # agent 的 key 有两条路径，与主 Agent 同口径：

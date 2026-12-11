@@ -90,6 +90,7 @@ import { ref, computed, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import JsonTree from './JsonTree.vue'
 import { parseJsonlRecords, highlightJson, fmtSize } from '../utils/artifacts'
+import { copyText } from '../utils/clipboard'
 
 const props = defineProps({
   text: { type: String, default: '' },
@@ -137,7 +138,7 @@ function loadMore() {
 async function copyRecord() {
   if (!active.value) return
   try {
-    await navigator.clipboard.writeText(active.value.text)
+    await copyText(active.value.text)
     ElMessage.success('已复制该条记录')
   } catch {
     ElMessage.error('复制失败')

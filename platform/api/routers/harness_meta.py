@@ -312,3 +312,141 @@ async def validate_model(req: ValidateModelRequest,
         ok=False, tried=tried, request_url=last_url,
         error=_redact("\n\n".join(errors), api_key),
     )
+
+
+# ---- 工具连通性验证（新建实例页「环境变量配置」tab 的「验证工具」按钮） ----
+#
+# serper / image-reading（VL）填错凭据同样要等沙箱里真的去调工具才发现，
+# 这里把 prestart_gate R02 的连通探测前移，让用户建实例前就能冒烟一次。
+# 连通口径与 prestart_gate._r02_tools 完全一致：
+#   - serper：POST {SERPER_API_URL}/search，Authorization Bearer，重试 3 次（4xx 不重试）
+#   - VL：与「验证模型」同一套模型探测（anthropic / openai 协议依次尝试）
+
+
+class ValidateToolRequest(BaseModel):
+    tool: str = ""          # "serper" 或 "vl"
+    serper_api_url: str = ""
+    serper_api_key: str = ""
+    vl_api_url: str = ""
+    vl_api_key: str = ""
+    vl_model_id: str = ""
+
+
+class ValidateToolResult(BaseModel):
+    ok: bool = False
+    request_url: str = ""
+    message: str = ""       # 成功时的一句话说明（如 serper 第几次重试成功）
+    error: str = ""
+
+
+_SERPER_PROBE_ATTEMPTS = 3
+
+
+@router.post("/validate-tool", response_model=ValidateToolResult)
+async def validate_tool(req: ValidateToolRequest,
+                        user: dict = Depends(get_current_user)):
+    """用表单里的工具凭据实打一次连通性，验证是否可用。一律返回 200，成败看 body.ok。"""
+    import httpx
+
+    if req.tool == "serper":
+        return await _validate_serper(req)
+    if req.tool == "vl":
+        return await _validate_vl(req)
+    return ValidateToolResult(ok=False, error=f"未知工具类型: {req.tool or '(空)'}")
+
+
+async def _validate_serper(req: ValidateToolRequest) -> ValidateToolResult:
+    import httpx
+
+    url = (req.serper_api_url or "").strip()
+    key = (req.serper_api_key or "").strip()
+    if not url or not key:
+        missing = []
+        if not url:
+            missing.append("SERPER_API_URL")
+        if not key:
+            missing.append("SERPER_API_KEY")
+        return ValidateToolResult(ok=False, error="请先填写：" + "、".join(missing))
+
+    # serper 偶发 read_timeout / 上游 5xx，重试 3 次；4xx 凭证/参数错误不重试。
+    target_url = f"{url.rstrip('/')}/search"
+    request_headers = {"Authorization": f"Bearer {key}"}
+    request_body = {"q": "openai", "num": 1}
+    last_error = ""
+    async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT) as client:
+        for attempt_no in range(1, _SERPER_PROBE_ATTEMPTS + 1):
+            try:
+                resp = await client.post(target_url, headers=request_headers,
+                                         json=request_body)
+            except Exception as e:
+                last_error = f"{type(e).__name__}: {e}"
+                continue
+            if resp.status_code // 100 == 2:
+                return ValidateToolResult(
+                    ok=True, request_url=target_url,
+                    message=f"serper 实打返回 200（第 {attempt_no} 次）",
+                )
+            if 500 <= resp.status_code < 600:
+                last_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                continue
+            # 4xx 凭证 / 参数错误：不重试
+            return ValidateToolResult(
+                ok=False, request_url=target_url,
+                error=_redact(f"HTTP {resp.status_code}\n{resp.text}", key),
+            )
+    return ValidateToolResult(
+        ok=False, request_url=target_url,
+        error=_redact(last_error or "serper probe failed", key),
+    )
+
+
+async def _validate_vl(req: ValidateToolRequest) -> ValidateToolResult:
+    import httpx
+
+    from ..services.proxy import normalize_base_url
+
+    base_url = (req.vl_api_url or "").strip()
+    api_key = (req.vl_api_key or "").strip()
+    model_id = (req.vl_model_id or "").strip()
+
+    missing = []
+    if not base_url:
+        missing.append("VL_API_URL")
+    if not api_key:
+        missing.append("VL_API_KEY")
+    if not model_id:
+        missing.append("VL_MODEL_ID")
+    if missing:
+        return ValidateToolResult(ok=False, error="请先填写：" + "、".join(missing))
+
+    base = normalize_base_url(base_url)
+    protocols = _probe_protocols("")  # VL 未单独给协议，先 anthropic 再 openai
+    tried, errors = [], []
+    last_url = ""
+    async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT) as client:
+        for proto in protocols:
+            tried.append(proto)
+            url, headers, body = _probe_payload(proto, base, model_id, api_key)
+            last_url = url
+            try:
+                resp = await client.post(url, headers=headers, json=body)
+            except Exception as e:
+                errors.append(f"[{proto}] {url}\n{type(e).__name__}: {e}")
+                continue
+            if resp.status_code // 100 != 2:
+                errors.append(f"[{proto}] {url}\nHTTP {resp.status_code}\n{resp.text}")
+                continue
+            try:
+                data = resp.json()
+            except Exception as e:
+                errors.append(f"[{proto}] {url}\nHTTP {resp.status_code} "
+                              f"响应不是合法 JSON：{type(e).__name__}: {e}\n{resp.text}")
+                continue
+            return ValidateToolResult(
+                ok=True, request_url=url,
+                message=f"VL 实打返回 200（{proto}）\n回复：{_extract_reply(proto, data)}",
+            )
+    return ValidateToolResult(
+        ok=False, request_url=last_url,
+        error=_redact("\n\n".join(errors), api_key),
+    )

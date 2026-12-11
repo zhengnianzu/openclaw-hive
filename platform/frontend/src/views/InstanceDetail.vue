@@ -1321,6 +1321,7 @@ import TrajBlocks from '../components/TrajBlocks.vue'
 import EChart from '../components/EChart.vue'
 import ParamGroups from '../components/ParamGroups.vue'
 import { useAuthStore } from '../stores/auth'
+import { copyText } from '../utils/clipboard'
 import { useHarnessStore } from '../stores/harness'
 
 const authStore = useAuthStore()
@@ -1901,7 +1902,7 @@ function openFullText(title, value) {
 
 async function copyFullText() {
   try {
-    await navigator.clipboard.writeText(fullTextValue.value)
+    await copyText(fullTextValue.value)
     ElMessage.success('已复制')
   } catch {
     ElMessage.warning('复制失败，请手动选择复制')
@@ -1910,7 +1911,7 @@ async function copyFullText() {
 
 async function copyTrajPath() {
   try {
-    await navigator.clipboard.writeText(trajSaveFullPath.value)
+    await copyText(trajSaveFullPath.value)
     ElMessage.success('已复制')
   } catch {
     ElMessage.warning('复制失败，请手动选择复制')
@@ -2076,7 +2077,7 @@ function scrollToMatch() {
 async function copyConfigContent() {
   if (!configContent.value) return ElMessage.warning('暂无内容')
   try {
-    await navigator.clipboard.writeText(configContent.value)
+    await copyText(configContent.value)
     ElMessage.success('已复制配置内容')
   } catch { ElMessage.warning('复制失败，请手动选择复制') }
 }
@@ -2085,7 +2086,7 @@ async function copyConfigPath() {
   const p = inst.value.config_path
   if (!p) return ElMessage.warning('暂无配置路径')
   try {
-    await navigator.clipboard.writeText(p)
+    await copyText(p)
     ElMessage.success('已复制配置路径')
   } catch { ElMessage.warning('复制失败，请手动选择复制') }
 }
@@ -3140,7 +3141,7 @@ async function openTaskConfig(row) {
 
 async function copyTaskCfg() {
   try {
-    await navigator.clipboard.writeText(taskCfgText.value)
+    await copyText(taskCfgText.value)
     ElMessage.success('已复制')
   } catch {
     ElMessage.warning('浏览器拒绝了剪贴板访问')

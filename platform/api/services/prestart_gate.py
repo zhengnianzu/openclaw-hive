@@ -280,6 +280,16 @@ class PrestartGate:
         return registry_entry[0] if registry_entry and registry_entry[0] \
             else check_id
 
+    @staticmethod
+    def _side(check_id: str) -> str:
+        """校验点归属侧：T 系列（task.json / 材料包）= 任务侧；
+        GATE / R 系列（create_params / config.yaml / user_proxy_model.json）= 配置侧。"""
+        if check_id == "GATE" or check_id.startswith("R"):
+            return "配置侧"
+        if check_id.startswith("T"):
+            return "任务侧"
+        return ""
+
     def _note(self, message: str) -> None:
         """非校验点上下文行（如待校验文件路径）直接写 main.log。"""
         self.gate_logger.info(message)
@@ -298,6 +308,11 @@ class PrestartGate:
                 "校验点已在 prestart_gate_checks.json 中设为 skip（不执行校验）"
         elif effective_gate_type == "warn" and status == "fail":
             status = "warn"
+        # fail/warn 详情统一标注归属侧（任务侧 / 配置侧），定位更快。
+        if status in ("fail", "warn") and detail:
+            side = self._side(check_id)
+            if side and not detail.startswith(side):
+                detail = f"{side} {detail}"
         result = {"id": check_id, "category": self._category(check_id),
                   "status": status, "detail": detail}
         self.check_results.append(result)
@@ -858,7 +873,7 @@ class PrestartGate:
             if not simulator_conf:
                 self.add(
                     "R01.2", "fail",
-                    "user_simulator 未在 user_proxy_model.json 中定义")
+                    "user_simulator 未在 用户模拟配置 中定义")
                 return
             self.add("R01.2", "pass", "user_simulator 已定义")
             await self._probe_ok(
@@ -883,7 +898,8 @@ class PrestartGate:
                 undefined_agents = [name for name in unique_agent_names
                                    if name not in user_proxy_model]
                 self.check("R01.3", not undefined_agents,
-                                f"evaluate.agent_name 未定义: {undefined_agents}",
+                                f"evaluate.agent_name 未配置，"
+                                f"{undefined_agents} 未在 user_proxy_model.json 中定义",
                                 f"evaluate.agent_name {unique_agent_names} 均已定义")
                 for agent_name in unique_agent_names:
                     if agent_name in user_proxy_model:
