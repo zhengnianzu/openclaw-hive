@@ -1,7 +1,7 @@
 from pydantic import BaseModel
 from typing import Dict, Optional, List
 
-from .instance import AgentConfig
+from .instance import AgentConfig, EnvVar
 
 
 # ============================================================================
@@ -159,6 +159,16 @@ class BatchCommonParams(BaseModel):
     sandbox_config_id: Optional[int] = None
     code_repo_id: Optional[int] = None
     invite_code: str = ""
+
+    # ---- 环境变量配置（批量共享，写进每个子任务 config.yaml 的 env）----
+    # 语义与单任务 InstanceCreate 一致：留空/关闭 = 不干预；填写 = 覆盖同名、追加。
+    serper_api_url: str = ""
+    serper_api_key: str = ""
+    image_reading: bool = False
+    vl_api_url: str = ""
+    vl_api_key: str = ""
+    vl_model_id: str = ""
+    extra_envs: List[EnvVar] = []
 
 
 class BatchQueueConfig(BaseModel):

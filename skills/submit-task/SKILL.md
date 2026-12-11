@@ -165,7 +165,7 @@ for v in json.load(sys.stdin): print(v["id"], v["version"], v.get("status"))'
 `hermes`、`codex`、`opencode`、`pi`、`taichu`）。只传 `harness_config_id` 也行，
 后端会取该方案最新的已发布版本。两个都不传时，按上面优先级 3 主动查 `is_default=1` 的方案。
 
-### 2.3 沙箱配置与镜像
+### 2.3 沙箱配置、镜像和代码仓
 
 ```bash
 hive "$HIVE_API_BASE/openapi/v1/sandbox-configs?enabled_only=true" | python3 -c '
@@ -177,12 +177,11 @@ import json,sys
 for i in json.load(sys.stdin): print(i.get("name"), i.get("address"), "defaults=" + ",".join(i.get("defaults") or []))'
 ```
 
-**取值优先级**：
+**取值优先级**（三者默认值的取法不同，注意区分「不指定时是否仍要传字段」）：
 
-- `sandbox_config_id`：用户指定 > 模板默认。用户没有明确指定时，请求体不要传这个字段，让平台沿用模板默认。
-- `image_name`：用户指定 > 该 `harness_type` 在 `image_harness_map` 里 `is_default=1` 的镜像。
-
-**code_repo_id**：先**提示用户输入代码仓 id**；用户不指定时默认 `259`。
+- `sandbox_config_id`：用户指定 > harness 模板默认。用户未明确指定时，请求体**省略该字段**——平台会沿用 harness 模板的沙箱段原样。
+- `image_name`：用户指定 > 该 `harness_type` 在 `image_harness_map` 中 `is_default=1` 的镜像。无论用户是否指定，请求体都应携带该字段：用户未指定时，把上一步查到的默认镜像完整地址写入。
+- `code_repo_id`：用户指定 > 平台默认代码仓（默认仓以接口返回的 `is_default=1` 为准，当前为 `259`）。与镜像同理，未指定时也应在请求体中显式传入默认仓 id。
 
 ### 2.4 队列（可选）
 

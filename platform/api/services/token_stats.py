@@ -113,6 +113,38 @@ def _cache_dir_for_instance(instance_dir_or_params: dict) -> str | None:
         return None
 
 
+def collect_instance_tokens_from_db(conn, instance_id: str | None) -> dict | None:
+    """读取 proxy_worker 已落库的实例用量；没有记录时返回 None。"""
+    if not instance_id:
+        return None
+    total = conn.execute(
+        "SELECT SUM(calls_success) AS ok, SUM(calls_error) AS fail, "
+        "SUM(tok_in) AS input_tokens, SUM(tok_out) AS output_tokens, "
+        "SUM(tok_total) AS total_tokens "
+        "FROM task_proxy_usage WHERE instance_id=?",
+        (instance_id,)).fetchone()
+    if total["ok"] is None:
+        return None
+    models = conn.execute(
+        "SELECT model, SUM(calls - calls_error) AS ok, SUM(calls_error) AS fail, "
+        "SUM(tok_in) AS input_tokens, SUM(tok_out) AS output_tokens, "
+        "SUM(tok_in + tok_out) AS total_tokens "
+        "FROM task_proxy_model_usage WHERE instance_id=? GROUP BY model "
+        "ORDER BY total_tokens DESC",
+        (instance_id,)).fetchall()
+    return {
+        "ok_calls": int(total["ok"]),
+        "fail_calls": int(total["fail"] or 0),
+        "input_tokens": int(total["input_tokens"] or 0),
+        "output_tokens": int(total["output_tokens"] or 0),
+        "total_tokens": int(total["total_tokens"] or 0),
+        "models": [{k: (r[k] if k == "model" else int(r[k] or 0))
+                    for k in ("model", "ok", "fail", "input_tokens",
+                              "output_tokens", "total_tokens")}
+                   for r in models],
+    }
+
+
 def collect_instance_tokens(create_params: dict | str | None) -> dict | None:
     """汇总一个实例所有任务目录的 proxy_summary.txt。
 

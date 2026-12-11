@@ -31,7 +31,7 @@
       "agent_name": "main",
       "session_name": "task-00000",        // 替换：与 user_dir.path 一致
       "text": "……",                        // 替换：任务提示词原文（本地路径已按 3.2 改写）
-      "use_simulator": true,                // 多轮交互（三件套见 3.3）
+      "use_simulator": true,                // 多轮交互（三件套见 3.3），可置为false则进行单轮交互
       "timeout": 1800,                     // >= 1800
       "evaluate": {                         // 可选 evaluator（启用 evaluator 时生成，见 3.4）
         "agent_name": "evaluator",

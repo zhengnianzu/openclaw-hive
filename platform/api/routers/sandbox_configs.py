@@ -402,6 +402,38 @@ def apply_sandbox_to_config(base, row: dict):
     return sandbox_key
 
 
+def apply_env_overrides(base, entries: list) -> list:
+    """把工具配置的环境变量注入当前生效 sandbox key 的 env：同名覆盖、不存在追加。
+
+    base 是 OmegaConf 的 DictConfig（实例 config.yaml，已完成沙箱段替换与 harness
+    env 合并之后调用——用户显式填写的值优先级最高，覆盖两者合并出的结果）。
+    entries 为 [{name, value}] 纯 dict 列表。复用 _merge_env 的合并语义，
+    与 harness 模板 env 合成同一套规则，行为可预期。
+
+    返回实际写入的变量名列表（调用方打日志用）；base 无生效 sandbox 段
+    （或 env 无法定位）时返回 []，不做任何修改。
+    """
+    if not entries:
+        return []
+    key = active_sandbox_key(base)
+    if not key:
+        return []
+    sb = base.get("sandbox")
+    if sb is None or sb.get(key) is None:
+        return []
+    inner = sb[key].setdefault("sandbox", {})
+    env_node = inner.get("env")
+    # DictConfig → 纯 list[dict]，交给 _merge_env 处理（它只认 dict/映射访问）
+    try:
+        env_list = OmegaConf.to_container(env_node, resolve=True) if env_node is not None else []
+    except Exception:
+        env_list = []
+    if not isinstance(env_list, list):
+        env_list = []
+    inner["env"] = _merge_env(env_list, entries)
+    return [str(e.get("name")) for e in entries]
+
+
 def active_sandbox_key(base) -> Optional[str]:
     """当前 base 里生效的 sandbox key：优先 sandbox_active_key，其次 sandbox 下的第一个键。"""
     key = base.get("sandbox_active_key")

@@ -205,6 +205,21 @@ def _masked_params(params: dict) -> dict:
     d = json.loads(json.dumps(params))  # 深拷贝，别改到调用方的对象
     if d.get("model_api_key"):
         d["model_api_key"] = _mask_secret(d["model_api_key"])
+    # 环境变量配置里的凭据字段（写进 config.yaml 的 env）
+    for _f in ("serper_api_key", "vl_api_key"):
+        if d.get(_f):
+            d[_f] = _mask_secret(d[_f])
+    # 自定义环境变量里名字带 KEY/TOKEN/SECRET/PASSWORD 的，值同样打码
+    _extra = d.get("extra_envs")
+    if isinstance(_extra, list):
+        d["extra_envs"] = [
+            {**e, "value": _mask_secret(e["value"])}
+            if isinstance(e, dict) and e.get("value")
+            and any(k in str(e.get("name") or "").upper()
+                    for k in ("KEY", "TOKEN", "SECRET", "PASSWORD"))
+            else e
+            for e in _extra
+        ]
     _mask_agents(d.get("agents"))
     for arm in d.get("arms") or []:
         if isinstance(arm, dict) and arm.get("model_api_key"):
@@ -285,6 +300,9 @@ def _restore_params_secrets(batch_id: str, params: dict) -> dict:
     axis_keys: dict[tuple, str] = {}
     axis_keys_loose: dict[tuple, str] = {}
     agent_keys: dict[str, str] = {}
+    # 环境变量配置的凭据（serper / VL / 自定义 env）也从源子任务明文还原。
+    env_secrets: dict[str, str] = {}
+    extra_env_secrets: dict[str, str] = {}
 
     for row in rows:
         try:
@@ -293,6 +311,15 @@ def _restore_params_secrets(batch_id: str, params: dict) -> dict:
             continue
         if not isinstance(cp, dict):
             continue
+
+        for _f in ("serper_api_key", "vl_api_key"):
+            _v = (cp.get(_f) or "").strip()
+            if _v:
+                env_secrets.setdefault(_f, _v)
+        for _e in cp.get("extra_envs") or []:
+            if isinstance(_e, dict) and (_e.get("value") or "").strip():
+                extra_env_secrets.setdefault(
+                    str(_e.get("name") or "").strip(), _e["value"].strip())
 
         key = (cp.get("model_api_key") or "").strip()
         if key:
@@ -391,6 +418,18 @@ def _restore_params_secrets(batch_id: str, params: dict) -> dict:
     for sim in out.get("sim_arms") or []:
         if isinstance(sim, dict):
             _fill_agents(sim.get("agents"))
+
+    # 环境变量配置凭据：掩码 → 源子任务明文；查不到就清空（留掩码比留空更糟）。
+    for _f in ("serper_api_key", "vl_api_key"):
+        if _f in out:
+            out[_f] = _resolved(out.get(_f), env_secrets.get(_f, ""))
+    _extra = out.get("extra_envs")
+    if isinstance(_extra, list):
+        out["extra_envs"] = [
+            {**e, "value": _resolved(e.get("value"), extra_env_secrets.get(str(e.get("name") or "").strip(), ""))}
+            if isinstance(e, dict) else e
+            for e in _extra
+        ]
 
     return out
 
@@ -1333,6 +1372,12 @@ def _compare_rows(batch_id: str) -> list[BatchCompareRow]:
             (batch_id,),
         ).fetchall()
         done_map = _done_map([r["instance_id"] for r in rows], conn)
+        token_map = {
+            r["instance_id"]: token_stats.collect_instance_tokens_from_db(
+                conn, r["instance_id"])
+            or token_stats.collect_instance_tokens(r["create_params"])
+            for r in rows
+        }
 
     out = []
     for r in rows:
@@ -1349,9 +1394,9 @@ def _compare_rows(batch_id: str) -> list[BatchCompareRow]:
         avg = (elapsed / settled) if (elapsed and settled) else None
 
         avg_score = d.get("avg_score")
-        # Token 用量：读本地轨迹缓存里的 logs_proxy/proxy_summary.txt（需开网关）。
-        # 没有数据返回 None，前端渲染 '—'；不能填 0，否则和「真的没消耗」混淆。
-        tok = token_stats.collect_instance_tokens(d.get("create_params"))
+        # Token 用量优先读 proxy_worker 已落库的统计；老实例没有 DB 记录时
+        # 回退本地 proxy_summary.txt。无数据返回 None，不能把未知填成 0。
+        tok = token_map[d.get("instance_id")]
         out.append(BatchCompareRow(
             item_id=d["item_id"],
             instance_id=d.get("instance_id"),

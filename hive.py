@@ -761,7 +761,7 @@ class OpenClawDistillationTask:
             "/bin/bash", "-c",
             f"cd '{project_dir}' || exit 1; "
             f"mkdir -p '{workdir}'; "
-            f"nohup python {PROXY_DIR_NAME}/app.py "
+            f"nohup python {PROXY_DIR_NAME}/app.py --sandbox-id {self.sandbox_suffix} "
             f"--config '{PROXY_DIR_NAME}/{PROXY_CONFIG_NAME}' "
             f"> '{proxy_log_path}' 2>&1 &",
         ]
@@ -1705,6 +1705,10 @@ class OpenClawDistillationTask:
                 for ws in per_agent_workspaces
                 for d in ([skill_subdir, ".opencode"] if self.config.sandbox_config.harness_type == "opencode" else [skill_subdir])
             ]
+        if self.config.sandbox_config.harness_type == "codex":
+            # Codex 会话下载的 skills 也先删除，再上传 OBS。
+            for ws in per_agent_workspaces:
+                purge_targets.append(str(PathCls(ws, ".sessions", "*", ".agents", "skills")))
         if self.config.sandbox_config.harness_type == "taichu":
             # taichu 上传整个 user/agent_instances，其中每个 persona 的 meta_data/skills
             # 也会被带上（image-search 等常带 node_modules），上传前按 persona 清掉。
@@ -1749,14 +1753,15 @@ class OpenClawDistillationTask:
                 # rmdir 在文件被占用时可能输出错误却仍返回 0，不能只信退出码。
                 # 最多尝试 3 次，每次都用 Test-Path 验证目录是否真的消失。
                 ps_target = target.replace("'", "''")
+                path_option = "-Path" if "*" in target else "-LiteralPath"
                 purge_cmd = (
                     f"$target='{ps_target}'; $purged=$false; "
                     "for($attempt=1; $attempt -le 3; $attempt++) { "
-                    "if(!(Test-Path -LiteralPath $target)) { "
+                    f"if(!(Test-Path {path_option} $target)) {{ "
                     "$purged=$true; Write-Output ('HIVE_PURGE_OK attempt='+$attempt); break }; "
-                    "Remove-Item -LiteralPath $target -Recurse -Force "
+                    f"Remove-Item {path_option} $target -Recurse -Force "
                     "-ErrorAction SilentlyContinue; "
-                    "if(!(Test-Path -LiteralPath $target)) { "
+                    f"if(!(Test-Path {path_option} $target)) {{ "
                     "$purged=$true; Write-Output ('HIVE_PURGE_OK attempt='+$attempt); break }; "
                     "if($attempt -lt 3) { Start-Sleep -Seconds 2 } }; "
                     "if(!$purged) { Write-Output 'HIVE_PURGE_FAILED attempts=3'; exit 1 }"
@@ -1764,7 +1769,10 @@ class OpenClawDistillationTask:
                 exec_command = ps_command(purge_cmd, config_dir)
                 purge_timeout = max(self.config.simple_bash_timeout, 120)
             else:
-                purge_cmd = f"rm -rf '{target}'"
+                if "*" in target:
+                    purge_cmd = f"rm -rf {target}"
+                else:
+                    purge_cmd = f"rm -rf '{target}'"
                 exec_command = ["/bin/bash", "-c", purge_cmd]
                 purge_timeout = self.config.simple_bash_timeout
             try:

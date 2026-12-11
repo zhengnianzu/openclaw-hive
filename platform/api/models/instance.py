@@ -75,6 +75,12 @@ class QueueTaskItem(BaseModel):
     total_tasks: int = 0                        # 任务总数
 
 
+class EnvVar(BaseModel):
+    """自定义环境变量（创建页「环境变量配置」区）。同名覆盖 config.yaml 里 env 的值，不存在则追加。"""
+    name: str = ""
+    value: str = ""
+
+
 class InstanceCreate(BaseModel):
     name: str
     task_name: str
@@ -123,6 +129,21 @@ class InstanceCreate(BaseModel):
 
     # 沙箱配置（settings/sandbox/ 下的派生文件），不选则沿用模板默认
     sandbox_config_id: Optional[int] = None
+
+    # ---- 环境变量配置（创建页「环境变量配置」区，见 instances._apply_tool_env）----
+    # 语义统一为：空 = 不干预（沿用 harness 模板/沙箱配置合并出的 env 原值）；
+    # 填了 = 覆盖最终 config.yaml 里生效沙箱 env 的同名变量（不存在则追加）。
+    # serper 工具：两个凭据字段独立可选。
+    serper_api_url: str = ""
+    serper_api_key: str = ""
+    # image-reading 工具：默认关闭（不干预 harness 模板自己的 IMAGE_READING 值）；
+    # 开启 = 注入 IMAGE_READING=on 并覆盖 VL_* 三件套（三个字段必填）。
+    image_reading: bool = False
+    vl_api_url: str = ""
+    vl_api_key: str = ""
+    vl_model_id: str = ""
+    # 自定义环境变量：同名覆盖、不存在追加（与上面共用同一注入路径）。
+    extra_envs: List[EnvVar] = []
 
     # 重跑失败场景: 传入源实例 id,创建后把源实例 complete.jsonl 搬到新实例 output,
     copy_complete_from: Optional[str] = None

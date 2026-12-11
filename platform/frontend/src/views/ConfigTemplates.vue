@@ -87,9 +87,6 @@
                     {{ ag.api_key.length > 8 ? ag.api_key.slice(0, 4) + '****' + ag.api_key.slice(-4) : '' }}
                   </div>
                 </el-form-item>
-                <el-form-item label="Provider">
-                  <el-input v-model="ag.provider" placeholder="例如：local-evaluator" />
-                </el-form-item>
                 <el-form-item label="API 类型">
                   <el-select v-model="ag.api" clearable style="width:100%">
                     <el-option label="OpenAI Completions" value="openai-completions" />

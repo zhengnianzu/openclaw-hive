@@ -211,11 +211,6 @@
                 </div>
               </el-form-item>
 
-              <el-form-item label="Provider">
-                <el-input v-model="ag.provider" placeholder="例如：local-evaluator" />
-                <div style="font-size:12px;color:#999;margin-top:4px">留空时该 agent 不会被注入到 openclaw.json</div>
-              </el-form-item>
-
               <el-form-item label="API 类型">
                 <el-select v-model="ag.api" placeholder="可选" clearable style="width:100%">
                   <el-option label="OpenAI Completions" value="openai-completions" />
@@ -236,6 +231,64 @@
               </el-form-item>
             </el-tab-pane>
           </el-tabs>
+        </el-tab-pane>
+
+        <el-tab-pane label="环境变量配置" name="tools">
+          <el-form-item label="使用说明">
+            <div style="font-size:12px;color:#999">
+              以下留空/关闭均表示不干预，沿用最终 config.yaml 里 env 的值；填写则覆盖同名变量（不存在则追加）
+            </div>
+          </el-form-item>
+
+          <el-form-item label="SERPER_API_URL">
+            <el-select v-model="form.serper_api_url" filterable allow-create default-first-option
+              placeholder="选择预设或输入自定义地址" clearable style="width:100%">
+              <el-option label="yibuapi（https://yibuapi.com/serper/）" value="https://yibuapi.com/serper/" />
+            </el-select>
+            <div style="font-size:12px;color:#999;margin-top:4px">留空沿用 harness/沙箱配置里的值；也可在下拉框里直接输入自定义地址</div>
+          </el-form-item>
+
+          <el-form-item label="SERPER_API_KEY">
+            <div style="display:flex;gap:8px;width:100%">
+              <el-input v-model="form.serper_api_key" placeholder="留空沿用 harness/沙箱配置里的值"
+                clearable show-password style="flex:1" />
+              <el-button :loading="validatingTool.serper" @click="validateTool('serper')">验证工具</el-button>
+            </div>
+            <ValidateModelResult :result="toolResults.serper" />
+          </el-form-item>
+
+          <el-form-item label="Image Reading">
+            <el-switch v-model="form.image_reading" active-text="开启" inactive-text="关闭" />
+            <div style="font-size:12px;color:#999;margin-top:4px">
+              开启后注入 IMAGE_READING=on，并需填写 VL 三件套；关闭时不干预（保留 harness 模板自己的 IMAGE_READING 值）
+            </div>
+          </el-form-item>
+
+          <el-form-item v-if="form.image_reading" label="VL_API_URL">
+            <el-input v-model="form.vl_api_url" placeholder="必填，如 http://x.x.x.x:8082/v1" clearable />
+          </el-form-item>
+          <el-form-item v-if="form.image_reading" label="VL_API_KEY">
+            <el-input v-model="form.vl_api_key" placeholder="必填" clearable show-password />
+          </el-form-item>
+          <el-form-item v-if="form.image_reading" label="VL_MODEL_ID">
+            <el-input v-model="form.vl_model_id" placeholder="必填，如 gemini-3.7-flash" clearable />
+          </el-form-item>
+          <el-form-item v-if="form.image_reading">
+            <el-button :loading="validatingTool.vl" @click="validateTool('vl')">验证工具</el-button>
+            <ValidateModelResult :result="toolResults.vl" />
+          </el-form-item>
+
+          <el-form-item label="自定义环境变量">
+            <div style="width:100%">
+              <div v-for="(ev, idx) in form.extra_envs" :key="idx" class="env-row" style="margin-bottom:6px">
+                <el-input v-model="ev.name" placeholder="变量名（KEY）" style="width:260px" spellcheck="false" />
+                <el-input v-model="ev.value" placeholder="值（VALUE）" style="flex:1" spellcheck="false" />
+                <el-button text type="danger" @click="form.extra_envs.splice(idx, 1)">删除</el-button>
+              </div>
+              <el-button size="small" @click="addExtraEnv">+ 添加环境变量</el-button>
+              <span style="font-size:12px;color:#999;margin-left:8px">同名覆盖 config.yaml 里的 env，不存在则追加</span>
+            </div>
+          </el-form-item>
         </el-tab-pane>
 
         <el-tab-pane label="高级配置" name="advanced">
@@ -527,6 +580,10 @@ const form = ref({
   model_api_key: '', model_base_url: '', model_api_type: '', model_id: '',
   suffix_api_keys: true,
   proxy_enable: false,
+  // 环境变量配置：留空/关闭 = 不干预；填写 = 覆盖最终 config.yaml env 里的同名变量
+  serper_api_url: '', serper_api_key: '',
+  image_reading: false, vl_api_url: '', vl_api_key: '', vl_model_id: '',
+  extra_envs: [],
   user_proxy_model_name: '', user_proxy_api_key: '', user_proxy_base_url: '',
   harness_type: 'openclaw',
   code_repo_id: null,
@@ -602,15 +659,13 @@ const defaultRepoId = computed(() => {
   return d ? d.id : null
 })
 
-// harness 切换后自动填默认镜像/代码仓(可手动改选其他); suppressDefaultFill
-// 用于复制实例场景 —— 保留源实例的选择不被覆盖。
-let suppressDefaultFill = false
+// harness 切换后自动填默认镜像/代码仓(可手动改选其他)。
+// 只填空缺字段：复制实例（Object.assign 已带回源实例选择）或模板已带值时不被覆盖。
 function applyDefaults() {
-  if (suppressDefaultFill) { suppressDefaultFill = false; return }
   const addr = defaultImageAddress.value
-  if (addr) form.value.image_name = addr
+  if (addr && !(form.value.image_name || '').trim()) form.value.image_name = addr
   const rid = defaultRepoId.value
-  if (rid) form.value.code_repo_id = rid
+  if (rid && !form.value.code_repo_id) form.value.code_repo_id = rid
 }
 const baseUrlOptions = ref([])
 const codeRepoList = ref([])
@@ -663,6 +718,36 @@ async function validateModel(slot = '') {
     }
   } finally {
     validatingSlot.value[slot] = false
+  }
+}
+
+// 「验证工具」按钮状态与结果（环境变量配置 tab）：serper / vl 各自键控。
+const validatingTool = ref({})
+const toolResults = ref({})
+
+// 工具连通性验证。serper 与 VL 走同一后端 /harness-meta/validate-tool，
+// 入参按工具类型带上对应字段。后端返回体字段与 validate-model 不同
+// （ok/request_url/message/error），复用 ValidateModelResult 展示 —— 它只认
+// ok / error / request_url，message 会被忽略，故失败详情尽量塞进 error。
+async function validateTool(tool) {
+  validatingTool.value[tool] = true
+  toolResults.value[tool] = null
+  try {
+    toolResults.value[tool] = await api.post('/harness-meta/validate-tool', {
+      tool,
+      serper_api_url: form.value.serper_api_url || '',
+      serper_api_key: form.value.serper_api_key || '',
+      vl_api_url: form.value.vl_api_url || '',
+      vl_api_key: form.value.vl_api_key || '',
+      vl_model_id: form.value.vl_model_id || '',
+    }, { silent: true })
+  } catch (e) {
+    toolResults.value[tool] = {
+      ok: false, request_url: '',
+      error: e.response?.data?.detail || e.message || '请求失败',
+    }
+  } finally {
+    validatingTool.value[tool] = false
   }
 }
 
@@ -792,6 +877,7 @@ async function loadCodeRepos() {
   try {
     codeRepoList.value = await api.get('/code-repos')
   } catch { codeRepoList.value = [] }
+  applyDefaults()
 }
 
 // --- 从数据集加载 ---
@@ -862,7 +948,6 @@ function queryAgentBaseUrls(queryString, cb) {
 }
 
 function onHarnessChange() {
-  suppressDefaultFill = false  // 用户显式切换 harness, 恢复默认自动填
   form.value.image_name = ''
   form.value.code_repo_id = null
   form.value.harness_config_id = null
@@ -878,12 +963,53 @@ async function handleCreate() {
     ElMessage.warning('请填写实例名称、任务标识和用户Config目录')
     return
   }
+  // 镜像/代码仓必须是启用态：复制实例会把源实例的选择原样带回，可能指向已停用的
+  // 镜像或代码仓（下拉已过滤停用项，但复制路径不会）。后端会强拦，这里先给提示。
+  const imgAddr = (form.value.image_name || '').trim()
+  if (imgAddr) {
+    const hit = (imageList.value || []).find(i => i.address === imgAddr)
+    if (hit && hit.enabled === false) {
+      ElMessage.warning('所选镜像已被停用，请使用推荐版镜像和代码仓')
+      return
+    }
+  }
+  if (form.value.code_repo_id) {
+    const repo = (codeRepoList.value || []).find(r => r.id === form.value.code_repo_id)
+    if (repo && repo.enabled === false) {
+      ElMessage.warning('所选代码仓已被停用，请使用推荐版镜像和代码仓')
+      return
+    }
+  }
+  // 开启 image-reading 后 VL 三件套必填（后端也校验，这里提前拦，少一次往返）
+  if (form.value.image_reading) {
+    const missing = []
+    if (!form.value.vl_api_url.trim()) missing.push('VL_API_URL')
+    if (!form.value.vl_api_key.trim()) missing.push('VL_API_KEY')
+    if (!form.value.vl_model_id.trim()) missing.push('VL_MODEL_ID')
+    if (missing.length) {
+      ElMessage.warning(`开启 Image Reading 后 ${missing.join('、')} 为必填`)
+      return
+    }
+  }
   creating.value = true
   try {
-    await api.post('/instances', form.value)
+    // 提交前清洗 extra_envs：丢掉没填变量名的行（后端也会跳过），避免脏数据进快照
+    const payload = {
+      ...form.value,
+      extra_envs: (form.value.extra_envs || [])
+        .filter(e => (e.name || '').trim())
+        .map(e => ({ name: e.name.trim(), value: e.value ?? '' })),
+    }
+    await api.post('/instances', payload)
     ElMessage.success('创建成功')
     router.push('/dashboard')
   } finally { creating.value = false }
+}
+
+// 自定义环境变量行：默认一条空行占位也行，但直接从零行开始更干净
+function addExtraEnv() {
+  if (!Array.isArray(form.value.extra_envs)) form.value.extra_envs = []
+  form.value.extra_envs.push({ name: '', value: '' })
 }
 
 // OBS Browser
@@ -964,8 +1090,7 @@ onMounted(async () => {
       // 直接回填会让复制出的任务带着掩码当 key 去跑。
       const params = await api.get(`/instances/${copyFrom}/create-params/full`)
       Object.assign(form.value, params)
-      // 复制保留源实例的镜像/代码仓选择: 压制下一次默认自动填
-      suppressDefaultFill = true
+      // 复制保留源实例的镜像/代码仓选择: 此时 form 已带值，applyDefaults 只填空缺不会覆盖
       // 历史实例的 suffix_api_keys 统一是 false（迁移默认值），直接继承会让
       // 「复制」出来的新任务默认关闭后缀。复制时回到当前默认值，用户仍可手动改。
       form.value.suffix_api_keys = true
@@ -1017,6 +1142,13 @@ onMounted(async () => {
 /* 任务标识等较长的表单标签不换行, 保持一行显示 */
 :deep(.el-form-item__label) {
   white-space: nowrap;
+}
+/* 环境变量配置 tab: 自定义环境变量行 = 变量名 + 值 + 删除按钮 */
+.env-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
 }
 .reg-load-bar {
   display: flex;

@@ -329,7 +329,7 @@ async def _start_llm_proxy_windows(
         "$q=[char]34; "
         f"$bat='@echo off'+[Environment]::NewLine"
         f"+'cd /d '+$q+'{ps_project}'+$q+[Environment]::NewLine"
-        f"+'python {PROXY_DIR_NAME}\\app.py --config {PROXY_DIR_NAME}\\{PROXY_CONFIG_NAME}"
+        f"+'python {PROXY_DIR_NAME}\\app.py --sandbox-id {self.sandbox_suffix} --config {PROXY_DIR_NAME}\\{PROXY_CONFIG_NAME}"
         f" 1> {workdir}\\proxy.log 2>&1'+[Environment]::NewLine; "
         f"Set-Content -Path '{ps_workdir}\\llm_proxy.cmd' -Value $bat -Encoding ASCII; "
         f"Start-Process cmd.exe -ArgumentList '/d /c {workdir}\\llm_proxy.cmd' "

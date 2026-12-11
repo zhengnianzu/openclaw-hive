@@ -26,8 +26,12 @@
       <el-select v-model="creatorFilter" placeholder="创建者" clearable filterable size="default" style="width:160px">
         <el-option v-for="c in creatorOptions" :key="c" :label="c" :value="c" />
       </el-select>
+      <el-select v-model="statusFilter" placeholder="状态" clearable size="default" style="width:120px">
+        <el-option label="已启用" value="enabled" />
+        <el-option label="已停用" value="disabled" />
+      </el-select>
       <el-button @click="applyFilters">搜索</el-button>
-      <el-button v-if="idQuery || versionQuery || tagFilter || creatorFilter" text @click="resetFilters">重置</el-button>
+      <el-button v-if="idQuery || versionQuery || tagFilter || creatorFilter || statusFilter" text @click="resetFilters">重置</el-button>
     </div>
 
     <div class="glass-card" style="padding:0;overflow:hidden">
@@ -374,6 +378,7 @@ const emptyCreateForm = () => ({
 })
 const createForm = ref(emptyCreateForm())
 const creatorFilter = ref('')
+const statusFilter = ref('')
 const creatorOptions = computed(() =>
   [...new Set((repos.value || []).map(r => r.created_by).filter(Boolean))].sort()
 )
@@ -397,9 +402,15 @@ const remoteHeadLoading = ref(false)
 const isGit = (row) => (row?.source_type || 'obs') === 'git'
 const shortSha = (sha) => (sha || '').slice(0, 7)
 
-const creatorFiltered = computed(() =>
-  !creatorFilter.value ? repos.value : repos.value.filter(r => r.created_by === creatorFilter.value)
-)
+const creatorFiltered = computed(() => {
+  let list = repos.value
+  if (creatorFilter.value) list = list.filter(r => r.created_by === creatorFilter.value)
+  if (statusFilter.value) {
+    const wantEnabled = statusFilter.value === 'enabled'
+    list = list.filter(r => (r.enabled !== false) === wantEnabled)
+  }
+  return list
+})
 const pagedRepos = computed(() => {
   const start = (currentPage.value - 1) * pageSize.value
   return creatorFiltered.value.slice(start, start + pageSize.value)
@@ -467,6 +478,7 @@ function resetFilters() {
   versionQuery.value = ''
   tagFilter.value = ''
   creatorFilter.value = ''
+  statusFilter.value = ''
   applyFilters()
 }
 

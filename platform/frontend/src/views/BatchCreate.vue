@@ -443,11 +443,6 @@
                   </div>
 
                   <div class="field narrow">
-                    <label class="lbl2">Provider</label>
-                    <el-input v-model="curAgent.provider" placeholder="例如：local-evaluator" />
-                  </div>
-
-                  <div class="field narrow">
                     <label class="lbl2">API 类型</label>
                     <el-select v-model="curAgent.api" placeholder="可选" clearable style="width:100%">
                       <el-option label="OpenAI Completions" value="openai-completions" />
@@ -597,6 +592,65 @@
                     OBS 配置由数据集统一管理，批量实验内不可改。需要调整请到
                     <el-link type="primary" @click="router.push('/task-register')">数据集管理</el-link>。
                   </div>
+                </div>
+              </el-tab-pane>
+
+              <!-- ===== 环境变量配置 ===== -->
+              <el-tab-pane label="环境变量配置" name="env">
+                <div class="hint" style="margin-bottom:12px">
+                  所有子任务共用同一套；以下留空/关闭均表示不干预，沿用最终 config.yaml 里 env 的值；填写则覆盖同名变量（不存在则追加）
+                </div>
+                <div class="form-grid">
+                  <div class="field h">
+                    <label class="lbl">SERPER_API_URL</label>
+                    <el-select v-model="form.common.serper_api_url" filterable allow-create default-first-option
+                      placeholder="选择预设或输入自定义地址" clearable style="width:100%">
+                      <el-option label="yibuapi（https://yibuapi.com/serper/）" value="https://yibuapi.com/serper/" />
+                    </el-select>
+                  </div>
+                  <div class="field h">
+                    <label class="lbl">SERPER_API_KEY</label>
+                    <div style="display:flex;gap:8px;width:100%">
+                      <el-input v-model="form.common.serper_api_key" placeholder="留空沿用默认值"
+                        clearable show-password style="flex:1" />
+                      <el-button :loading="validatingTool.serper" @click="validateTool('serper')">验证工具</el-button>
+                    </div>
+                    <ValidateModelResult :result="toolResults.serper" />
+                  </div>
+                  <div class="field h">
+                    <label class="lbl">Image Reading</label>
+                    <el-switch v-model="form.common.image_reading" active-text="开启" inactive-text="关闭" />
+                  </div>
+                  <div v-if="form.common.image_reading" class="field h">
+                    <label class="lbl">VL_API_URL</label>
+                    <el-input v-model="form.common.vl_api_url" placeholder="必填" clearable />
+                  </div>
+                  <div v-if="form.common.image_reading" class="field h">
+                    <label class="lbl">VL_API_KEY</label>
+                    <el-input v-model="form.common.vl_api_key" placeholder="必填" clearable show-password />
+                  </div>
+                  <div v-if="form.common.image_reading" class="field h">
+                    <label class="lbl">VL_MODEL_ID</label>
+                    <el-input v-model="form.common.vl_model_id" placeholder="必填" clearable />
+                  </div>
+                  <div v-if="form.common.image_reading" class="field h">
+                    <div></div>
+                    <div>
+                      <el-button :loading="validatingTool.vl" @click="validateTool('vl')">验证工具</el-button>
+                      <ValidateModelResult :result="toolResults.vl" />
+                    </div>
+                  </div>
+                </div>
+
+                <div class="field wide" style="margin-top:16px">
+                  <label class="lbl">自定义环境变量</label>
+                  <div class="hint" style="margin-bottom:8px">同名覆盖 config.yaml 里的 env，不存在则追加</div>
+                  <div v-for="(ev, idx) in form.common.extra_envs" :key="idx" class="env-row" style="margin-bottom:6px">
+                    <el-input v-model="ev.name" placeholder="变量名（KEY）" style="width:260px" spellcheck="false" />
+                    <el-input v-model="ev.value" placeholder="值（VALUE）" style="flex:1" spellcheck="false" />
+                    <el-button text type="danger" @click="form.common.extra_envs.splice(idx, 1)">删除</el-button>
+                  </div>
+                  <el-button size="small" @click="addCommonExtraEnv">+ 添加环境变量</el-button>
                 </div>
               </el-tab-pane>
             </el-tabs>
@@ -1052,6 +1106,10 @@ const form = ref({
     sandbox_config_id: 0,
     code_repo_id: null,
     invite_code: '',
+    // 环境变量配置：留空/关闭 = 不干预；填写 = 覆盖最终 config.yaml env 里的同名变量
+    serper_api_url: '', serper_api_key: '',
+    image_reading: false, vl_api_url: '', vl_api_key: '', vl_model_id: '',
+    extra_envs: [],
   },
 })
 
@@ -1810,6 +1868,11 @@ function addAgent() {
   form.value.agents.push(emptyAgent())
   selectedAgentTab.value = form.value.agents.length - 1
 }
+
+function addCommonExtraEnv() {
+  if (!Array.isArray(form.value.common.extra_envs)) form.value.common.extra_envs = []
+  form.value.common.extra_envs.push({ name: '', value: '' })
+}
 function removeAgent(ai) {
   const list = form.value.agents
   if (list.length <= 1) {
@@ -1908,6 +1971,33 @@ async function validateAgent(ai) {
   }
 }
 
+// 「验证工具」按钮状态与结果（环境变量配置 tab）：serper / vl 各自键控。
+const validatingTool = ref({})
+const toolResults = ref({})
+
+async function validateTool(tool) {
+  const c = form.value.common
+  validatingTool.value[tool] = true
+  toolResults.value[tool] = null
+  try {
+    toolResults.value[tool] = await api.post('/harness-meta/validate-tool', {
+      tool,
+      serper_api_url: c.serper_api_url || '',
+      serper_api_key: c.serper_api_key || '',
+      vl_api_url: c.vl_api_url || '',
+      vl_api_key: c.vl_api_key || '',
+      vl_model_id: c.vl_model_id || '',
+    }, { silent: true })
+  } catch (e) {
+    toolResults.value[tool] = {
+      ok: false, request_url: '',
+      error: e.response?.data?.detail || e.message || '请求失败',
+    }
+  } finally {
+    validatingTool.value[tool] = false
+  }
+}
+
 // ---------- 加载 ----------
 async function loadArmOptions() {
   try {
@@ -1952,6 +2042,13 @@ async function submit() {
 
   creating.value = true
   try {
+    // 提交前清洗 extra_envs：丢掉没填变量名的行，避免脏数据进快照
+    const cleanedCommon = {
+      ...form.value.common,
+      extra_envs: (form.value.common.extra_envs || [])
+        .filter(e => (e.name || '').trim())
+        .map(e => ({ name: e.name.trim(), value: e.value ?? '' })),
+    }
     const payload = {
       name: form.value.name.trim(),
       description: form.value.description,
@@ -1967,7 +2064,7 @@ async function submit() {
       sim_arms: [],
       repeat_times: form.value.repeat_times,
       queue: form.value.queue,
-      common: { ...form.value.common, agents: buildAgents() },
+      common: { ...cleanedCommon, agents: buildAgents() },
     }
     // 批量创建是同步建完 N 个子任务才返回，任务多时会超过 axios 默认的 30s。
     // 超时后前端拿不到 res.experiment，页面上就表现为「点了创建却没跳转」——
@@ -2090,6 +2187,13 @@ async function prefillFromCopy(batchId) {
       }
       form.value.common.sandbox_config_id = common.sandbox_config_id ?? 0
       form.value.common.code_repo_id = common.code_repo_id ?? null
+      // 环境变量配置：留空/关闭 = 不干预
+      for (const k of ('serper_api_url','serper_api_key','image_reading','vl_api_url','vl_api_key','vl_model_id')) {
+        if (common[k] !== undefined && common[k] !== null) form.value.common[k] = common[k]
+      }
+      if (Array.isArray(common.extra_envs)) {
+        form.value.common.extra_envs = common.extra_envs.map(e => ({ name: e.name || '', value: e.value || '' }))
+      }
       if (Array.isArray(common.agents)) {
         form.value.agents = common.agents.map(a => ({
           name: a.name || '', model: a.model || '', provider: a.provider || '',
@@ -2256,6 +2360,13 @@ onMounted(async () => {
   gap: 16px;
 }
 .form-grid .field:not(.h) { max-width: 360px; }
+/* 环境变量配置：变量名 + 值 + 删除按钮 同一行 */
+.env-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
 
 /* 名称、值、备注同一行：标签在左、控件居中、hint 作为备注排在控件右边。
    用于「子任务参数」这种标签短、控件也窄的字段 —— 上下排列会白占一行高度。 */

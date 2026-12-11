@@ -19,6 +19,10 @@
         <el-option label="仅默认镜像" value="default" />
         <el-option label="仅非默认镜像" value="non-default" />
       </el-select>
+      <el-select v-model="statusFilter" placeholder="状态" clearable size="default" style="width:120px">
+        <el-option label="已启用" value="enabled" />
+        <el-option label="已停用" value="disabled" />
+      </el-select>
     </div>
 
     <div class="glass-card" style="padding:0;overflow:hidden">
@@ -182,6 +186,7 @@ const editVisible = ref(false)
 const typeFilter = ref('')
 const osFilter = ref('')
 const defaultFilter = ref('')
+const statusFilter = ref('')
 const currentPage = ref(1)
 const pageSize = ref(10)
 const images = ref([])
@@ -216,6 +221,10 @@ const filteredImages = computed(() => {
       const isDefault = (i.defaults || []).length > 0
       if (defaultFilter.value === 'default' ? !isDefault : isDefault) return false
     }
+    if (statusFilter.value) {
+      const isEnabled = i.enabled !== false
+      if (statusFilter.value === 'enabled' ? !isEnabled : isEnabled) return false
+    }
     return true
   })
 })
@@ -226,7 +235,7 @@ const pagedImages = computed(() => {
 })
 
 // 换筛选条件或每页条数时回到第一页，否则会停在一个空页上
-watch([typeFilter, osFilter, defaultFilter, pageSize], () => { currentPage.value = 1 })
+watch([typeFilter, osFilter, defaultFilter, statusFilter, pageSize], () => { currentPage.value = 1 })
 // 删除导致当前页越界时回退（例如在最后一页删掉唯一一条）
 watch(() => filteredImages.value.length, (n) => {
   const maxPage = Math.max(1, Math.ceil(n / pageSize.value))
