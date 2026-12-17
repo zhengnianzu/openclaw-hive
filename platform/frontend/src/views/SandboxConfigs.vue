@@ -14,8 +14,9 @@
     <div class="filter-bar">
       <el-radio-group v-model="typeFilter" size="default">
         <el-radio-button label="">全部 ({{ allCounts.total }})</el-radio-button>
-        <el-radio-button label="linux">Linux ({{ allCounts.linux }})</el-radio-button>
-        <el-radio-button label="windows">Windows ({{ allCounts.windows }})</el-radio-button>
+        <el-radio-button v-for="o in SANDBOX_TYPES" :key="o.value" :label="o.value">
+          {{ o.label }} ({{ allCounts[o.value] || 0 }})
+        </el-radio-button>
       </el-radio-group>
       <el-input v-model="search" placeholder="搜索配置名称" clearable class="search-input">
         <template #prefix><el-icon><Search /></el-icon></template>
@@ -35,7 +36,7 @@
           <template #default="{row}">
             <span class="sb-type">
               <span class="sb-icon" :class="row.sandbox_type"></span>
-              {{ row.sandbox_type === 'windows' ? 'Windows' : 'Linux' }}
+              {{ sandboxTypeLabel(row.sandbox_type) }}
             </span>
           </template>
         </el-table-column>
@@ -134,11 +135,8 @@
               </el-form-item>
               <el-form-item label="沙箱类型">
                 <el-radio-group v-model="form.sandbox_type" :disabled="isEditing" @change="applyTypeDefaults">
-                  <el-radio label="linux">
-                    <span class="sb-type"><span class="sb-icon linux"></span> Linux</span>
-                  </el-radio>
-                  <el-radio label="windows">
-                    <span class="sb-type"><span class="sb-icon windows"></span> Windows</span>
+                  <el-radio v-for="o in SANDBOX_TYPES" :key="o.value" :label="o.value">
+                    <span class="sb-type"><span class="sb-icon" :class="o.value"></span> {{ o.label }}</span>
                   </el-radio>
                 </el-radio-group>
                 <div class="hint">类型决定沙箱块的结构，创建后不可修改</div>
@@ -340,6 +338,7 @@ import { Plus, Search, Delete, Document, Grid, Setting, Timer, Files, EditPen, A
 import api from '../api'
 import { useAuthStore } from '../stores/auth'
 import { toMiB, toCores as cores } from '../utils/quantity'
+import { SANDBOX_TYPES, sandboxTypeLabel } from '../utils/sandboxTypes'
 
 const authStore = useAuthStore()
 
@@ -379,6 +378,7 @@ const allCounts = computed(() => ({
   total: list.value.length,
   linux: list.value.filter(x => x.sandbox_type === 'linux').length,
   windows: list.value.filter(x => x.sandbox_type === 'windows').length,
+  harmony_pc_x86: list.value.filter(x => x.sandbox_type === 'harmony_pc_x86').length,
 }))
 
 async function loadList() {
@@ -416,6 +416,7 @@ const selectedPool = computed(() =>
 const TYPE_DEFAULTS = {
   linux: { cpu_request: '2', cpu_limit: '3', memory_request: '6Gi', memory_limit: '8Gi' },
   windows: { cpu_request: '16', cpu_limit: '16', memory_request: '32Gi', memory_limit: '32Gi' },
+  harmony_pc_x86: { cpu_request: '6', cpu_limit: '12', memory_request: '10Gi', memory_limit: '14Gi' },
 }
 function applyTypeDefaults() {
   const d = TYPE_DEFAULTS[form.value.sandbox_type]
@@ -640,6 +641,7 @@ onMounted(() => { loadList(); loadResourcePools() })
 .sb-icon { width: 16px; height: 16px; border-radius: 3px; display: inline-block; }
 .sb-icon.windows { background: #2563eb; }
 .sb-icon.linux { background: #f59e0b; border-radius: 50%; }
+.sb-icon.harmony_pc_x86 { background: #7c3aed; border-radius: 3px; }
 
 .status-dot {
   display: inline-block; width: 8px; height: 8px; border-radius: 50%;

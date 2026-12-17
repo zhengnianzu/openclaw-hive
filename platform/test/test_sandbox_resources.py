@@ -356,5 +356,28 @@ class TestApplySummaryS3Validation(unittest.TestCase):
         self.assertEqual(cfg["s3"]["s3_download_script"], "/a/down")
 
 
+class HarmonySandboxConfigTest(unittest.TestCase):
+    def test_template_and_plural_ttl(self):
+        self.assertEqual(
+            sandbox_configs._TEMPLATES["harmony_pc_x86"],
+            ("harmony_pc_x86.yaml", "harmony_pc_x86"),
+        )
+        cfg = {
+            "sandbox": {"harmony_pc_x86": {
+                "ttl_seconds": 7200, "max_ttl_seconds": 28800,
+                "sandbox": {"resources": {
+                    "requests": {"cpu": "6", "memory": "10Gi"},
+                    "limits": {"cpu": "12", "memory": "14Gi"},
+                }},
+            }},
+        }
+        summary = sandbox_configs._extract_summary(cfg, "harmony_pc_x86")
+        self.assertEqual(summary["ttl_seconds"], 28800)
+        self.assertEqual(summary["cpu_request"], "6")
+        sandbox_configs._apply_summary(cfg, "harmony_pc_x86", {"ttl_seconds": 36000})
+        self.assertEqual(cfg["sandbox"]["harmony_pc_x86"]["max_ttl_seconds"], 36000)
+        self.assertNotIn("max_ttl_second", cfg["sandbox"]["harmony_pc_x86"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1322,6 +1322,7 @@ import EChart from '../components/EChart.vue'
 import ParamGroups from '../components/ParamGroups.vue'
 import { useAuthStore } from '../stores/auth'
 import { copyText } from '../utils/clipboard'
+import { sandboxTypeLabel } from '../utils/sandboxTypes'
 import { useHarnessStore } from '../stores/harness'
 
 const authStore = useAuthStore()
@@ -1865,7 +1866,7 @@ const paramGroups = computed(() => {
           ? `${cp.max_ttl_second} 秒（${formatDuration(cp.max_ttl_second)}）`
           : null),
         row('沙箱配置', cp.sandbox_config_name
-          ? `${cp.sandbox_config_name}（${cp.sandbox_type === 'windows' ? 'Windows' : 'Linux'}）`
+          ? `${cp.sandbox_config_name}（${sandboxTypeLabel(cp.sandbox_type)}）`
           : cp.sandbox_config_id ? `已删除（id=${cp.sandbox_config_id}）` : '未选择（用模板默认）'),
         row('沙箱标识', cp.task_name),
         row('沙箱块', cp.sandbox_active_key),

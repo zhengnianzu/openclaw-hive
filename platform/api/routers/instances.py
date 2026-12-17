@@ -892,7 +892,7 @@ _ACTIVE_KEY_TO_TYPE = {key: t for t, (_fn, key) in sandbox_configs._TEMPLATES.it
 
 
 def _derive_sandbox_type(active_key: Optional[str], config_type: Optional[str]) -> tuple:
-    """沙箱 OS（linux/windows）。返回 (type, inferred)。
+    """沙箱 OS（linux/windows/harmony_pc_x86）。返回 (type, inferred)。
 
     优先级：快照的 sandbox_active_key（最贴近实际配置）→ 引用的沙箱配置类型
     （create_params.sandbox_config_id）→ 兜底 linux + inferred。
@@ -900,8 +900,10 @@ def _derive_sandbox_type(active_key: Optional[str], config_type: Optional[str]) 
     if active_key:
         if active_key in _ACTIVE_KEY_TO_TYPE:
             return _ACTIVE_KEY_TO_TYPE[active_key], False
+        if active_key.lower() == "harmony_pc_x86":
+            return active_key.lower(), False
         return ("windows" if "windows" in active_key.lower() else "linux"), True
-    if config_type in ("linux", "windows"):
+    if config_type in _ACTIVE_KEY_TO_TYPE.values():
         return config_type, False
     return "linux", True
 

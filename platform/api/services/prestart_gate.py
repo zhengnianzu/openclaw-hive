@@ -17,6 +17,7 @@ import re
 import unicodedata
 from datetime import datetime
 from pathlib import Path
+from dotenv import dotenv_values
 
 import httpx
 import yaml
@@ -215,9 +216,29 @@ class PrestartGate:
             self.log_opened = False
             logger.warning("实例 %s main.log 打开失败，校验结果仅保留在内存: %r",
                            self.instance_id, exc)
-        # obsutil：优先平台 settings，其次环境变量，最后 PATH
+        # obsutil：凭证只从平台.env 的 IK/KK/EK 读取，
+        # 经进程级 OBS_ACCESS_KEY_ID/OBS_SECRET_ACCESS_KEY/OBS_ENDPOINT 注入子进程；
         self.obsutil_path = (getattr(settings, "OBSUTIL_PATH", None)
                             or os.environ.get("OBSUTIL_PATH", "obsutil"))
+        platform_env = dotenv_values(
+            Path(settings.HIVE_ROOT) / "platform" / ".env")
+        self.obsutil_env = os.environ.copy()
+        obs_env_names = ("OBS_ACCESS_KEY_ID", "OBS_SECRET_ACCESS_KEY",
+                         "OBS_ENDPOINT", "OBS_SECURITY_TOKEN")
+        for name in obs_env_names:
+            self.obsutil_env.pop(name, None)
+        obs_credentials = {
+            "OBS_ACCESS_KEY_ID": platform_env.get("IK"),
+            "OBS_SECRET_ACCESS_KEY": platform_env.get("KK"),
+            "OBS_ENDPOINT": platform_env.get("EK"),
+        }
+        missing_obs_credentials = [name for name, value in obs_credentials.items()
+                                  if not value]
+        if missing_obs_credentials:
+            raise ValueError(
+                "平台 platform/.env 缺少 OBS 凭证: "
+                + ", ".join(missing_obs_credentials))
+        self.obsutil_env.update(obs_credentials)
         # create_params：兼容 JSON 字符串与 dict 两种形态
         self.create_params: dict = {}
         raw_create_params = inst.get("create_params") if isinstance(inst, dict) \
@@ -405,7 +426,8 @@ class PrestartGate:
                          timeout_seconds: float = 180) -> tuple[int, str]:
         proc = await asyncio.create_subprocess_exec(
             self.obsutil_path, *args,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=self.obsutil_env)
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(),
                                                     timeout=timeout_seconds)

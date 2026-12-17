@@ -35,7 +35,11 @@ from . import resource_pools
 router = APIRouter(prefix="/api/sandbox-configs", tags=["sandbox-configs"])
 
 # sandbox_type → 模板文件名 与 config.yaml 顶层 sandbox.<key>
-_TEMPLATES = {"linux": ("linux.yaml", "x86_cpu"), "windows": ("windows.yaml", "windows")}
+_TEMPLATES = {
+    "linux": ("linux.yaml", "x86_cpu"),
+    "windows": ("windows.yaml", "windows"),
+    "harmony_pc_x86": ("harmony_pc_x86.yaml", "harmony_pc_x86"),
+}
 _ALLOWED_TYPES = set(_TEMPLATES)
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
@@ -201,7 +205,7 @@ def _extract_summary(cfg: dict, sandbox_key: str) -> dict:
         "memory_request": str(mem_req),
         "memory_limit": str(mem_lim),
         "env_json": json.dumps(inner.get("env") or [], ensure_ascii=False),
-        "ttl_seconds": int(sb.get("max_ttl_second", 8000)),
+        "ttl_seconds": int(sb.get("max_ttl_seconds") or sb.get("max_ttl_second", 8000)),
         "lease_ttl_seconds": int(sb.get("lease_ttl_seconds", 3600)),
         "wait_timeout_seconds": int(sb.get("wait_timeout_seconds", 3600)),
         "image": inner.get("image", ""),
@@ -219,7 +223,9 @@ def _apply_summary(cfg: dict, sandbox_key: str, data: dict) -> dict:
     if "lease_ttl_seconds" in data:
         sb["lease_ttl_seconds"] = data["lease_ttl_seconds"]
     if "ttl_seconds" in data:
-        sb["max_ttl_second"] = data["ttl_seconds"]
+        sb["max_ttl_seconds"] = data["ttl_seconds"]
+        if "max_ttl_second" in sb:
+            sb["max_ttl_second"] = data["ttl_seconds"]
     if "wait_timeout_seconds" in data:
         sb["wait_timeout_seconds"] = data["wait_timeout_seconds"]
 
@@ -846,7 +852,7 @@ def reset_sandbox_file(config_id: int, user: dict = Depends(require_operator)):
 # ============================================================================
 
 def ensure_defaults():
-    """首次启动（表为空）时，从 settings/sandbox/{linux,windows}.yaml 派生默认配置。"""
+    """从 settings/sandbox/{linux,windows,harmony_pc_x86}.yaml 派生默认配置。"""
     with get_connection() as conn:
         n = conn.execute("SELECT COUNT(*) AS n FROM sandbox_configs").fetchone()
         if n and n["n"]:

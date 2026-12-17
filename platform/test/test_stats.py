@@ -45,6 +45,10 @@ class DeriveSandboxTypeTest(unittest.TestCase):
     def test_known_keys(self):
         self.assertEqual(instances._derive_sandbox_type("x86_cpu", None), ("linux", False))
         self.assertEqual(instances._derive_sandbox_type("windows", None), ("windows", False))
+        self.assertEqual(
+            instances._derive_sandbox_type("harmony_pc_x86", None),
+            ("harmony_pc_x86", False),
+        )
 
     def test_unknown_key_inferred(self):
         self.assertEqual(instances._derive_sandbox_type("windows_arm", None), ("windows", True))
@@ -53,6 +57,10 @@ class DeriveSandboxTypeTest(unittest.TestCase):
     def test_config_type_fallback(self):
         self.assertEqual(instances._derive_sandbox_type(None, "windows"), ("windows", False))
         self.assertEqual(instances._derive_sandbox_type(None, "linux"), ("linux", False))
+        self.assertEqual(
+            instances._derive_sandbox_type(None, "harmony_pc_x86"),
+            ("harmony_pc_x86", False),
+        )
 
     def test_empty_is_inferred_linux(self):
         self.assertEqual(instances._derive_sandbox_type(None, None), ("linux", True))
@@ -104,7 +112,7 @@ class DistributionTest(unittest.TestCase):
 
     def test_os_comparison_fixed_keys(self):
         out = stats.os_resource_comparison([_inst(sandbox_type="windows", cpu_request=16)])
-        self.assertEqual(set(out), {"linux", "windows"})
+        self.assertEqual(set(out), {"linux", "windows", "harmony_pc_x86"})
         self.assertEqual(out["windows"]["cpu"], 160.0)
         self.assertEqual(out["linux"]["cpu"], 0.0)
 
@@ -328,12 +336,17 @@ class TrendTest(unittest.TestCase):
                   stopped_at=self._fmt(self.end)),
             _inst(sandbox_type="windows", started_at=self._fmt(self.start),
                   stopped_at=self._fmt(self.end), concurrent_num=5),
+            _inst(sandbox_type="harmony_pc_x86", started_at=self._fmt(self.start),
+                  stopped_at=self._fmt(self.end), concurrent_num=3),
         ]
         pts = stats.reconstruct_trend(rows, self.start, self.end, 300)
         mid = pts[len(pts) // 2]
         self.assertEqual(mid["linux_cpu"], 20.0)
         self.assertEqual(mid["windows_cpu"], 10.0)   # 5 × 2
-        self.assertEqual(mid["linux_cpu"] + mid["windows_cpu"], mid["used_cpu"])
+        self.assertEqual(mid["linux_cpu"] + mid["windows_cpu"] + mid["harmony_pc_x86_cpu"],
+                         mid["used_cpu"])
+        self.assertEqual(mid["harmony_pc_x86_cpu"], 6.0)
+        self.assertEqual(mid["harmony_pc_x86_pods"], 3)
 
     def test_running_instance_keeps_last_point(self):
         # 运行中的实例没有停止时间：末桶不能把它算成已结束而掉到 0
