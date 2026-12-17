@@ -354,6 +354,13 @@
             </div>
           </el-form-item>
 
+          <el-form-item label="模型API轮询恢复">
+            <el-switch v-model="form.api_wait_enabled" active-text="开启" inactive-text="关闭" />
+            <div style="font-size:12px;color:#999;margin-top:4px">
+              API 异常时自动探测，直至恢复；不适用于 Jiuwen 系列和 OpenClaw。对应环境变量 API_WAIT_ENABLED=true/false
+            </div>
+          </el-form-item>
+
           <el-form-item label="代码仓">
             <el-select v-model="form.code_repo_id" placeholder="选择代码仓（可选）" style="width:100%" clearable>
               <el-option v-for="repo in codeRepoOptions" :key="repo.id" :label="`${repo.name} / ${repo.version}`" :value="repo.id">
@@ -585,6 +592,7 @@ const form = ref({
   // 代理用量统计的唯一来源，默认关掉会让大多数实例没有这份数据。
   // 需要关掉时用户显式切到「关闭」。
   proxy_enable: true,
+  api_wait_enabled: true,
   // 环境变量配置：留空/关闭 = 不干预；填写 = 覆盖最终 config.yaml env 里的同名变量
   serper_api_url: '', serper_api_key: '',
   image_reading: false, vl_api_url: '', vl_api_key: '', vl_model_id: '',
@@ -1102,6 +1110,8 @@ onMounted(async () => {
       // 本地网关同理：proxy_enable 过去默认 false，历史实例直接继承会让复制出的
       // 新任务丢掉网关日志。复制一律回到「默认开启」，用户要关再自己切。
       form.value.proxy_enable = true
+      // 新增开关对历史实例没有记录值：复制时回到默认开启，而非 undefined 关闭。
+      form.value.api_wait_enabled = true
       form.value.name = params.name + '-copy'
       form.value.task_name = genTaskId()
       // 重跑失败场景: 透传 copy_complete_from, 后端创建时搬源实例 complete.jsonl

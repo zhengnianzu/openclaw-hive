@@ -554,6 +554,11 @@
                     <el-switch v-model="form.common.proxy_enable" active-text="开启" inactive-text="关闭" />
                     <div class="hint">模型流量经本地端口转发并记录轨迹日志</div>
                   </div>
+                  <div class="field h">
+                    <label class="lbl">模型API轮询恢复</label>
+                    <el-switch v-model="form.common.api_wait_enabled" active-text="开启" inactive-text="关闭" />
+                    <div class="hint">API 异常时自动探测，直至恢复；不适用于 Jiuwen 系列和 OpenClaw</div>
+                  </div>
                 </div>
 
                 <div class="field" style="margin-top:16px">
@@ -958,6 +963,9 @@
           <el-descriptions-item label="Key 追加沙箱后缀">
             {{ form.common.suffix_api_keys ? '开启' : '关闭' }}
           </el-descriptions-item>
+          <el-descriptions-item label="模型API轮询恢复">
+            {{ form.common.api_wait_enabled ? '开启' : '关闭' }}
+          </el-descriptions-item>
           <el-descriptions-item label="启动本地代理">
             {{ form.common.proxy_enable ? '开启' : '关闭' }}
           </el-descriptions-item>
@@ -1102,6 +1110,7 @@ const form = ref({
     // 批量默认开本地代理：模型流量经本地端口转发、轨迹日志才完整。
     // 单任务那边也是默认开启的，这里跟它对齐。
     proxy_enable: true,
+    api_wait_enabled: true,
     agents: [],
     sandbox_config_id: 0,
     code_repo_id: null,
@@ -2182,7 +2191,7 @@ async function prefillFromCopy(batchId) {
     // 通用参数
     const common = saved
     if (common && typeof common === 'object') {
-      for (const k of ('concurrent_num','max_ttl_second','start_index','suffix_api_keys','proxy_enable')) {
+      for (const k of ('concurrent_num','max_ttl_second','start_index','suffix_api_keys','proxy_enable','api_wait_enabled')) {
         if (common[k] !== undefined && common[k] !== null) form.value.common[k] = common[k]
       }
       // 本地网关：与单实例「复制」一致，老实验继承来的 false 不算用户显式关闭，

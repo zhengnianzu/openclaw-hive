@@ -360,6 +360,8 @@ def _merge_env(sandbox_env: list, harness_env: list) -> list:
         if name and name in name_index:
             merged[name_index[name]] = dict(entry)
         else:
+            if name:
+                name_index[name] = len(merged)
             merged.append(dict(entry))
     return merged
 

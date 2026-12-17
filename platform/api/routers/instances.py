@@ -55,6 +55,11 @@ MAIN_TIMEOUT_MARGIN_SECONDS = 600
 QUERY_TIMEOUT_MARGIN_SECONDS = 1200
 
 
+def _api_wait_env_override(enabled: bool) -> dict[str, str]:
+    """模型 API 轮询恢复开关；所有 Harness 统一注入小写布尔字符串。"""
+    return {"name": "API_WAIT_ENABLED", "value": "true" if enabled else "false"}
+
+
 def _apply_timeout_settings(base, max_ttl_second: int) -> tuple[int, int, int]:
     """按沙箱 max_ttl_second 逐级下扣，派生三层超时。
 
@@ -1164,7 +1169,7 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     # 语义见 InstanceCreate 字段注释：空 = 不干预（沿用 harness 模板与沙箱配置
     # 合并出的 env）；填了 = 同名覆盖、不存在追加。必须放在 apply_sandbox_to_config
     # 之后 —— 那一步会整段替换 sandbox 段，先注入会被覆盖掉。
-    tool_env = []
+    tool_env = [_api_wait_env_override(req.api_wait_enabled)]
     if (req.serper_api_url or "").strip():
         tool_env.append(
             {"name": "SERPER_API_URL", "value": req.serper_api_url.strip()})
