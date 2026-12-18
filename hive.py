@@ -78,6 +78,7 @@ from utils.win_util import (
     _stop_jiuwenswarm_gateway_windows,
     _run_main_script_windows,
     _read_remote_log,
+    _patch_taichu_image_reading
 )
 # Module-level logger
 logger = get_logger()
@@ -456,6 +457,7 @@ class OpenClawDistillationTask:
 
     # Windows 专属方法: 函数体在 utils/win_util.py, 这里挂成类属性让 self 自动绑定。
     _setup_windows_obsutil = _setup_windows_obsutil
+    _patch_taichu_image_reading = _patch_taichu_image_reading
     _setup_harmony_obsutil = _setup_harmony_obsutil
     _start_llm_proxy_windows = _start_llm_proxy_windows
     _gen_proxy_summary_windows = _gen_proxy_summary_windows
@@ -1926,6 +1928,7 @@ class OpenClawDistillationTask:
         sandbox_type = self.config.sandbox_config.sandbox_type
         if sandbox_type == "windows":
             await self._setup_windows_obsutil()
+            await self._patch_taichu_image_reading()
         elif sandbox_type == "harmony_pc_x86":
             await self._setup_harmony_obsutil()
         else:

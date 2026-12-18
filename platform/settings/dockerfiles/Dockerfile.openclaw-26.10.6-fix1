@@ -1,0 +1,98 @@
+# OpenClaw harness + OBS + 默认技能 + 小艺设备环境。
+#
+# 基础镜像保留 OpenClaw harness 的全部内容，不覆盖 ENTRYPOINT / CMD。
+# 构建上下文：/root/zengxiang/openclaw-hive/platform/settings/dockerfiles
+# 构建参数通过环境文件或 CI 密钥传入，不要把真实 OBS 密钥写入本文件：
+#   docker build \
+#     --build-arg OBS_AK="$OBS_AK" --build-arg OBS_SK="$OBS_SK" \
+#     -t <new-image-tag> -f Dockerfile.openclaw-26.10.6-fix1 .
+#
+# 依赖材料来自：
+#   obs://s3-asset-b-hd-cce-aifm-nlp-exp/zengxiang/images-make/default_skills/
+#   obs://s3-asset-b-hd-cce-aifm-nlp-exp/zengxiang/images-make/xiaoyi-device-env/
+# 请先将它们下载为本目录的 default_skills/ 和 xiaoyi-device-env/。
+
+ARG BASE_IMAGE=swr.cn-east-4.myhuaweicloud.com/rl_team/openclaw:26.10.6-fix1
+FROM ${BASE_IMAGE}
+
+ARG OBS_AK
+ARG OBS_SK
+ARG OBS_ENDPOINT=http://obs.cn-east-4.myhuaweicloud.com
+ARG SKILLS_LIBRARY_OBS=obs://s3-asset-b-hd-cce-aifm-nlp-exp/skills_library/1112/skills_library
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn
+
+LABEL org.opencontainers.image.title="OpenClaw harness with Hive sandbox materials" \
+      org.opencontainers.image.base.name="${BASE_IMAGE}" \
+      org.opencontainers.image.description="OpenClaw, obsutil, default skills, xiaoyi-device-env and generalized skills library"
+
+USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# obsutil 5.8.x 要求自定义配置文件在 config 命令前已经存在。
+# 不设 set -x，避免将 AK/SK 回显到构建输出。
+# 注意：本镜像按需求固化 OBS 凭证；凭证会进入镜像，仅限受控镜像仓分发。
+ENV HOME=/home/ma-user \
+    OBSUTIL_CONFIG=/home/ma-user/.obsutilconfig
+RUN set -eu; \
+    command -v curl >/dev/null || command -v wget >/dev/null; \
+    cd /tmp; \
+    if command -v curl >/dev/null; then \
+        curl -fL --retry 3 -o obsutil.tar.gz \
+            https://obs-community.obs.cn-north-1.myhuaweicloud.com/obsutil/current/obsutil_linux_amd64.tar.gz; \
+    else \
+        wget -O obsutil.tar.gz \
+            https://obs-community.obs.cn-north-1.myhuaweicloud.com/obsutil/current/obsutil_linux_amd64.tar.gz; \
+    fi; \
+    mkdir -p /home/ma-user/obsutil; \
+    tar -xzf obsutil.tar.gz; \
+    src_dir="$(find /tmp -maxdepth 1 -type d -name 'obsutil_linux_amd64_*' -print -quit)"; \
+    test -n "$src_dir"; \
+    cp -a "$src_dir"/. /home/ma-user/obsutil/; \
+    rm -rf "$src_dir" /tmp/obsutil.tar.gz; \
+    test -x /home/ma-user/obsutil/obsutil; \
+    touch /home/ma-user/.obsutilconfig; \
+    /home/ma-user/obsutil/obsutil config \
+        -i="${OBS_AK}" -k="${OBS_SK}" -e="${OBS_ENDPOINT}" \
+        -config=/home/ma-user/.obsutilconfig; \
+    ln -sf /home/ma-user/obsutil/obsutil /usr/local/bin/obsutil
+
+# 泛化技能库：目标固定为 /home/ma-user/skills_library/<skill>/。
+# 同时下载要求的 OBS 材料，保留可复现的构建上下文。
+RUN set -eu; \
+    obsutil cp "${SKILLS_LIBRARY_OBS}" /home/ma-user/ -r -f; \
+    test -d /home/ma-user/skills_library; \
+    test -n "$(ls -A /home/ma-user/skills_library)"; \
+    obsutil cp \
+        obs://s3-asset-b-hd-cce-aifm-nlp-exp/zengxiang/images-make/default_skills/ \
+        /opt/hive-materials/default_skills -r -f; \
+    obsutil cp \
+        obs://s3-asset-b-hd-cce-aifm-nlp-exp/zengxiang/images-make/xiaoyi-device-env/ \
+        /opt/hive-materials/xiaoyi-device-env -r -f
+
+COPY default_skills/serper /home/ma-user/.openclaw/skills/serper
+COPY default_skills/image-search /home/ma-user/.openclaw/skills/image-search
+COPY xiaoyi-device-env /home/ma-user/xiaoyi-device-env
+
+# 不引入第二个 Python，使用基础镜像 OpenClaw harness 已有的 Python/pip。
+RUN set -eu; \
+    python3 -m pip install --no-cache-dir \
+        --index-url "${PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}" \
+        zstandard fastapi uvicorn python-dotenv pyyaml python-pptx matplotlib; \
+    python3 -c 'import zstandard,fastapi,uvicorn,dotenv,yaml,pptx,matplotlib'
+
+# 运行用户可执行 obsutil、读取技能和设备环境；配置/AppData 必须成套保留。
+RUN set -eu; \
+    if getent passwd ma-user >/dev/null; then \
+        chown -R ma-user:ma-user /home/ma-user; \
+    elif getent passwd 1000 >/dev/null; then \
+        chown -R 1000:1000 /home/ma-user; \
+    fi; \
+    chmod -R a+rX /home/ma-user/.openclaw/skills \
+        /home/ma-user/xiaoyi-device-env /home/ma-user/skills_library; \
+    chmod 755 /home/ma-user/obsutil/obsutil; \
+    chmod 600 /home/ma-user/.obsutilconfig
+
+USER ma-user
+WORKDIR /home/ma-user
+# 继承基础镜像的 OpenClaw ENTRYPOINT / CMD。

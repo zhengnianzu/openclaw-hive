@@ -31,7 +31,6 @@ GUEST_OBSUTIL = GUEST_ROOT + "/home/ma-user/obsutil/obsutil"
 _HDC = "/opt/harmony-pc/command-line-tools/sdk/default/openharmony/toolchains/hdc"
 _HDC_TARGET = "127.0.0.1:16384"
 _READY_FILE = "/tmp/taichu-pc.ready"
-_BUNDLE_SHA256 = "49b36e9b2c48871e735d3d97160e688da16b0a4cfaa22a1c190840918a3c1894"
 
 # Run the requested shell in its own process group.  In particular, a command
 # containing "exit" must not terminate the helper before its real exit code,
@@ -65,8 +64,8 @@ active = any(s == 'Emulator' or s.startswith('harmony-pc-star') for s in status)
 if Path('/tmp/taichu-pc.ready').exists() or active:
     print('existing')
 else:
-    with open('/tmp/harmony-start.log', 'a') as log:
-        env = dict(os.environ, EMU_WINDOW='0', OHOS_MEMORY_GB='4', OHOS_STORAGE_GB='16')
+    with open('/tmp/harmony-start.log', 'x') as log:
+        env = dict(os.environ, EMU_WINDOW='1', OHOS_MEMORY_GB='4', OHOS_STORAGE_GB='16')
         proc = subprocess.Popen([entry], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                 start_new_session=True, env=env)
         print(proc.pid)
@@ -198,7 +197,7 @@ class HarmonyPcX86ExecutionClient(ExecutionClient):
         return Result(code=result.code, msg=result.msg, data=payload)
 
     async def wait_ready(self, timeout_seconds: int = 600) -> None:
-        """Start the emulator if needed and wait for the verified r2 tool bundle."""
+        """启动镜像并等待鸿蒙就绪，不绑定任何特定镜像版本的工具包摘要。"""
         initial = await self._outer(
             "test -c /dev/kvm && test -x /usr/local/bin/harmony-pc-start",
             30,
@@ -213,8 +212,8 @@ class HarmonyPcX86ExecutionClient(ExecutionClient):
         deadline = time.monotonic() + max(1, int(timeout_seconds))
         while time.monotonic() < deadline:
             marker = await self._outer(f"cat {_READY_FILE}", 30)
-            text = ((marker.data or {}).get("stdout") or "").strip()
-            if text == _BUNDLE_SHA256:
+            # 镜像自行写入 ready 标记即可；不固定比较其内容，允许后续镜像升级。
+            if _success(marker) and ((marker.data or {}).get("stdout") or "").strip():
                 version = await self._guest("param get const.product.software.version", 60)
                 if not _success(version):
                     raise HiveError("S002", detail="HDC is not ready after emulator boot",
@@ -361,7 +360,7 @@ class HarmonyPcX86ExecutionClient(ExecutionClient):
 
 
 async def _setup_harmony_obsutil(self) -> None:
-    """在鸿蒙内配置 r2 自带的 obsutil，保持 YAML 里的绝对路径不变。
+    """在鸿蒙内配置镜像自带的 obsutil，保持 YAML 里的绝对路径不变。
 
     与 _setup_linux_obsutil 一样，凭据来自 platform/.env。区别在于这里
     不能依赖外层 Linux 的 obsutil：实际命令必须经过 Harmony 客户端的 HDC
