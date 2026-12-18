@@ -18,6 +18,8 @@ import os
 import tarfile
 import tempfile
 import time
+import hashlib
+import json
 from pathlib import Path, PureWindowsPath
 
 from prepare_config import HiveError, _log_sandbox_detail, _classify_task_stdout, ERROR_CATALOG
@@ -145,13 +147,85 @@ _WINDOWS_AUX_DIRS_BY_IMAGE: dict[str, list[tuple[str, str]]] = {
         ("/root/sandbox-log/windows/skills/serper", ".openclaw/skills/serper"),
         ("/root/sandbox-log/windows/xiaoyi-device-env", "xiaoyi-device-env"),
         ("/root/sandbox-log/windows/claude_code_image_reading_tool", "claude_code_image_reading_tool"),
-    ],
-    # # fix1: 缺 serper 技能。jiuwenswarm 按 <home>/.jiuwenswarm/agent/workspace 找项目技能
-    # "swr.cn-east-4.myhuaweicloud.com/rl_team/jiuwenswarm:windows-jiuwenswarm-xiaoyi-0.2.4.beta3-toc-stable-20261103-fix1": [
-    #     ("/root/sandbox-log/windows/skills/serper",
-    #      ".jiuwenswarm/agent/workspace/skills/serper"),
-    # ],
+    ]
 }
+
+# 镜像内 TaiChu 原生图片工具；Windows tool entry must be an EXE
+_TAICHU_IMAGE_READING_IMAGE = ("swr.cn-east-4.myhuaweicloud.com/rl_team/taichu:windows-cli-0.2.2")
+_TAICHU_IMAGE_READING_SOURCE = (Path(__file__).resolve().parent.parent / "uploads" / "taichu-windows-image-reading")
+_TAICHU_IMAGE_READING_FILES = ("tools.json", "image_reading.exe", "image_reading.py")
+
+
+def _taichu_image_reading_script() -> str:
+    """生成远端修复脚本；只读本地材料，上传后通过 -File 执行。"""
+    parts = [
+        "$ErrorActionPreference='Stop'; ",
+        # PowerShell 输出及其启动的子进程统一使用 UTF-8，避免中文报错乱码。
+        "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); ",
+        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); ",
+        "$OutputEncoding=[Text.UTF8Encoding]::new($false); ",
+        "$env:PYTHONUTF8='1'; $env:PYTHONIOENCODING='utf-8'; ",
+        "$dir='C:\\tools'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; ",
+    ]
+
+    for name in _TAICHU_IMAGE_READING_FILES:
+        path = _TAICHU_IMAGE_READING_SOURCE / name
+        if not path.is_file():
+            raise HiveError("C001", detail=f"Windows 图片工具补丁缺失: {path}")
+        data = path.read_bytes()
+        expected = hashlib.sha256(data).hexdigest()
+        encoded = base64.b64encode(data).decode("ascii")
+        parts.append(
+            f"$b=[Convert]::FromBase64String('{encoded}'); "
+            f"$p=Join-Path $dir '{name}'; "
+            "$tmp=$p+'.hive-tmp'; "
+            "[IO.File]::WriteAllBytes($tmp,$b); "
+            f"if((Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash.ToLowerInvariant() -ne '{expected}') {{"
+            f"throw 'Windows 图片工具补丁校验失败: {name}' }}; "
+            "Move-Item -LiteralPath $tmp -Destination $p -Force; "
+        )
+
+    tools_path = _TAICHU_IMAGE_READING_SOURCE / "tools.json"
+    if json.loads(tools_path.read_text(encoding="utf-8"))["tools"][0]["executable"] != "image_reading.exe":
+        raise HiveError("C001", detail="Windows 图片工具清单必须使用 image_reading.exe")
+
+    parts.append(
+        "$m=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $dir 'tools.json') | ConvertFrom-Json; "
+        "if($m.tools[0].executable -ne 'image_reading.exe') {throw '工具清单 executable 不匹配'}; "
+        # 这里只验证 EXE 能启动并继承 stdin/stdout；不发起模型或视觉请求。
+        "$r='{\"images\":[],\"prompt\":\"\"}' | & (Join-Path $dir 'image_reading.exe') | ConvertFrom-Json; "
+        "if($r.success -ne $false -or $r.caption -notmatch 'disabled') {"
+        "throw 'image_reading.exe 禁用态检查失败'}; "
+        "Write-Output 'HIVE_TAICHU_WINDOWS_IMAGE_READING_PATCHED'"
+    )
+    return "".join(parts)
+
+
+async def _patch_taichu_image_reading(self) -> None:
+    """给目标镜像补全 C:\tools；不能用 -EncodedCommand 承载工具文件内容。"""
+    image = (getattr(self.config.sandbox_config, "image", "") or "").strip()
+    if image != _TAICHU_IMAGE_READING_IMAGE:
+        return
+    env = self.global_config.sandbox.windows.sandbox.env or []
+    if not any(str(item.get("name", "")).strip() == "IMAGE_READING"
+               and str(item.get("value", "")).strip().lower() == "on" for item in env):
+        return
+    script = _taichu_image_reading_script()
+    remote_dir = self.config.sandbox_config.result_workdir.replace("\\", "/")
+    local_ps1 = write_ps1_file(
+        script, str(Path(self.config.task_output_path) / "patch_scripts"),
+        "taichu_windows_image_reading.ps1")
+    remote_ps1 = f"{remote_dir}/taichu_windows_image_reading.ps1"
+    await self._upload_file("TaiChu Windows 图片工具补丁脚本", local_ps1, remote_ps1)
+    result = await self.execution_client.extend(args=ExtendExecCommand(
+        command=ps_script_command(remote_ps1),
+        timeout=self.config.simple_bash_timeout,
+    ).to_dict())
+    if result.code != ErrorCode.SUCCESS[0] or result.data["exit_code"] != 0:
+        _log_sandbox_detail(self.logger, "TaiChu Windows 图片工具补丁失败",
+                            result, level=logging.ERROR)
+        raise HiveError("C001", detail="TaiChu Windows 图片工具补丁", sandbox_result=result)
+    self.logger.info("patched C:\\tools for %s", image)
 
 
 def _read_obs_credentials() -> tuple[str, str, str]:

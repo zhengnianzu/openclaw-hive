@@ -201,11 +201,17 @@ def _fmt_num(v: float) -> str:
     return str(int(v)) if float(v).is_integer() else str(round(v, 2))
 
 
+def _os_key(row: dict) -> str:
+    """Keep Harmony PC separate from Linux in every OS-level aggregation."""
+    value = str(row.get("sandbox_type") or "linux").lower()
+    return value if value in ("linux", "windows", "harmony_pc_x86") else "linux"
+
+
 def os_resource_comparison(rows: list) -> dict:
-    """Linux / Windows 资源消耗对比（固定返回两键，缺的一侧补 0）。"""
+    """Linux / Windows / Harmony PC 资源消耗对比（固定返回三键，缺的一侧补 0）。"""
     g = _group(rows, "sandbox_type")
     out = {}
-    for k in ("linux", "windows"):
+    for k in ("linux", "windows", "harmony_pc_x86"):
         v = g.get(k) or {"count": 0, "cpu": 0.0, "memory_gb": 0.0, "pods": 0}
         out[k] = {
             "instances": v["count"],
@@ -229,8 +235,9 @@ def user_leaderboard(rows: list) -> list:
         item = g.setdefault(user, {"user": user, "instances": 0, "running": 0,
                                    "preparing": 0, "queued": 0, "pods": 0,
                                    "cpu": 0.0, "memory_gb": 0.0,
-                                   "linux_cpu": 0.0, "windows_cpu": 0.0,
-                                   "linux_memory_gb": 0.0, "windows_memory_gb": 0.0})
+                                   "linux_cpu": 0.0, "windows_cpu": 0.0, "harmony_pc_x86_cpu": 0.0,
+                                   "linux_memory_gb": 0.0, "windows_memory_gb": 0.0,
+                                   "harmony_pc_x86_memory_gb": 0.0})
         item["instances"] += 1
         if r.get("status") == "running":
             item["running"] += 1
@@ -239,7 +246,7 @@ def user_leaderboard(rows: list) -> list:
         item["pods"] += int(effective_pods(r))
         item["cpu"] += instance_cpu(r)
         item["memory_gb"] += instance_mem(r)
-        os_key = "windows" if r.get("sandbox_type") == "windows" else "linux"
+        os_key = _os_key(r)
         item[os_key + "_cpu"] += instance_cpu(r)
         item[os_key + "_memory_gb"] += instance_mem(r)
 
@@ -251,8 +258,9 @@ def user_leaderboard(rows: list) -> list:
         item = g.setdefault(user, {"user": user, "instances": 0, "running": 0,
                                    "preparing": 0, "queued": 0, "pods": 0,
                                    "cpu": 0.0, "memory_gb": 0.0,
-                                   "linux_cpu": 0.0, "windows_cpu": 0.0,
-                                   "linux_memory_gb": 0.0, "windows_memory_gb": 0.0})
+                                   "linux_cpu": 0.0, "windows_cpu": 0.0, "harmony_pc_x86_cpu": 0.0,
+                                   "linux_memory_gb": 0.0, "windows_memory_gb": 0.0,
+                                   "harmony_pc_x86_memory_gb": 0.0})
         item["queued"] += 1
 
     out = []
@@ -265,6 +273,8 @@ def user_leaderboard(rows: list) -> list:
             "windows_cpu": round(v["windows_cpu"], 2),
             "linux_memory_gb": round(v["linux_memory_gb"], 2),
             "windows_memory_gb": round(v["windows_memory_gb"], 2),
+            "harmony_pc_x86_cpu": round(v["harmony_pc_x86_cpu"], 2),
+            "harmony_pc_x86_memory_gb": round(v["harmony_pc_x86_memory_gb"], 2),
         })
     return sorted(out, key=lambda x: (-x["cpu"], -x["queued"], x["user"]))
 
@@ -490,7 +500,7 @@ def reconstruct_trend(rows: list, start_ts: float, end_ts: float, step: int) -> 
         pods = int(_num(r.get("concurrent_num")))
         cpu = pods * _num(r.get("cpu_request"))
         mem = pods * _num(r.get("memory_request"))
-        os_key = "windows" if r.get("sandbox_type") == "windows" else "linux"
+        os_key = _os_key(r)
         events.append((s, cpu, mem, pods, 1, os_key))
         # 运行中的实例不产生结束事件：否则末桶会把它算成「已经结束」，曲线尾部掉 0。
         if e is not None:
@@ -500,8 +510,9 @@ def reconstruct_trend(rows: list, start_ts: float, end_ts: float, step: int) -> 
 
     # 每桶取峰值：总量 + 按 OS 的 CPU / 内存 / 沙箱数拆分
     keys = ("cpu", "mem", "pods", "running",
-            "linux_cpu", "windows_cpu", "linux_mem", "windows_mem",
-            "linux_pods", "windows_pods")
+            "linux_cpu", "windows_cpu", "harmony_pc_x86_cpu",
+            "linux_mem", "windows_mem", "harmony_pc_x86_mem",
+            "linux_pods", "windows_pods", "harmony_pc_x86_pods")
     cur = dict.fromkeys(keys, 0.0)
     points = []
     idx = 0
@@ -546,6 +557,9 @@ def reconstruct_trend(rows: list, start_ts: float, end_ts: float, step: int) -> 
             "windows_memory_gb": _pos("windows_mem"),
             "linux_pods": int(_pos("linux_pods")),
             "windows_pods": int(_pos("windows_pods")),
+            "harmony_pc_x86_cpu": _pos("harmony_pc_x86_cpu"),
+            "harmony_pc_x86_memory_gb": _pos("harmony_pc_x86_mem"),
+            "harmony_pc_x86_pods": int(_pos("harmony_pc_x86_pods")),
         })
         ts = bucket_end
     return points

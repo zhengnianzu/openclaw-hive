@@ -175,6 +175,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { useAuthStore } from '../stores/auth'
 import { useHarnessStore } from '../stores/harness'
 import api from '../api'
+import { SANDBOX_TYPES as OS_OPTIONS } from '../utils/sandboxTypes'
 
 const authStore = useAuthStore()
 const harnessStore = useHarnessStore()
@@ -191,11 +192,6 @@ const currentPage = ref(1)
 const pageSize = ref(10)
 const images = ref([])
 
-const OS_OPTIONS = [
-  { value: 'linux', label: 'Linux' },
-  { value: 'windows', label: 'Windows' },
-]
-
 const form = ref({ name: '', address: '', harness_types: ['openclaw'], is_default: false, os: 'linux', remark: '' })
 // 编辑弹窗的表单。address 只读展示，不随保存提交。
 const editForm = ref({ id: null, name: '', address: '', harness_types: [], is_default: false, enabled: true, os: 'linux', remark: '' })
@@ -206,10 +202,10 @@ function harnessLabel(type) { return harnessStore.label(type) }
 
 // 历史行在后端迁移时已回填，这里的兜底只为「字段还没下发」的瞬间
 function osLabel(os) {
-  return OS_OPTIONS.find(o => o.value === os)?.label || 'Linux'
+  return OS_OPTIONS.find(o => o.value === os)?.label || os || 'Linux'
 }
 function osTagType(os) {
-  return os === 'windows' ? 'warning' : 'success'
+  return OS_OPTIONS.find(o => o.value === os)?.tagType || 'info'
 }
 
 const filteredImages = computed(() => {

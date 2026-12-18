@@ -152,6 +152,7 @@ class BatchCommonParams(BaseModel):
     model_api_type: str = ""
     suffix_api_keys: bool = True
     proxy_enable: bool = True
+    api_wait_enabled: bool = True
 
     # sim_arms 为空时的兜底 agents
     agents: List[AgentConfig] = []

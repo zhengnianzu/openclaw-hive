@@ -1,0 +1,71 @@
+global:
+  controlplane_base_url: http://local_host:30081
+  api_key: "api-key"
+  logger:
+    name: env_sdk_client
+    level: INFO
+    dir: logs/current_architecture
+    console: true
+    file: true
+    stream: stdout
+    max_backup_count: 14
+    encoding: utf-8
+    format: "%(asctime)s|%(filename)s:%(lineno)d|%(funcName)s|%(process)d|%(thread)d|%(threadName)s|%(levelname)s|%(message)s"
+    datefmt: "%Y-%m-%d %H:%M:%S"
+    when: midnight
+    interval: 1
+
+
+sandbox:
+  harmony_pc_x86:
+    architecture: x86
+    accelerator: null
+    ttl_seconds: 7200
+    lease_ttl_seconds: 7200
+    max_ttl_seconds: 28800
+    wait_timeout_seconds: 600
+    sandbox:
+      image: swr.cn-southwest-2.myhuaweicloud.com/rl_team/taichu-pc:hmos7-x86_64-20261215-8bdc-r2
+      command: ["/usr/local/bin/harmony-pc-start"]
+      wait_ready: true
+      env:
+        - name: OHOS_INSTANCE_PATH
+          value: "/opt/emu-instances"
+        - name: OHOS_EMULATOR_NAME
+          value: harmony_pc_x86
+        - name: OHOS_HDC_PORT
+          value: "16384"
+        - name: OHOS_MEMORY_GB
+          value: "4"
+        - name: OHOS_STORAGE_GB
+          value: "16"
+        - name: EMU_WINDOW
+          value: "0"
+      resources:
+        requests: {cpu: "6", memory: 10Gi, ephemeral-storage: 20Gi}
+        limits: {cpu: "12", memory: 14Gi, ephemeral-storage: 35Gi}
+      # 沿用业务侧 KVM 模板的权限与设备挂载。只运行可信脚本。
+      security_context:
+        privileged: true
+      pod_spec:
+        nodeSelector:
+          kubernetes.io/arch: amd64
+          node.kubernetes.io/baremetal: "true"
+      volumes:
+        - name: kvm-device
+          hostPath: {path: /dev/kvm, type: CharDevice}
+        - name: shared-memory
+          emptyDir: {medium: Memory, sizeLimit: 1Gi}
+      volume_mounts:
+        - name: kvm-device
+          mountPath: /dev/kvm
+        - name: shared-memory
+          mountPath: /dev/shm
+
+sandbox_namespace: omni-env-default-worker
+
+s3:
+  s3_uploader_script: /data/local/tmp/taichu-pc/home/ma-user/obsutil/obsutil
+  s3_download_script: /data/local/tmp/taichu-pc/home/ma-user/obsutil/obsutil
+  bucket_name: obs://s3-asset-b-hd-cce-aifm-nlp-exp
+

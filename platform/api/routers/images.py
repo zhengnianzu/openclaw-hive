@@ -8,7 +8,7 @@ from ..models.image import ImageCreate, ImageInfo, ImageUpdate
 
 router = APIRouter(prefix="/api/images", tags=["images"])
 
-VALID_OS = ("linux", "windows")
+VALID_OS = ("linux", "windows", "harmony_pc_x86")
 
 
 def _check_os(value: str) -> str:

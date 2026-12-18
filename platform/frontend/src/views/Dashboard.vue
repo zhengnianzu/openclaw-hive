@@ -167,9 +167,8 @@
         <el-option v-for="img in imageOptions" :key="img.value"
           :label="img.label" :value="img.value" />
       </el-select>
-      <el-select v-model="imageOsFilter" placeholder="镜像系统" clearable size="default" style="width:130px">
-        <el-option label="Linux" value="linux" />
-        <el-option label="Windows" value="windows" />
+      <el-select v-model="imageOsFilter" placeholder="镜像系统" clearable size="default" style="width:150px">
+        <el-option v-for="o in SANDBOX_TYPES" :key="o.value" :label="o.label" :value="o.value" />
       </el-select>
       <el-date-picker v-model="dateRange" type="daterange" range-separator="~"
         start-placeholder="开始" end-placeholder="结束" value-format="YYYY-MM-DD"
@@ -216,8 +215,8 @@
           <template #default="{row}">
             <el-tooltip :content="row.image_address || '未记录镜像'" placement="top">
               <span style="display:inline-flex;align-items:center;gap:4px">
-                <el-tag :type="row.sandbox_type === 'windows' ? 'warning' : 'success'" size="small">
-                  {{ row.sandbox_type === 'windows' ? 'Win' : 'Linux' }}
+                <el-tag :type="sandboxTypeMeta(row.sandbox_type).tagType" size="small">
+                  {{ sandboxTypeMeta(row.sandbox_type).shortLabel }}
                 </el-tag>
                 <span class="img-name">{{ row.image_name || '—' }}</span>
               </span>
@@ -364,6 +363,7 @@ import { ArrowDown, Search, Cpu, Coin, Histogram, Grid } from '@element-plus/ico
 import api from '../api'
 import { useAuthStore } from '../stores/auth'
 import { useHarnessStore } from '../stores/harness'
+import { SANDBOX_TYPES, sandboxTypeMeta } from '../utils/sandboxTypes'
 
 const authStore = useAuthStore()
 const harnessStore = useHarnessStore()

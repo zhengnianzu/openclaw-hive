@@ -482,6 +482,7 @@ import EChart from '../components/EChart.vue'
 import WorkerMonitor from '../components/WorkerMonitor.vue'
 import { useHarnessStore } from '../stores/harness'
 import { useAuthStore } from '../stores/auth'
+import { SANDBOX_TYPES } from '../utils/sandboxTypes'
 
 const harnessStore = useHarnessStore()
 const authStore = useAuthStore()
@@ -694,9 +695,9 @@ const trendStats = computed(() => {
   ]
 })
 
-// Linux / Windows 用与趋势图一致的槽位，避免同一概念两种颜色
-const sandboxColor = { linux: '#2a78d6', windows: '#eb6834' }
-const sandboxLabel = { linux: 'Linux', windows: 'Windows' }
+// 操作系统用与趋势图一致的槽位，Harmony PC 不归入 Linux
+const sandboxColor = Object.fromEntries(SANDBOX_TYPES.map(o => [o.value, o.color]))
+const sandboxLabel = Object.fromEntries(SANDBOX_TYPES.map(o => [o.value, o.label]))
 
 // 状态色固定在状态语义上（不是系列色）。8 个状态一直同时出现在图例里，
 // 图例带文字，因此不单靠色相区分；这里只保证相邻状态在视觉上可辨。
@@ -860,12 +861,11 @@ const poolGroups = computed(() => {
 const poolFrames = computed(() =>
   fPools.value.reduce((s, p) => s + (p.frames || 0), 0))
 
-// 趋势指标：总量 + Linux / Windows 拆分
+// 趋势指标：总量 + 各沙箱操作系统拆分
 const TREND_METRICS = {
-  cpu: { field: 'used_cpu', linuxField: 'linux_cpu', windowsField: 'windows_cpu', unit: '核' },
-  memory_gb: { field: 'used_memory_gb', linuxField: 'linux_memory_gb',
-               windowsField: 'windows_memory_gb', unit: 'GiB' },
-  pods: { field: 'pods', linuxField: 'linux_pods', windowsField: 'windows_pods', unit: '个沙箱' },
+  cpu: { field: 'used_cpu', unit: '核' },
+  memory_gb: { field: 'used_memory_gb', unit: 'GiB' },
+  pods: { field: 'pods', unit: '个沙箱' },
 }
 
 const trendOption = computed(() => {
@@ -913,15 +913,21 @@ const trendOption = computed(() => {
       },
       {
         name: 'Linux', type: 'line', smooth: true, showSymbol: false,
-        data: pts.map(p => p[m.linuxField] || 0),
+        data: pts.map(p => p[`linux_${m.field}`] || 0),
         lineStyle: { width: 2, color: sandboxColor.linux },
         itemStyle: { color: sandboxColor.linux },
       },
       {
         name: 'Windows', type: 'line', smooth: true, showSymbol: false,
-        data: pts.map(p => p[m.windowsField] || 0),
+        data: pts.map(p => p[`windows_${m.field}`] || 0),
         lineStyle: { width: 2, color: sandboxColor.windows },
         itemStyle: { color: sandboxColor.windows },
+      },
+      {
+        name: 'Harmony PC x86', type: 'line', smooth: true, showSymbol: false,
+        data: pts.map(p => p[`harmony_pc_x86_${m.field}`] || 0),
+        lineStyle: { width: 2, color: sandboxColor.harmony_pc_x86 },
+        itemStyle: { color: sandboxColor.harmony_pc_x86 },
       },
     ],
   }

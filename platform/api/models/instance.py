@@ -105,6 +105,8 @@ class InstanceCreate(BaseModel):
     model_api_type: str = ""          # anthropic-messages 或 openai-completions
     suffix_api_keys: bool = True      # true: 模型 key 追加 _<沙箱标识>（默认开启；用第三方模型时须手动关闭）
     proxy_enable: bool = True         # true: 沙箱内启动 llm_proxy_lite 本地代理（默认开启，需手动关闭）
+    # 模型 API 轮询恢复：统一注入所有 Harness 的沙箱 env（API_WAIT_ENABLED=true/false）。
+    api_wait_enabled: bool = True
 
     # user_proxy_model.json 可配置项（兼容旧字段，映射到 user_simulator）
     user_proxy_model_name: str = ""

@@ -315,7 +315,7 @@
                 :label="`${sb.name}${sb.is_default ? ' (默认)' : ''}`" :value="sb.id">
                 <span>{{ sb.name }}<el-tag v-if="sb.is_default" size="small" type="info" style="margin-left:6px">默认</el-tag></span>
                 <span style="float:right;color:#999;font-size:12px">
-                  {{ sb.sandbox_type === 'windows' ? 'Windows' : 'Linux' }} · {{ cores(sb.cpu_request) }}/{{ cores(sb.cpu_limit) }} 核
+                  {{ sandboxTypeLabel(sb.sandbox_type) }} · {{ cores(sb.cpu_request) }}/{{ cores(sb.cpu_limit) }} 核
                   <template v-if="sb.sandbox_namespace"> · {{ sb.sandbox_namespace }}</template>
                 </span>
               </el-option>
@@ -339,6 +339,10 @@
             </el-select>
           </el-form-item>
 
+          <el-alert v-if="windowsImageWarning" type="warning" :closable="false" show-icon
+            title="Windows 沙箱不能搭配默认 Linux 镜像"
+            description="请选择系统类型为 Windows 的镜像，或取消 Windows 沙箱配置后再提交。"
+            style="margin-bottom:18px" />
           <el-form-item label="Key 追加沙箱后缀">
             <el-switch v-model="form.suffix_api_keys" active-text="开启" inactive-text="关闭" />
             <div style="font-size:12px;color:#999;margin-top:4px">
@@ -351,6 +355,13 @@
             <div style="font-size:12px;color:#999;margin-top:4px">
               开启后沙箱内启动本地代理：模型流量经本地端口转发，并在交付物里记录完整请求日志（logs_proxy）。默认开启；
               代码包不含 llm_proxy_lite 时会自动跳过
+            </div>
+          </el-form-item>
+
+          <el-form-item label="模型API轮询恢复">
+            <el-switch v-model="form.api_wait_enabled" active-text="开启" inactive-text="关闭" />
+            <div style="font-size:12px;color:#999;margin-top:4px">
+              API 异常时自动探测，直至恢复；不适用于 Jiuwen 系列和 OpenClaw。对应环境变量 API_WAIT_ENABLED=true/false
             </div>
           </el-form-item>
 
@@ -462,7 +473,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import api from '../api'
@@ -472,6 +483,7 @@ import { useAuthStore } from '../stores/auth'
 import { useHarnessStore } from '../stores/harness'
 import { obsBucket, stripBucket, stripBucketKeepAbs, joinBucket } from '../api/obsConfig'
 import { toCores as cores } from '../utils/quantity'
+import { sandboxTypeLabel } from '../utils/sandboxTypes'
 
 const router = useRouter()
 const route = useRoute()
@@ -584,6 +596,7 @@ const form = ref({
   // 代理用量统计的唯一来源，默认关掉会让大多数实例没有这份数据。
   // 需要关掉时用户显式切到「关闭」。
   proxy_enable: true,
+  api_wait_enabled: true,
   // 环境变量配置：留空/关闭 = 不干预；填写 = 覆盖最终 config.yaml env 里的同名变量
   serper_api_url: '', serper_api_key: '',
   image_reading: false, vl_api_url: '', vl_api_key: '', vl_model_id: '',
@@ -629,6 +642,46 @@ const imageList = ref([])
 // ============ 启用过滤 + os 过滤 + 默认(推荐) ============
 // 镜像下拉: 只列启用的, 按所选沙箱配置的 os 过滤(未选/过滤后为空则不过滤)。
 // 默认镜像 = 该 harness 映射里 is_default 的; 无则 common 默认; 都无则不标。
+const selectedSandbox = computed(() =>
+  (sandboxList.value || []).find(s => s.id === form.value.sandbox_config_id)
+)
+
+const windowsImageWarning = computed(() => {
+  if (selectedSandbox.value?.sandbox_type !== 'windows') return ''
+  const address = (form.value.image_name || '').trim()
+  if (!address) return 'Windows 沙箱必须显式选择 Windows 镜像，不能沿用默认 Linux 镜像'
+  const image = (imageList.value || []).find(i => i.address === address)
+  if (!image || image.os !== 'windows') {
+    return '当前镜像不是已注册的 Windows 镜像，请重新选择后再提交'
+  }
+  return ''
+})
+
+// 选择 Windows 沙箱配置时自动换到 Windows 镜像，不能把默认 Linux 镜像带过去。
+// 用户在 Windows 下手动改回 Linux 镜像时不清空，保留警示并在提交时拦截。
+watch(selectedSandbox, (sb, previous) => {
+  if (sb?.sandbox_type !== 'windows') return
+  const enabled = (imageList.value || []).filter(i => i.enabled !== false)
+  const current = (form.value.image_name || '').trim()
+  const currentImage = enabled.find(i => i.address === current)
+  if (currentImage?.os === 'windows') return
+
+  const previousWindows = (previous?.sandbox_type === 'windows')
+  const windows = enabled.filter(i => i.os === 'windows')
+  const ht = form.value.harness_type
+  const preferred = windows.find(i => (i.defaults || []).includes(ht))
+    || windows.find(i => (i.defaults || []).includes('common'))
+  // 已有 Windows 配置仅保留合法选择；从 Linux 切入 Windows 才自动替换。
+  if (windows.length && (!previousWindows || !current)) {
+    if (preferred || windows.length === 1) {
+      form.value.image_name = (preferred || windows[0]).address
+    }
+  }
+  if (!previousWindows) {
+    ElMessage.warning('已选择 Windows 沙箱：请确认使用 Windows 镜像，不能沿用默认 Linux 镜像')
+  }
+})
+
 const imageOptions = computed(() => {
   let list = (imageList.value || []).filter(i => i.enabled !== false)
   const sb = (sandboxList.value || []).find(s => s.id === form.value.sandbox_config_id)
@@ -644,9 +697,11 @@ const imageOptions = computed(() => {
 const defaultImageAddress = computed(() => {
   const list = (imageList.value || []).filter(i => i.enabled !== false)
   const ht = form.value.harness_type
-  const hit = list.find(i => (i.defaults || []).includes(ht))
+  const os = selectedSandbox.value?.sandbox_type
+  const matching = os ? list.filter(i => i.os === os) : list
+  const hit = matching.find(i => (i.defaults || []).includes(ht))
   if (hit) return hit.address
-  const common = list.find(i => (i.defaults || []).includes('common'))
+  const common = matching.find(i => (i.defaults || []).includes('common'))
   return common ? common.address : ''
 })
 
@@ -758,6 +813,11 @@ async function validateTool(tool) {
 async function loadSandboxConfigs() {
   try {
     sandboxList.value = await api.get('/sandbox-configs', { params: { enabled_only: true } })
+    // 沙箱配置后加载：切到 Windows 时若仍保留默认 Linux 镜像，同步替换。
+    if (selectedSandbox.value?.sandbox_type === 'windows') {
+      const current = (imageList.value || []).find(i => i.address === (form.value.image_name || '').trim())
+      if (current?.os !== 'windows') form.value.image_name = ''
+    }
     // 默认保持「不替换，用模板原样」：只有用户主动选过沙箱配置才保留其选择。
     // 不要自动预选 is_default 的那条——那会改变平台既有行为（模板里的沙箱段被整段覆盖）。
     if (form.value.sandbox_config_id == null) {
@@ -967,6 +1027,10 @@ async function handleCreate() {
     ElMessage.warning('请填写实例名称、任务标识和用户Config目录')
     return
   }
+  if (windowsImageWarning.value) {
+    ElMessage.warning(windowsImageWarning.value)
+    return
+  }
   // 镜像/代码仓必须是启用态：复制实例会把源实例的选择原样带回，可能指向已停用的
   // 镜像或代码仓（下拉已过滤停用项，但复制路径不会）。后端会强拦，这里先给提示。
   const imgAddr = (form.value.image_name || '').trim()
@@ -1101,6 +1165,8 @@ onMounted(async () => {
       // 本地网关同理：proxy_enable 过去默认 false，历史实例直接继承会让复制出的
       // 新任务丢掉网关日志。复制一律回到「默认开启」，用户要关再自己切。
       form.value.proxy_enable = true
+      // 新增开关对历史实例没有记录值：复制时回到默认开启，而非 undefined 关闭。
+      form.value.api_wait_enabled = true
       form.value.name = params.name + '-copy'
       form.value.task_name = genTaskId()
       // 重跑失败场景: 透传 copy_complete_from, 后端创建时搬源实例 complete.jsonl
@@ -1131,7 +1197,7 @@ onMounted(async () => {
   loadCodeRepos()
   loadHarnessConfigs()
   loadQueues()
-  loadSandboxConfigs()
+  loadSandboxConfigs().then(applyDefaults)
 })
 </script>
 

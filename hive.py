@@ -54,6 +54,11 @@ from prepare_config import (
     _classify_task_stdout,
     ERROR_CATALOG,
 )
+from utils.harmony_pc_x86_util import (
+    HarmonyPcX86ExecutionClient,
+    _setup_harmony_obsutil,
+    adapt_layout_for_harmony
+)
 from utils.throttle import ThrottleController, build_from_config
 from utils.llm_proxy import (
     PROXY_CONFIG_NAME,
@@ -73,6 +78,7 @@ from utils.win_util import (
     _stop_jiuwenswarm_gateway_windows,
     _run_main_script_windows,
     _read_remote_log,
+    _patch_taichu_image_reading
 )
 # Module-level logger
 logger = get_logger()
@@ -149,7 +155,11 @@ _JIUWENSWARM_TYPES = {"jiuwenswarm", "jiuwenswarm-dev", "jiuwenswarm-xiaoyi"}
 
 def _sandbox_home(sandbox_type: str) -> str:
     """Return the fixed home directory for the selected sandbox platform."""
-    return r"C:\Users\win11admin" if sandbox_type == "windows" else "/home/ma-user"
+    if sandbox_type == "windows":
+        return r"C:\Users\win11admin"
+    if sandbox_type == "harmony_pc_x86":
+        return "/data/local/tmp/taichu-pc/home/ma-user"
+    return "/home/ma-user"
 
 
 def set_agent_framework(name: str, sandbox_type: str = "x86_cpu", home: str = "/home/ma-user") -> str:
@@ -167,6 +177,8 @@ def set_agent_framework(name: str, sandbox_type: str = "x86_cpu", home: str = "/
     layout = _FRAMEWORK_LAYOUTS[name]
     if sandbox_type == "windows":
         layout = adapt_layout_for_windows(layout, home)
+    elif sandbox_type == "harmony_pc_x86":
+        layout = adapt_layout_for_harmony(layout, home)
     _FW = layout
     return name
 
@@ -274,7 +286,7 @@ class ObsBucketConfig:
 @dataclass
 class SandboxConfig:
     """Sandbox environment configuration."""
-    sandbox_type: str = "x86_cpu"   # "x86_cpu"(Linux) | "windows" — 决定路径/命令形态
+    sandbox_type: str = "x86_cpu"   # "x86_cpu"(Linux) | "windows" | "harmony_pc_x86"
     harness_type: str = "openclaw"  # 框架名(openclaw/hermes/opencode/...), 注入自 run_cfg.harness_type
     home: str = ""
     workspace: str = ""
@@ -445,6 +457,8 @@ class OpenClawDistillationTask:
 
     # Windows 专属方法: 函数体在 utils/win_util.py, 这里挂成类属性让 self 自动绑定。
     _setup_windows_obsutil = _setup_windows_obsutil
+    _patch_taichu_image_reading = _patch_taichu_image_reading
+    _setup_harmony_obsutil = _setup_harmony_obsutil
     _start_llm_proxy_windows = _start_llm_proxy_windows
     _gen_proxy_summary_windows = _gen_proxy_summary_windows
     _windows_env_assign = _windows_env_assign
@@ -891,9 +905,12 @@ class OpenClawDistillationTask:
         # system 块：platform 总是按沙箱类型写（windows/linux）；
         # python / tools 存在则复用、缺失补默认（3.12 / 空列表）。
         system_conf = data.setdefault("system", {})
-        system_conf["platform"] = [
-            "windows" if sandbox_type == "windows" else "linux"
-        ]
+        _PLATFORM_MAP = {
+            "windows": "windows",
+            "x86_cpu": "linux",
+            "harmony_pc_x86": "harmony_pc_x86",
+        }
+        system_conf["platform"] = [_PLATFORM_MAP.get(sandbox_type, "linux")]
         system_conf.setdefault("python", "3.12")
         system_conf.setdefault("tools", [])
         # harness_type 按平台选择注入（总是写平台值）。
@@ -1911,6 +1928,9 @@ class OpenClawDistillationTask:
         sandbox_type = self.config.sandbox_config.sandbox_type
         if sandbox_type == "windows":
             await self._setup_windows_obsutil()
+            await self._patch_taichu_image_reading()
+        elif sandbox_type == "harmony_pc_x86":
+            await self._setup_harmony_obsutil()
         else:
             await self._setup_linux_obsutil()   # 临时补丁: 仅对登记的 Linux 镜像生效
         await self._upload_and_extract_code(sandbox_type)
@@ -1988,6 +2008,16 @@ class OpenClawDistillationTask:
                                 detail=getattr(result, "msg", "") or "",
                                 sandbox_result=result)
             self.execution_client = result
+            if self.config.sandbox_config.sandbox_type == "harmony_pc_x86":
+                guest = HarmonyPcX86ExecutionClient(result)
+                try:
+                    await guest.wait_ready(self.client_config.env_make.wait_timeout)
+                except BaseException:
+                    # Do not leak an emulator when readiness validation fails.
+                    await guest.close()
+                    self.execution_client = None
+                    raise
+                self.execution_client = guest
             env_ready = True
             self.logger.info(
                 f">>>>>> Task {task_idx}: env_id={self.execution_client.get_env_id()} "
@@ -2049,6 +2079,9 @@ class OpenClawDistillationTask:
 
             # ---- 关闭 execution_client ----
             if self.execution_client is not None and isinstance(self.execution_client, ExecutionClient):
+                if isinstance(self.execution_client, HarmonyPcX86ExecutionClient):
+                    # Distinguish this wrapper from a conventional Linux client.
+                    self.logger.info("Closing Harmony PC execution client")
                 try:
                     await self.execution_client.close()
                 except Exception as e:

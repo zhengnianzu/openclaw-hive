@@ -55,6 +55,11 @@ MAIN_TIMEOUT_MARGIN_SECONDS = 600
 QUERY_TIMEOUT_MARGIN_SECONDS = 1200
 
 
+def _api_wait_env_override(enabled: bool) -> dict[str, str]:
+    """模型 API 轮询恢复开关；所有 Harness 统一注入小写布尔字符串。"""
+    return {"name": "API_WAIT_ENABLED", "value": "true" if enabled else "false"}
+
+
 def _apply_timeout_settings(base, max_ttl_second: int) -> tuple[int, int, int]:
     """按沙箱 max_ttl_second 逐级下扣，派生三层超时。
 
@@ -892,7 +897,7 @@ _ACTIVE_KEY_TO_TYPE = {key: t for t, (_fn, key) in sandbox_configs._TEMPLATES.it
 
 
 def _derive_sandbox_type(active_key: Optional[str], config_type: Optional[str]) -> tuple:
-    """沙箱 OS（linux/windows）。返回 (type, inferred)。
+    """沙箱 OS（linux/windows/harmony_pc_x86）。返回 (type, inferred)。
 
     优先级：快照的 sandbox_active_key（最贴近实际配置）→ 引用的沙箱配置类型
     （create_params.sandbox_config_id）→ 兜底 linux + inferred。
@@ -900,8 +905,10 @@ def _derive_sandbox_type(active_key: Optional[str], config_type: Optional[str]) 
     if active_key:
         if active_key in _ACTIVE_KEY_TO_TYPE:
             return _ACTIVE_KEY_TO_TYPE[active_key], False
+        if active_key.lower() == "harmony_pc_x86":
+            return active_key.lower(), False
         return ("windows" if "windows" in active_key.lower() else "linux"), True
-    if config_type in ("linux", "windows"):
+    if config_type in _ACTIVE_KEY_TO_TYPE.values():
         return config_type, False
     return "linux", True
 
@@ -1153,6 +1160,21 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
                 status_code=400,
                 detail="镜像已被停用，请使用推荐版镜像和代码仓",
             )
+        if sb_row and sb_row["sandbox_type"] == "windows":
+            if not _img_req:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Windows 沙箱必须显式选择 Windows 镜像，不能沿用默认 Linux 镜像",
+                )
+            with get_connection() as conn:
+                _img_os = conn.execute(
+                    "SELECT os FROM images WHERE address = ?", (_img_req,)
+                ).fetchone()
+            if _img_os is None or _img_os["os"] != "windows":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Windows 沙箱与默认 Linux 镜像不匹配，请重新选择系统类型为 Windows 的镜像",
+                )
     sandbox_configs.apply_image(base, _img_req)
     # 三层超时全部由沙箱 TTL 派生，不依赖任务 configs 内容，创建阶段即是终值，
     # 启动准备阶段不再重算（因此用户手改实例 config.yaml 的超时能保留下来）。
@@ -1162,7 +1184,7 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     # 语义见 InstanceCreate 字段注释：空 = 不干预（沿用 harness 模板与沙箱配置
     # 合并出的 env）；填了 = 同名覆盖、不存在追加。必须放在 apply_sandbox_to_config
     # 之后 —— 那一步会整段替换 sandbox 段，先注入会被覆盖掉。
-    tool_env = []
+    tool_env = [_api_wait_env_override(req.api_wait_enabled)]
     if (req.serper_api_url or "").strip():
         tool_env.append(
             {"name": "SERPER_API_URL", "value": req.serper_api_url.strip()})

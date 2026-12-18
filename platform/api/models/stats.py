@@ -71,6 +71,7 @@ class OsUsage(BaseModel):
 class OsComparison(BaseModel):
     linux: OsUsage = OsUsage()
     windows: OsUsage = OsUsage()
+    harmony_pc_x86: OsUsage = OsUsage()
 
 
 class UserUsage(BaseModel):
@@ -86,6 +87,8 @@ class UserUsage(BaseModel):
     windows_cpu: float = 0.0
     linux_memory_gb: float = 0.0
     windows_memory_gb: float = 0.0
+    harmony_pc_x86_cpu: float = 0.0
+    harmony_pc_x86_memory_gb: float = 0.0
 
 
 class PoolGroup(BaseModel):
@@ -140,8 +143,13 @@ class TrendPoint(BaseModel):
     windows_cpu: float = 0.0
     linux_memory_gb: float = 0.0
     windows_memory_gb: float = 0.0
+    harmony_pc_x86_cpu: float = 0.0
+    harmony_pc_x86_memory_gb: float = 0.0
     linux_pods: int = 0
     windows_pods: int = 0
+    harmony_pc_x86_cpu: float = 0.0
+    harmony_pc_x86_memory_gb: float = 0.0
+    harmony_pc_x86_pods: int = 0
 
 
 class Trend(BaseModel):

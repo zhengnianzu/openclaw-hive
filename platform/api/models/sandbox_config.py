@@ -6,8 +6,8 @@ from pydantic import BaseModel
 class SandboxConfigCreate(BaseModel):
     """新建：索引字段 + 要写进派生文件的沙箱字段。"""
     name: str
-    sandbox_type: str = "linux"               # linux | windows
-    sandbox_key: Optional[str] = None          # 留空时按类型派生（linux→x86_cpu, windows→windows）
+    sandbox_type: str = "linux"               # linux | windows | harmony_pc_x86
+    sandbox_key: Optional[str] = None          # 留空时按类型派生（linux→x86_cpu，其余同类型）
     description: str = ""
 
     # 以下字段写进 settings/sandbox/<type>_<id>.yaml
