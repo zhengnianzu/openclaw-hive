@@ -321,7 +321,7 @@
               </el-option>
             </el-select>
             <div style="font-size:12px;color:#999;margin-top:4px">
-              决定沙箱的资源规格、超时、环境变量与镜像；选「默认」则不替换，用 harness 模板原样
+              决定沙箱的资源规格、超时与环境变量；选「默认」则不替换，用 harness 模板原样
             </div>
           </el-form-item>
           <el-form-item label="镜像名称">
@@ -339,9 +339,9 @@
             </el-select>
           </el-form-item>
 
-          <el-alert v-if="windowsImageWarning" type="warning" :closable="false" show-icon
-            title="Windows 沙箱不能搭配默认 Linux 镜像"
-            description="请选择系统类型为 Windows 的镜像，或取消 Windows 沙箱配置后再提交。"
+          <el-alert v-if="sandboxImageWarning" type="warning" :closable="false" show-icon
+            :title="`${sandboxTypeLabel(selectedSandbox?.sandbox_type)} 沙箱与所选镜像系统不匹配`"
+            description="请选择系统类型一致的镜像，或取消沙箱配置后再提交。"
             style="margin-bottom:18px" />
           <el-form-item label="Key 追加沙箱后缀">
             <el-switch v-model="form.suffix_api_keys" active-text="开启" inactive-text="关闭" />
@@ -652,39 +652,43 @@ const selectedSandbox = computed(() =>
   (sandboxList.value || []).find(s => s.id === form.value.sandbox_config_id)
 )
 
-const windowsImageWarning = computed(() => {
-  if (selectedSandbox.value?.sandbox_type !== 'windows') return ''
+// 沙箱与镜像 os 不匹配的提示（windows / harmony_pc_x86 / 其他 都覆盖）。
+// 仅在用户手动改回不匹配镜像或复制实例带回错配时显示；正常自动替换后不弹。
+const sandboxImageWarning = computed(() => {
+  const sbType = selectedSandbox.value?.sandbox_type
+  if (!sbType) return ''
+  const label = sandboxTypeLabel(sbType)
   const address = (form.value.image_name || '').trim()
-  if (!address) return 'Windows 沙箱必须显式选择 Windows 镜像，不能沿用默认 Linux 镜像'
+  if (!address) return `${label} 沙箱必须显式选择 ${label} 镜像，不能沿用其他系统的镜像`
   const image = (imageList.value || []).find(i => i.address === address)
-  if (!image || image.os !== 'windows') {
-    return '当前镜像不是已注册的 Windows 镜像，请重新选择后再提交'
+  if (!image || image.os !== sbType) {
+    return `当前镜像不是已注册的 ${label} 镜像，请重新选择后再提交`
   }
   return ''
 })
 
-// 选择 Windows 沙箱配置时自动换到 Windows 镜像，不能把默认 Linux 镜像带过去。
-// 用户在 Windows 下手动改回 Linux 镜像时不清空，保留警示并在提交时拦截。
+// 选择沙箱配置时自动把镜像切到对应 os，不能把上一系统的镜像带过去。
+// 适用于所有 os（windows / harmony_pc_x86 / 未来新增 os）。
+// 自动替换后不弹提示——用户无需再被告知；仅在用户手动改回不匹配镜像时
+// 由 sandboxImageWarning 在提交时拦截提示。
 watch(selectedSandbox, (sb, previous) => {
-  if (sb?.sandbox_type !== 'windows') return
+  const sbType = sb?.sandbox_type
+  if (!sbType) return
   const enabled = (imageList.value || []).filter(i => i.enabled !== false)
   const current = (form.value.image_name || '').trim()
   const currentImage = enabled.find(i => i.address === current)
-  if (currentImage?.os === 'windows') return
+  if (currentImage?.os === sbType) return
 
-  const previousWindows = (previous?.sandbox_type === 'windows')
-  const windows = enabled.filter(i => i.os === 'windows')
+  const previousSameOs = (previous?.sandbox_type === sbType)
+  const matching = enabled.filter(i => i.os === sbType)
   const ht = form.value.harness_type
-  const preferred = windows.find(i => (i.defaults || []).includes(ht))
-    || windows.find(i => (i.defaults || []).includes('common'))
-  // 已有 Windows 配置仅保留合法选择；从 Linux 切入 Windows 才自动替换。
-  if (windows.length && (!previousWindows || !current)) {
-    if (preferred || windows.length === 1) {
-      form.value.image_name = (preferred || windows[0]).address
+  const preferred = matching.find(i => (i.defaults || []).includes(ht))
+    || matching.find(i => (i.defaults || []).includes('common'))
+  // 已有同 os 配置仅保留合法选择；从其他 os 切入才自动替换。
+  if (matching.length && (!previousSameOs || !current)) {
+    if (preferred || matching.length === 1) {
+      form.value.image_name = (preferred || matching[0]).address
     }
-  }
-  if (!previousWindows) {
-    ElMessage.warning('已选择 Windows 沙箱：请确认使用 Windows 镜像，不能沿用默认 Linux 镜像')
   }
 })
 
@@ -813,10 +817,11 @@ async function validateTool(tool) {
 async function loadSandboxConfigs() {
   try {
     sandboxList.value = await api.get('/sandbox-configs', { params: { enabled_only: true } })
-    // 沙箱配置后加载：切到 Windows 时若仍保留默认 Linux 镜像，同步替换。
-    if (selectedSandbox.value?.sandbox_type === 'windows') {
+    // 沙箱配置后加载：若当前镜像 os 与所选沙箱不一致，清空让 watcher 重新挑。
+    const sbType = selectedSandbox.value?.sandbox_type
+    if (sbType) {
       const current = (imageList.value || []).find(i => i.address === (form.value.image_name || '').trim())
-      if (current?.os !== 'windows') form.value.image_name = ''
+      if (current && current.os !== sbType) form.value.image_name = ''
     }
     // 默认保持「不替换，用模板原样」：只有用户主动选过沙箱配置才保留其选择。
     // 不要自动预选 is_default 的那条——那会改变平台既有行为（模板里的沙箱段被整段覆盖）。
@@ -1027,8 +1032,8 @@ async function handleCreate() {
     ElMessage.warning('请填写实例名称、任务标识和用户Config目录')
     return
   }
-  if (windowsImageWarning.value) {
-    ElMessage.warning(windowsImageWarning.value)
+  if (sandboxImageWarning.value) {
+    ElMessage.warning(sandboxImageWarning.value)
     return
   }
   // 镜像/代码仓必须是启用态：复制实例会把源实例的选择原样带回，可能指向已停用的
