@@ -638,6 +638,12 @@ function removeAgentTab(tabName) {
 }
 
 const imageList = ref([])
+const codeRepoList = ref([])
+const harnessConfigList = ref([])
+const versionList = ref([])
+const versionsLoading = ref(false)
+const queueList = ref([])
+const sandboxList = ref([])
 
 // ============ 启用过滤 + os 过滤 + 默认(推荐) ============
 // 镜像下拉: 只列启用的, 按所选沙箱配置的 os 过滤(未选/过滤后为空则不过滤)。
@@ -727,12 +733,6 @@ function applyDefaults() {
   if (rid && !form.value.code_repo_id) form.value.code_repo_id = rid
 }
 const baseUrlOptions = ref([])
-const codeRepoList = ref([])
-const harnessConfigList = ref([])
-const versionList = ref([])
-const versionsLoading = ref(false)
-const queueList = ref([])
-const sandboxList = ref([])
 const queuePickerVisible = ref(false)
 
 // 「验证模型」按钮状态。按槽位键控：'' = 主 Agent（Harness配置），

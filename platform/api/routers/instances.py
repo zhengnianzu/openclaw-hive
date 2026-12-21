@@ -1122,6 +1122,7 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     # 整段覆盖到 base 上；唯一例外是 sandbox.<key>.sandbox.env——以 harness 模板
     # 里的定义为准（同名覆盖、独有追加），避免丢掉该 harness 运行所需的变量。
     # 未选沙箱配置时只重排顺序，内容用模板原样。
+    sb_row = None
     if req.sandbox_config_id:
         with get_connection() as conn:
             sb_row = conn.execute(
@@ -1160,21 +1161,21 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
                 status_code=400,
                 detail="镜像已被停用，请使用推荐版镜像和代码仓",
             )
-        if sb_row and sb_row["sandbox_type"] == "windows":
-            if not _img_req:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Windows 沙箱必须显式选择 Windows 镜像，不能沿用默认 Linux 镜像",
-                )
-            with get_connection() as conn:
-                _img_os = conn.execute(
-                    "SELECT os FROM images WHERE address = ?", (_img_req,)
-                ).fetchone()
-            if _img_os is None or _img_os["os"] != "windows":
-                raise HTTPException(
-                    status_code=400,
-                    detail="Windows 沙箱与默认 Linux 镜像不匹配，请重新选择系统类型为 Windows 的镜像",
-                )
+    if sb_row and sb_row["sandbox_type"] == "windows":
+        if not _img_req:
+            raise HTTPException(
+                status_code=400,
+                detail="Windows 沙箱必须显式选择 Windows 镜像，不能沿用默认 Linux 镜像",
+            )
+        with get_connection() as conn:
+            _img_os = conn.execute(
+                "SELECT os FROM images WHERE address = ?", (_img_req,)
+            ).fetchone()
+        if _img_os is None or _img_os["os"] != "windows":
+            raise HTTPException(
+                status_code=400,
+                detail="Windows 沙箱与默认 Linux 镜像不匹配，请重新选择系统类型为 Windows 的镜像",
+            )
     sandbox_configs.apply_image(base, _img_req)
     # 三层超时全部由沙箱 TTL 派生，不依赖任务 configs 内容，创建阶段即是终值，
     # 启动准备阶段不再重算（因此用户手改实例 config.yaml 的超时能保留下来）。
