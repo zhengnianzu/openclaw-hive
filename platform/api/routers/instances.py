@@ -71,6 +71,34 @@ def _api_wait_env_override(enabled: bool) -> dict[str, str]:
     return {"name": "API_WAIT_ENABLED", "value": "true" if enabled else "false"}
 
 
+def _image_reading_env(req) -> list[dict[str, str]]:
+    """Image Reading 开关的环境变量注入。
+
+    显式开关语义：on/off 都覆盖 harness 模板里的同名变量，不再有
+    「关闭=不干预」；开启时必须提供 VL 三件套。
+    """
+    if not req.image_reading:
+        return [{"name": "IMAGE_READING", "value": "off"}]
+    vl_missing = [
+        label for label, v in (
+            ("VL_API_URL", req.vl_api_url),
+            ("VL_API_KEY", req.vl_api_key),
+            ("VL_MODEL_ID", req.vl_model_id),
+        ) if not (v or "").strip()
+    ]
+    if vl_missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"开启 image-reading 后 {'、'.join(vl_missing)} 为必填",
+        )
+    return [
+        {"name": "IMAGE_READING", "value": "on"},
+        {"name": "VL_API_URL", "value": req.vl_api_url.strip()},
+        {"name": "VL_API_KEY", "value": req.vl_api_key.strip()},
+        {"name": "VL_MODEL_ID", "value": req.vl_model_id.strip()},
+    ]
+
+
 def _apply_timeout_settings(base, max_ttl_second: int) -> tuple[int, int, int]:
     """按沙箱 max_ttl_second 逐级下扣，派生三层超时。
 
@@ -1203,24 +1231,9 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     if (req.serper_api_key or "").strip():
         tool_env.append(
             {"name": "SERPER_API_KEY", "value": req.serper_api_key.strip()})
-    if req.image_reading:
-        # 开启才强制 VL 三件套；关闭 = 完全不干预（保留 harness 模板的 IMAGE_READING 值）
-        vl_missing = [
-            label for label, v in (
-                ("VL_API_URL", req.vl_api_url),
-                ("VL_API_KEY", req.vl_api_key),
-                ("VL_MODEL_ID", req.vl_model_id),
-            ) if not (v or "").strip()
-        ]
-        if vl_missing:
-            raise HTTPException(
-                status_code=400,
-                detail=f"开启 image-reading 后 {'、'.join(vl_missing)} 为必填",
-            )
-        tool_env.append({"name": "IMAGE_READING", "value": "on"})
-        tool_env.append({"name": "VL_API_URL", "value": req.vl_api_url.strip()})
-        tool_env.append({"name": "VL_API_KEY", "value": req.vl_api_key.strip()})
-        tool_env.append({"name": "VL_MODEL_ID", "value": req.vl_model_id.strip()})
+    # Image Reading 是显式开关：on/off 都直接覆盖 harness 模板里的 IMAGE_READING，
+    # 不再使用「关闭=不干预」的语义，避免模板值与创建页开关不一致。
+    tool_env.extend(_image_reading_env(req))
     for ev in (req.extra_envs or []):
         name = (ev.name or "").strip()
         if not name:

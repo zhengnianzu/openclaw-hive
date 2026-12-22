@@ -260,7 +260,7 @@
           <el-form-item label="Image Reading">
             <el-switch v-model="form.image_reading" active-text="开启" inactive-text="关闭" />
             <div style="font-size:12px;color:#999;margin-top:4px">
-              开启后注入 IMAGE_READING=on，并需填写 VL 三件套；关闭时不干预（保留 harness 模板自己的 IMAGE_READING 值）
+              开启注入 IMAGE_READING=on，并需填写 VL 三件套；关闭注入 IMAGE_READING=off。两者都会覆盖 harness 模板里的同名变量
             </div>
           </el-form-item>
 
