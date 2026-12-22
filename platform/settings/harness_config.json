@@ -81,6 +81,7 @@
         "hive_config": "config.yaml",
         "user_config": "user_proxy_model.json",
         "agent_config": "models.json",
+        "extra_agent_configs": ["settings.json"],
         "ui_color": "#17a2b8"
     },
     "grok": {

@@ -63,13 +63,23 @@ def agent_config(harness_type: str) -> str | None:
     return get(harness_type).get("agent_config")
 
 
+def extra_agent_configs(harness_type: str) -> list[str]:
+    """agent_config 之外的附加配置文件（如 pi 的 settings.json）。
+
+    与 agent_config 同级、同样参与版本快照与发布校验，只是不承载
+    「主模型配置」语义。没有配置时返回空列表。
+    """
+    return [str(f) for f in (get(harness_type).get("extra_agent_configs") or []) if f]
+
+
 def EXPECTED_FILES() -> dict:
-    """每个 harness 期望的配置文件: [agent_config?, hive_config, user_config]。"""
+    """每个 harness 期望的配置文件: [agent_config?, *extra_agent_configs, hive_config, user_config]。"""
     result = {}
     for k, v in _entries().items():
         files = []
         if v.get("agent_config"):
             files.append(v["agent_config"])
+        files.extend(extra_agent_configs(k))
         files.append(v["hive_config"])
         files.append(v["user_config"])
         result[k] = files
@@ -77,12 +87,13 @@ def EXPECTED_FILES() -> dict:
 
 
 def ALLOWED_CONFIG_FILES() -> set:
-    """所有 agent_config 去重 + hive_config + user_config。"""
+    """所有 agent_config / extra_agent_configs + hive_config + user_config。"""
     files = set()
-    for v in _entries().values():
+    for k, v in _entries().items():
         for f in (v.get("hive_config"), v.get("user_config"), v.get("agent_config")):
             if f:
                 files.add(f)
+        files.update(extra_agent_configs(k))
     return files
 
 

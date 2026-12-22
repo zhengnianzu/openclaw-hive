@@ -152,6 +152,16 @@ def _throttle_enabled(run_cfg) -> bool:
 _FW: dict = _FRAMEWORK_LAYOUTS["openclaw"]
 _JIUWENSWARM_TYPES = {"jiuwenswarm", "jiuwenswarm-dev", "jiuwenswarm-xiaoyi"}
 
+# pi settings.json 的默认内容（旧实例缺该文件时补传）：上下文压缩策略。
+DEFAULT_PI_SETTINGS = {
+    "theme": "dark",
+    "compaction": {
+        "enabled": True,
+        "reserveTokens": 16384,
+        "keepRecentTokens": 20000,
+    },
+}
+
 
 def _sandbox_home(sandbox_type: str) -> str:
     """Return the fixed home directory for the selected sandbox platform."""
@@ -684,9 +694,42 @@ class OpenClawDistillationTask:
         remote_path = self.config.sandbox_config.harness_sandbox_config_file
         await self._upload_file("agent config", self.local_config_file, remote_path)
         await self._upload_user_proxy_model_config()
+        if self.config.sandbox_config.harness_type == "pi":
+            await self._upload_pi_settings()
         if self.config.sandbox_config.harness_type == "taichu":
             await self._upload_taichu_persona_configs()
         self.logger.info(f"Copied agent config: {self.local_config_file} -> {remote_path}")
+
+    async def _upload_pi_settings(self) -> None:
+        """上传 pi 的 settings.json（与 models.json 同级）。
+
+        pi 的上下文压缩策略（compaction.enabled / reserveTokens /
+        keepRecentTokens）只在 settings.json 里配，缺这份文件时 pi 会用自己的
+        默认压缩阈值。实例目录通常已由平台生成该文件；历史实例没有时在这里
+        补一份默认值再上传，保证行为可预期。
+        """
+        sandbox_type = self.config.sandbox_config.sandbox_type
+        path_cls = (PureWindowsPath if sandbox_type == "windows"
+                    else PurePosixPath)
+        remote_settings = (path_cls(
+            self.config.sandbox_config.harness_sandbox_config_file).parent
+            / "settings.json")
+
+        source_settings = (Path(self.config.sandbox_config.harness_local_config_file)
+                           .parent / "settings.json")
+        if not source_settings.is_file():
+            # 历史实例没有 settings.json：写进本任务的配置副本目录，不动实例目录。
+            source_settings = Path(self.local_config_file).parent / "settings.json"
+            source_settings.write_text(
+                json.dumps(DEFAULT_PI_SETTINGS, indent=2, ensure_ascii=False),
+                encoding="utf-8")
+            self.logger.warning(
+                f"pi settings.json 缺失，使用默认压缩配置: {source_settings}")
+
+        await self._upload_file("pi settings", str(source_settings),
+                                str(remote_settings))
+        self.logger.info(
+            f"pi settings: {source_settings} -> {remote_settings}")
 
     async def _upload_taichu_persona_configs(self) -> None:
         """上传 taichu 每个 persona 的专属配置 .taichu.<persona>.json。"""
@@ -1639,8 +1682,8 @@ class OpenClawDistillationTask:
             if attempt > 1:
                 delay = random.uniform(0, 60)
                 self.logger.warning(
-                    f"[upload_traj] recover {attempt - 1}/{upload_retries} | "
-                    f"wait={delay:.1f}s | task_id={recover_task_id} | src={src}"
+                    f"[upload_traj] retry {attempt - 1}/{upload_retries} | "
+                    f"wait={delay:.1f}s | task_id={recover_task_id or '-'} | src={src}"
                 )
                 await asyncio.sleep(delay)
 
@@ -1674,9 +1717,20 @@ class OpenClawDistillationTask:
                     )
                 exec_command = ["/bin/bash", "-c", script]
 
-            result = await self._exec_sandbox(
-                exec_command, self.config.obs_config.upload_timeout
-            )
+            try:
+                result = await self._exec_sandbox(
+                    exec_command, self.config.obs_config.upload_timeout
+                )
+            except Exception as exec_error:
+                # 执行通道直接抛异常（连接中断/超时）同样属于可重试的传输层故障。
+                if attempt < attempts:
+                    self.logger.warning(
+                        f"[upload_traj] exec error attempt={attempt}/{attempts} | "
+                        f"retry | src={src} | {type(exec_error).__name__}: {exec_error}"
+                    )
+                    recover_task_id = None
+                    continue
+                raise
             result_data = result.data or {}
             stdout = result_data.get("stdout", "") or ""
             stderr = result_data.get("stderr", "") or ""
@@ -1698,6 +1752,27 @@ class OpenClawDistillationTask:
                         f"attempt={attempt}/{attempts} | src={src}"
                     )
                 return "ok"
+
+            # 传输层失败（沙箱内执行通道断开/重启）与 obsutil 自查的退出码无关:
+            # 表现为拿不到 HIVE_RC、sdk_code 非成功，或 stderr 出现连接类错误。
+            # 这类抖动必须重试——否则一次通道抖动就让整批轨迹上传失败。
+            transport_error = (
+                result.code != ErrorCode.SUCCESS[0]
+                or rc is None
+                or "<urlopen error" in stderr
+                or "Connection refused" in stderr
+                or "Remote end closed" in stderr
+                or "Connection reset" in stderr
+            )
+            if transport_error and attempt < attempts:
+                self.logger.warning(
+                    f"[upload_traj] transport error attempt={attempt}/{attempts} | "
+                    f"retry | rc={effective_rc} | sdk_code={result.code} | "
+                    f"src={src} | stderr={stderr[:200]!r}"
+                )
+                # 通道失败不会产出 Task id, 下一轮重新整目录上传。
+                recover_task_id = None
+                continue
 
             # 部分失败时 obsutil 会生成失败任务清单。recover 本身也可能生成
             # 新 Task id，所以下一轮始终使用本轮输出里的最后一个 id。
@@ -1899,8 +1974,18 @@ class OpenClawDistillationTask:
             f"missing={len(missing_srcs)} failed={len(failures)}"
         )
         if not uploaded_srcs:
-            # 一个源都没传上去: 轨迹完全缺失, 必须让任务失败以便重跑
-            self.logger.error(f"[upload_traj] FAILED bucket={bucket_path} no source existed")
+            # 一个源都没传上去。区分「沙箱里确实没有源目录」与「全部上传失败」,
+            # 两者排查方向完全不同, 不能统一报 no source existed。
+            if failures:
+                reason = "all sources failed to upload"
+            elif missing_srcs:
+                reason = "all sources missing in sandbox"
+            else:
+                reason = "no source configured"
+            self.logger.error(
+                f"[upload_traj] FAILED bucket={bucket_path} reason={reason} "
+                f"(uploaded=0 missing={len(missing_srcs)} failed={len(failures)})"
+            )
             raise HiveError("S009", detail=f"bucket={bucket_path} " + "; ".join(failures))
         if failures:
             # 部分源上传失败: 轨迹已基本落盘, 不再让整个任务失败。
@@ -2061,12 +2146,18 @@ class OpenClawDistillationTask:
             else:
                 self.logger.warning("env never became ready, skip upload_traj_to_obs")
 
-            # 若 pipeline 成功但 upload 失败, 状态降级为"失败"
+            # 轨迹上传失败只单独标记 upload 状态, 不把任务执行结论改成失败:
+            # 产物已在沙箱落盘, 平台可据 complete 记录单独重传轨迹; 若判成
+            # failed, 下一级重跑会让 agent 从头再跑一遍, 成本极高(单个任务
+            # 常跑数分钟到数十分钟)。
+            upload_error_code = ""
             if status == "任务成功" and not uploaded:
-                status = "任务异常"
-                if not error_code:
-                    error_code = "S009"
-                    error_msg = ERROR_CATALOG["S009"]
+                upload_error_code = "S009"
+                self.logger.error(
+                    "finalize: trajectory upload failed but task output is "
+                    f"complete; keep status={status} (error_code={upload_error_code}, "
+                    "trajectory can be re-uploaded without re-running the agent)"
+                )
 
             # ---- 记录 complete/failed ----
             try:
@@ -2095,6 +2186,7 @@ class OpenClawDistillationTask:
                 f"===== 任务执行状态={status} "
                 f"error_code={error_code or '-'} "
                 f"upload_traj={'ok' if uploaded else 'FAIL'} "
+                f"upload_error_code={upload_error_code or '-'} "
                 f"env_ready={env_ready} "
                 f"elapsed={elapsed:.1f}s "
                 f"config={os.path.basename(config_file)}"
