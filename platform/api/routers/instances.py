@@ -54,17 +54,6 @@ MAX_MAX_TTL_SECOND = 36000  # 10 小时, 与前端 el-input-number 的 :max 保�
 MAIN_TIMEOUT_MARGIN_SECONDS = 600
 QUERY_TIMEOUT_MARGIN_SECONDS = 1200
 
-# pi settings.json 的兜底内容：上下文压缩策略。旧 harness 方案没有该文件时
-# 用它生成实例配置，字段与 pi 0.84.x 的 settings.json 一致。
-DEFAULT_PI_SETTINGS = {
-    "theme": "dark",
-    "compaction": {
-        "enabled": True,
-        "reserveTokens": 16384,
-        "keepRecentTokens": 20000,
-    },
-}
-
 
 def _api_wait_env_override(enabled: bool) -> dict[str, str]:
     """模型 API 轮询恢复开关；所有 Harness 统一注入小写布尔字符串。"""
@@ -1536,19 +1525,12 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
         with open(pi_path, "w", encoding="utf-8") as f:
             json.dump(pi_cfg, f, indent=2, ensure_ascii=False)
 
-        # settings.json：与 models.json 同级，承载上下文压缩策略等运行时偏好。
-        # 优先用 harness 配置里的同名文件；旧方案没有该文件时回落默认值，
-        # 保证实例目录里始终有一份可被 hive 上传的 settings.json。
-        pi_settings_template = os.path.join(harness_settings_dir, "settings.json")
-        if not os.path.exists(pi_settings_template):
-            pi_settings_template = os.path.join(
-                settings.SETTINGS_DIR, "pi_settings.json")
-        pi_settings_path = os.path.join(instance_dir, "settings.json")
-        if os.path.exists(pi_settings_template):
-            shutil.copy2(pi_settings_template, pi_settings_path)
-        else:
-            with open(pi_settings_path, "w", encoding="utf-8") as f:
-                json.dump(DEFAULT_PI_SETTINGS, f, indent=2, ensure_ascii=False)
+        # settings.json 是可选配置（Runtime 组）：默认不初始化，用户手动初始化后
+        # 才存在于方案根目录；这里按需复制到实例目录，供 hive 上传到沙箱。
+        pi_settings = os.path.join(harness_settings_dir, "settings.json")
+        if os.path.isfile(pi_settings):
+            shutil.copy2(pi_settings,
+                         os.path.join(instance_dir, "settings.json"))
     elif req.harness_type == "taichu":
         # .taichu.json 结构: providers[{name, base_url, api_key, models[{id, wire_protocol}]}]
         #                    + default_provider / default_model。

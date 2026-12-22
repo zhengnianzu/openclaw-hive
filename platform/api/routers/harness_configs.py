@@ -172,7 +172,11 @@ def md_dir(root_dir: str) -> str:
 
 
 def _scan_md_dir(root_dir: str) -> list[str]:
-    """已初始化的 md 文件（不递归，只取 md/ 顶层）。"""
+    """已初始化的 md 文件（不递归，只取 md/ 顶层）。
+
+    只用于 harness_md 注入与 md 正文；settings.json 这类 extras 由
+    _present_md_names 处理，不会被写进 harness_md。
+    """
     d = md_dir(root_dir)
     if not os.path.isdir(d):
         return []
@@ -180,12 +184,21 @@ def _scan_md_dir(root_dir: str) -> list[str]:
                   if f.lower().endswith(".md") and os.path.isfile(os.path.join(d, f)))
 
 
-def _copy_md(src_root: str, dst_root: str) -> list[str]:
-    """把 src_root/md/*.md 复制到 dst_root/md/，返回文件名列表。
+def _present_md_names(root_dir: str, harness_type: str) -> list[str]:
+    """md/ 下已初始化、且属于该 harness 模板清单的文件（含 settings.json 等 extras）。"""
+    d = md_dir(root_dir)
+    if not os.path.isdir(d):
+        return []
+    return sorted(name for name in harness_meta.md_templates(harness_type)
+                  if os.path.isfile(os.path.join(d, name)))
+
+
+def _copy_md(src_root: str, dst_root: str, harness_type: str) -> list[str]:
+    """把 src_root/md/ 下已初始化的模板文件复制到 dst_root/md/，返回文件名列表。
 
     不递归：md/ 下只应有一层文件，避免历史那种无限嵌套事故。
     """
-    names = _scan_md_dir(src_root)
+    names = _present_md_names(src_root, harness_type)
     if not names:
         return []
     dst_md = md_dir(dst_root)
@@ -209,7 +222,7 @@ def _snapshot_dir(src: str, dst: str, harness_type: str) -> list[str]:
         if os.path.isfile(src_file):
             shutil.copy2(src_file, os.path.join(dst, fname))
             copied.append(fname)
-    _copy_md(src, dst)
+    _copy_md(src, dst, harness_type)
     return copied
 
 
@@ -282,7 +295,7 @@ def _sync_harness_md(root_dir: str):
 
 def _md_file_list(root_dir: str, harness_type: str) -> list[dict]:
     """该方案/版本的 md 文件视图：模板里有的都列出来，未初始化的 exists=False。"""
-    present = set(_scan_md_dir(root_dir))
+    present = set(_present_md_names(root_dir, harness_type))
     out = []
     for name in harness_meta.md_templates(harness_type):
         exists = name in present
@@ -977,7 +990,7 @@ def apply_version_to_draft(config_id: int, version_id: int,
             os.remove(p)
     old_md = md_dir(dst)
     if os.path.isdir(old_md):
-        for name in _scan_md_dir(dst):
+        for name in _present_md_names(dst, row["harness_type"]):
             try:
                 os.remove(os.path.join(old_md, name))
             except OSError:
@@ -991,7 +1004,7 @@ def apply_version_to_draft(config_id: int, version_id: int,
     return {
         "detail": f"已把版本 {src['version']} 的内容覆盖到工作台",
         "files": copied,
-        "md_files": _scan_md_dir(dst),
+        "md_files": _present_md_names(dst, row["harness_type"]),
     }
 
 

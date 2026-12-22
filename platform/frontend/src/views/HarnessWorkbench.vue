@@ -296,8 +296,12 @@ const typeSchemes = computed(() =>
   allSchemes.value.filter(c => c.harness_type === currentType.value))
 const isDirty = computed(() => !!currentFile.value && fileContent.value !== savedContent.value)
 const canEdit = computed(() => authStore.isOperator && !viewingVersion.value)
-const isJson = computed(() => !isMdKey(currentFile.value) && /\.json$/i.test(currentFile.value))
-const isMarkdown = computed(() => isMdKey(currentFile.value) || /\.(md|markdown)$/i.test(currentFile.value))
+// md 组里也可能有 settings.json 这类非 markdown 的可选文件：
+// 按扩展名判断编辑器形态，而不是按是否属于 md 组。
+const currentFileName = computed(() =>
+  isMdKey(currentFile.value) ? currentFile.value.slice(3) : currentFile.value)
+const isJson = computed(() => /\.json$/i.test(currentFileName.value))
+const isMarkdown = computed(() => /\.(md|markdown)$/i.test(currentFileName.value))
 const draftFilesPresent = computed(() => fileList.value.filter(f => f.exists).length)
 const mdFilesPresent = computed(() => mdFileList.value.filter(f => f.exists).length)
 const draftSummary = computed(() => {

@@ -152,16 +152,6 @@ def _throttle_enabled(run_cfg) -> bool:
 _FW: dict = _FRAMEWORK_LAYOUTS["openclaw"]
 _JIUWENSWARM_TYPES = {"jiuwenswarm", "jiuwenswarm-dev", "jiuwenswarm-xiaoyi"}
 
-# pi settings.json 的默认内容（旧实例缺该文件时补传）：上下文压缩策略。
-DEFAULT_PI_SETTINGS = {
-    "theme": "dark",
-    "compaction": {
-        "enabled": True,
-        "reserveTokens": 16384,
-        "keepRecentTokens": 20000,
-    },
-}
-
 
 def _sandbox_home(sandbox_type: str) -> str:
     """Return the fixed home directory for the selected sandbox platform."""
@@ -695,22 +685,18 @@ class OpenClawDistillationTask:
         await self._upload_file("agent config", self.local_config_file, remote_path)
         if self.config.sandbox_config.harness_type == "pi":
             # pi 的 settings.json 与 models.json 同级（压缩策略在这里配）。
-            # 历史实例缺该文件时，用默认值补到本任务的配置副本目录再上传。
-            path_cls = (PureWindowsPath
-                        if self.config.sandbox_config.sandbox_type == "windows"
-                        else PurePosixPath)
-            remote_settings = path_cls(remote_path).parent / "settings.json"
             source_settings = (Path(self.config.sandbox_config.harness_local_config_file)
                                .parent / "settings.json")
-            if not source_settings.is_file():
-                source_settings = Path(self.local_config_file).parent / "settings.json"
-                source_settings.write_text(
-                    json.dumps(DEFAULT_PI_SETTINGS, indent=2, ensure_ascii=False),
-                    encoding="utf-8")
-                self.logger.warning(
-                    f"pi settings.json 缺失，使用默认压缩配置: {source_settings}")
-            await self._upload_file("pi settings", str(source_settings),
-                                    str(remote_settings))
+            if source_settings.is_file():
+                path_cls = (PureWindowsPath
+                            if self.config.sandbox_config.sandbox_type == "windows"
+                            else PurePosixPath)
+                remote_settings = path_cls(remote_path).parent / "settings.json"
+                await self._upload_file("pi settings", str(source_settings),
+                                        str(remote_settings))
+            else:
+                self.logger.debug(
+                    f"pi settings.json 不存在，跳过上传: {source_settings}")
         await self._upload_user_proxy_model_config()
         if self.config.sandbox_config.harness_type == "taichu":
             await self._upload_taichu_persona_configs()

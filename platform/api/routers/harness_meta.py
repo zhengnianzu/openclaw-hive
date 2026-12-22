@@ -66,20 +66,24 @@ def agent_config(harness_type: str) -> str | None:
 def extra_agent_configs(harness_type: str) -> list[str]:
     """agent_config 之外的附加配置文件（如 pi 的 settings.json）。
 
-    与 agent_config 同级、同样参与版本快照与发布校验，只是不承载
-    「主模型配置」语义。没有配置时返回空列表。
+    与 agent_config 同级（工作台的 Runtime 组），但默认不初始化；用户手动
+    初始化后才存在于方案根目录，创建实例时按需复制/上传。
     """
     return [str(f) for f in (get(harness_type).get("extra_agent_configs") or []) if f]
 
 
 def EXPECTED_FILES() -> dict:
-    """每个 harness 期望的配置文件: [agent_config?, *extra_agent_configs, hive_config, user_config]。"""
+    """每个 harness 在方案根目录期望的配置文件。
+
+    顺序即工作台 Runtime 组的展示顺序：extra_agent_configs 置顶（这些默认
+    未初始化、需要用户手动处理），随后 agent_config、hive_config、user_config
+    （后三者默认就有内容）。
+    """
     result = {}
     for k, v in _entries().items():
-        files = []
+        files = list(extra_agent_configs(k))
         if v.get("agent_config"):
             files.append(v["agent_config"])
-        files.extend(extra_agent_configs(k))
         files.append(v["hive_config"])
         files.append(v["user_config"])
         result[k] = files
