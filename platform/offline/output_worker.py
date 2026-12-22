@@ -38,6 +38,7 @@ task_records.updated_at 语义 =「在线 _sync_task_records 最后写入时间�
 from __future__ import annotations
 
 import argparse
+import filecmp
 import json
 import os
 import re
@@ -47,7 +48,10 @@ import subprocess
 import threading
 import sys
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 PLATFORM_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PLATFORM_DIR not in sys.path:
@@ -1377,6 +1381,54 @@ def _cp_retry(obsutil: str, task_obs: str, dest_parent: str, attempts: int = 4) 
     raise last
 
 
+def _export_roller_artifacts(dest: str, harness: str) -> tuple[int, int]:
+    """只从本地会话生成 Roller 文件，返回本次新增的文件数和字节数。"""
+    if harness not in {"openclaw", "openclaw-tui", "hermes", "claude-code", "codex", "pi", "dsh", "taichu"}:
+        return 0, 0
+    task_dir = Path(dest)
+    target = task_dir / "roller"
+    summary = target / "sft.jsonl"
+    if target.is_symlink() or (target.exists() and not target.is_dir()) or summary.is_symlink():
+        raise FileExistsError("roller 路径冲突")
+    # 汇总文件最后写入，Pi 等无普通 SFT 样本时允许为空。
+    if summary.is_file():
+        return 0, 0
+
+    # SFS 不支持 Roller 原子写入所需的 rename，先在本地临时目录完成转换。
+    from offline.export_roller import export_roller
+    with TemporaryDirectory(prefix="hive-roller-export-") as tmp:
+        output = Path(tmp) / "roller"
+        count, failed = export_roller([task_dir.resolve()], output, flat=True, harness=harness)
+        if not count or failed:
+            raise ValueError(f"{harness} 发现 {count} 个会话，失败 {failed} 个")
+
+        pending = OrderedDict(
+            (target / p.relative_to(output), p) for p in output.rglob("*") if p.is_file()
+        )
+        pending.move_to_end(summary)  # 所有会话文件写完后再发布汇总。
+        # 先核对所有旧文件。内容相同的只从待写清单移除，遇到冲突则整批停止。
+        for dst in target.rglob("*"):
+            if dst.is_symlink():
+                raise FileExistsError("roller 目录包含符号链接")
+            if dst.is_dir():
+                continue
+            src = pending.pop(dst, None)
+            if src is None or not dst.is_file() or not filecmp.cmp(src, dst, shallow=False):
+                raise FileExistsError("已有 roller 与本次结果不一致，拒绝覆盖")
+
+        # 只补缺失文件。独占创建防止并发请求覆盖对方的结果。
+        for dst, path in pending.items():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("rb") as src, dst.open("xb") as out:
+                try:
+                    shutil.copyfileobj(src, out)
+                except OSError:
+                    # 只清理本次创建的半截文件。
+                    dst.unlink()
+                    raise
+        return len(pending), sum(p.stat().st_size for p in pending.values())
+
+
 def _download_artifact_task(inst: dict, tr: dict, origin: str, obsutil: str) -> tuple:
     """下载单个 task 的全量产物到 output_cache/<batch>/<leaf>/。
 
@@ -1392,7 +1444,11 @@ def _download_artifact_task(inst: dict, tr: dict, origin: str, obsutil: str) -> 
     os.makedirs(dest_parent, exist_ok=True)
 
     t0 = time.time()
+    harness = _instance_harness_type(inst)
     try:
+        # Hermes 的数据库与会话目录同名，预建目录让 obsutil 将数据库保存为 profiles/main/main。
+        if harness == "hermes" and not os.path.lexists(os.path.join(dest, "profiles")):
+            os.makedirs(os.path.join(dest, "profiles", "main"), exist_ok=True)
         _cp_retry(obsutil, task_obs, dest_parent)
     except Exception as e:
         # 失败必须清掉半截目录：obsutil cp 有隐藏的 180s 超时，超时会被 kill，
@@ -1437,6 +1493,14 @@ def _download_artifact_task(inst: dict, tr: dict, origin: str, obsutil: str) -> 
         msg = f"超过单任务上限 {ARTIFACT_MAX_TASK_BYTES} 字节（实际 {total}）"
         print(f"    [artifacts] {leaf}: 已删除（{total/1048576:.1f}MB 超上限）", flush=True)
         return ("oversize", None, (msg, inst["id"], tr["config_name"], leaf))
+
+    # 下载成功后再转换。转换失败只记录原因，避免触发 OBS 重新下载。
+    try:
+        added, size = _export_roller_artifacts(dest, harness)
+        n += added
+        total += size
+    except Exception as e:
+        print(f"    [roller] {leaf}: 转换失败：{e}", flush=True)
 
     print(f"    [artifacts] {leaf}: 完成 {n} 文件 / {total/1048576:.2f}MB "
           f"{elapsed:.1f}s", flush=True)

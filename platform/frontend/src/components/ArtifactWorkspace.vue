@@ -18,7 +18,7 @@
         <div v-for="t in filteredTasks" :key="t.traj_name" class="aw-task"
           :class="{ active: t.traj_name === task, 'is-incomplete': !t.complete }"
           @click="openTask(t)">
-          <!-- 整条任务行就是入口：已下载 → 直接打开文件树；未下载 → 立刻排进实时下载队列。
+          <!-- 整条任务行就是入口：已下载 → 打开缓存并检查 Roller 产物；未下载 → 排进实时下载队列。
                未完成的行只列出、不接受点击：沙箱里还没产出，OBS 上也就没有可下的东西。
                保留它们是为了让用户看到整体进度，而不是对着空列表猜发生了什么。 -->
           <div class="aw-task-name" :title="t.downloaded ? taskDetailHint(t) : downloadHint(t)">
@@ -280,6 +280,7 @@ import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Folder, Document, Search, Refresh, Box } from '@element-plus/icons-vue'
 import api from '../api'
+import { useAuthStore } from '../stores/auth'
 import MarkdownView from './MarkdownView.vue'
 import TrajBlocks from './TrajBlocks.vue'
 import JsonlViewer from './JsonlViewer.vue'
@@ -309,6 +310,7 @@ const VIEW_MODES = [
 // 后端 /content 的 limit 上限（artifacts.py: Query(..., le=2000000)）。
 const CONTENT_MAX_CHARS = 2000000
 
+const authStore = useAuthStore()
 const tasks = ref([])
 const task = ref('')
 const taskKeyword = ref('')
@@ -540,20 +542,17 @@ async function loadTasks(opts = {}) {
   }
 }
 
-function selectTask(name, force = false) {
-  // force=true 用于「下载完成后重新加载」：同名也要重新拉树，
-  // 否则用户点完下载、再点同一个任务名没有任何反应（原来直接 return）。
-  if (name === task.value && !force) return
+function selectTask(name) {
+  if (name === task.value) return
   task.value = name
   selected.value = null
   revokeBlob()
   clearPdfCache()
   resetPreview()
-  loadTree()
+  return loadTree()
 }
 
-// 点击任务行：已下载就正常打开；未下载就直接触发下载并开始轮询，
-// 让用户「点一下就能拿到」，而不是先点任务、再去找右边的小按钮。
+// 只有操作员主动点击才请求补充产物。自动选中、刷新和只读用户浏览都不触发写入。
 async function openTask(t) {
   // 未完成的任务没有可下的东西：沙箱里还没产出，OBS 前缀上也没有。
   // 点下去只会排进队列、下一轮拿到空目录再判 failed，纯属浪费。
@@ -561,12 +560,9 @@ async function openTask(t) {
     ElMessage.info('该任务尚未跑完，完成后才能下载交付物')
     return
   }
-  if (t.downloaded) {
-    selectTask(t.traj_name)
-    return
-  }
-  // 失败/跳过状态允许再点（显式重试会清零 attempts 和优先级）
-  selectTask(t.traj_name)
+  // 先展示已有文件，避免旧目录请求晚于转换后的刷新返回，盖掉新增的 roller/。
+  await selectTask(t.traj_name)
+  if (task.value !== t.traj_name || requesting.value === t.traj_name || !authStore.isOperator) return
   await requestDownload(t)
 }
 
@@ -659,12 +655,12 @@ async function requestDownload(t) {
     // 后端会返回当前真实状态（可能已经是 queued/downloading/done），
     // 不能一律当 queued —— 实测已下载完成的任务再点会被误显示成「排队中」。
     const res = await api.post(`/artifacts/${props.instanceId}/request`, null,
-      { params: { task: t.traj_name } })
-    t.status = res.data?.status || 'queued'
+      { params: { task: t.traj_name }, timeout: 300000, silent: true })
+    t.status = res.status
     if (t.status === 'done') {
-      // 服务端已下完：直接刷新，不需要等 worker
-      await loadTasks()
-      await selectTask(t.traj_name, true)
+      // 转换期间可能已切换任务，只刷新仍在查看的文件树。
+      if (!t.downloaded) await loadTasks()
+      if (task.value === t.traj_name) await loadTree()
       return
     }
     ElMessage.success('已排进下载队列，完成后自动打开')
@@ -672,7 +668,7 @@ async function requestDownload(t) {
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || '提交失败')
   } finally {
-    requesting.value = ''
+    if (requesting.value === t.traj_name) requesting.value = ''
   }
 }
 
