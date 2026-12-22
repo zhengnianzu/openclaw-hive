@@ -693,43 +693,28 @@ class OpenClawDistillationTask:
         await asyncio.to_thread(self._prepare_local_configs, data_config_file, port)
         remote_path = self.config.sandbox_config.harness_sandbox_config_file
         await self._upload_file("agent config", self.local_config_file, remote_path)
-        await self._upload_user_proxy_model_config()
         if self.config.sandbox_config.harness_type == "pi":
-            await self._upload_pi_settings()
+            # pi 的 settings.json 与 models.json 同级（压缩策略在这里配）。
+            # 历史实例缺该文件时，用默认值补到本任务的配置副本目录再上传。
+            path_cls = (PureWindowsPath
+                        if self.config.sandbox_config.sandbox_type == "windows"
+                        else PurePosixPath)
+            remote_settings = path_cls(remote_path).parent / "settings.json"
+            source_settings = (Path(self.config.sandbox_config.harness_local_config_file)
+                               .parent / "settings.json")
+            if not source_settings.is_file():
+                source_settings = Path(self.local_config_file).parent / "settings.json"
+                source_settings.write_text(
+                    json.dumps(DEFAULT_PI_SETTINGS, indent=2, ensure_ascii=False),
+                    encoding="utf-8")
+                self.logger.warning(
+                    f"pi settings.json 缺失，使用默认压缩配置: {source_settings}")
+            await self._upload_file("pi settings", str(source_settings),
+                                    str(remote_settings))
+        await self._upload_user_proxy_model_config()
         if self.config.sandbox_config.harness_type == "taichu":
             await self._upload_taichu_persona_configs()
         self.logger.info(f"Copied agent config: {self.local_config_file} -> {remote_path}")
-
-    async def _upload_pi_settings(self) -> None:
-        """上传 pi 的 settings.json（与 models.json 同级）。
-
-        pi 的上下文压缩策略（compaction.enabled / reserveTokens /
-        keepRecentTokens）只在 settings.json 里配，缺这份文件时 pi 会用自己的
-        默认压缩阈值。实例目录通常已由平台生成该文件；历史实例没有时在这里
-        补一份默认值再上传，保证行为可预期。
-        """
-        sandbox_type = self.config.sandbox_config.sandbox_type
-        path_cls = (PureWindowsPath if sandbox_type == "windows"
-                    else PurePosixPath)
-        remote_settings = (path_cls(
-            self.config.sandbox_config.harness_sandbox_config_file).parent
-            / "settings.json")
-
-        source_settings = (Path(self.config.sandbox_config.harness_local_config_file)
-                           .parent / "settings.json")
-        if not source_settings.is_file():
-            # 历史实例没有 settings.json：写进本任务的配置副本目录，不动实例目录。
-            source_settings = Path(self.local_config_file).parent / "settings.json"
-            source_settings.write_text(
-                json.dumps(DEFAULT_PI_SETTINGS, indent=2, ensure_ascii=False),
-                encoding="utf-8")
-            self.logger.warning(
-                f"pi settings.json 缺失，使用默认压缩配置: {source_settings}")
-
-        await self._upload_file("pi settings", str(source_settings),
-                                str(remote_settings))
-        self.logger.info(
-            f"pi settings: {source_settings} -> {remote_settings}")
 
     async def _upload_taichu_persona_configs(self) -> None:
         """上传 taichu 每个 persona 的专属配置 .taichu.<persona>.json。"""

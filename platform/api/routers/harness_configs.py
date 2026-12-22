@@ -775,10 +775,23 @@ def init_file(config_id: int, req: InitFileRequest, user: dict = Depends(require
     with get_connection() as conn:
         row = _get_scheme_row(conn, config_id)
 
-    # 模板源始终是扁平的 settings/<filename>
-    src = os.path.join(settings.SETTINGS_DIR, req.filename)
-    if not os.path.isfile(src):
-        raise HTTPException(status_code=404, detail=f"模板文件不存在: {req.filename}")
+    # 模板源：优先扁平 settings/<filename>；其次按 harness 分目录的
+    # settings/<harness_type>/<filename>；最后 <harness_type>_<filename>
+    # （如 pi 的 settings.json → settings/pi_settings.json）。
+    candidates = [
+        os.path.join(settings.SETTINGS_DIR, req.filename),
+        os.path.join(settings.SETTINGS_DIR, row["harness_type"], req.filename),
+        os.path.join(settings.SETTINGS_DIR,
+                     f"{row['harness_type']}_{req.filename}"),
+    ]
+    src = next((p for p in candidates if os.path.isfile(p)), None)
+    if not src:
+        raise HTTPException(
+            status_code=404,
+            detail=f"模板文件不存在: {req.filename}"
+                   "（已查找 " + " / ".join(
+                       os.path.relpath(p, settings.SETTINGS_DIR)
+                       for p in candidates) + "）")
 
     d = _ensure_scheme_dirs(row)
     shutil.copy2(src, os.path.join(d, req.filename))

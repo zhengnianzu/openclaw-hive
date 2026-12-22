@@ -370,7 +370,7 @@ async function onTreeClick(f) {
   const isMd = f.kind === 'md'
   const srcHint = isMd
     ? `settings/harness_mds/${currentType.value}/${f.name}`
-    : `settings/${f.name}`
+    : `settings/${f.name} 或 settings/${currentType.value}_${f.name}`
   try {
     await ElMessageBox.confirm(
       `${f.name} 尚未初始化，是否从模板 ${srcHint} 复制一份？`,

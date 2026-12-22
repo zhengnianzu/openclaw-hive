@@ -1542,7 +1542,7 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
         pi_settings_template = os.path.join(harness_settings_dir, "settings.json")
         if not os.path.exists(pi_settings_template):
             pi_settings_template = os.path.join(
-                settings.SETTINGS_DIR, "pi", "settings.json")
+                settings.SETTINGS_DIR, "pi_settings.json")
         pi_settings_path = os.path.join(instance_dir, "settings.json")
         if os.path.exists(pi_settings_template):
             shutil.copy2(pi_settings_template, pi_settings_path)
