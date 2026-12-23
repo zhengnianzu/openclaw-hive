@@ -41,6 +41,9 @@
               <el-icon><RefreshLeft /></el-icon>
               重跑失败{{ inst.failed_tasks > 0 ? `（${inst.failed_tasks}）` : '' }}
             </el-dropdown-item>
+            <el-dropdown-item command="issue" divided>
+              <el-icon><Notebook /></el-icon>转为问题单
+            </el-dropdown-item>
           </el-dropdown-menu>
         </template>
       </el-dropdown>
@@ -1303,6 +1306,39 @@
         <pre class="task-cfg-pre">{{ taskCfgText }}</pre>
       </template>
     </el-dialog>
+
+    <!-- 转为问题单：先补问题分析/定性再提交，实例信息与错误摘要自动带入 -->
+    <el-dialog v-model="issueDialogOpen" title="转为问题单" width="620px" append-to-body>
+      <el-form :model="issueForm" label-width="96px">
+        <el-form-item label="标题" required>
+          <el-input v-model="issueForm.title" maxlength="200" />
+        </el-form-item>
+        <el-form-item label="级别">
+          <el-radio-group v-model="issueForm.severity">
+            <el-radio-button v-for="s in issueMeta.severities" :key="s" :value="s">{{ s }}</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="分类">
+          <el-select v-model="issueForm.category" style="width:180px">
+            <el-option v-for="c in issueMeta.categories" :key="c" :label="c" :value="c" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="影响范围">
+          <el-input v-model="issueForm.impact" placeholder="受影响的实例/用户/范围" />
+        </el-form-item>
+        <el-form-item label="处理人">
+          <el-input v-model="issueForm.assignee" :placeholder="issueOncallPlaceholder" />
+        </el-form-item>
+        <el-form-item label="问题分析" required>
+          <el-input v-model="issueForm.description" type="textarea" :rows="10"
+            placeholder="错误分析、复现步骤、影响（支持 Markdown）；实例状态与错误摘要已预填" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="issueDialogOpen = false">取消</el-button>
+        <el-button type="primary" :loading="issueSubmitting" :disabled="!issueForm.title.trim()" @click="submitIssue">提交问题单</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 <script setup>
@@ -1960,8 +1996,60 @@ function handleCommand(cmd) {
     start: () => canStart.value && startInstance(),
     stop: () => canStop.value && stopInstance(),
     retry: () => canRetry.value && retryFailed(),
+    issue: () => createIssueFromInstance(),
   }
   actions[cmd]?.()
+}
+
+// 转为问题单：弹窗补填错误分析与定性后再提交，处理人默认当前值班人。
+const issueDialogOpen = ref(false)
+const issueSubmitting = ref(false)
+const issueMeta = ref({ severities: ['P0', 'P1', 'P2'], categories: ['缺陷', '配置', '环境', '数据', '需求', '其他'], oncall_now: [] })
+const issueForm = ref({ title: '', severity: 'P1', category: '缺陷', impact: '', assignee: '', description: '' })
+const issueOncallPlaceholder = computed(() =>
+  issueMeta.value.oncall_now?.length ? `留空则默认值班人：${issueMeta.value.oncall_now.join(', ')}` : '可选（留空取当前值班人）',
+)
+
+async function createIssueFromInstance() {
+  const iv = inst.value || {}
+  try {
+    const meta = await api.get('/issues/meta')
+    issueMeta.value = {
+      severities: meta.severities || issueMeta.value.severities,
+      categories: meta.categories || issueMeta.value.categories,
+      oncall_now: meta.oncall_now || [],
+    }
+  } catch (e) { /* 用默认选项 */ }
+  const err = (iv.error_summary || '').trim()
+  let desc = `来源实例: ${iv.id}（${iv.name || ''}）\n当前状态: ${iv.status || ''}\n`
+  if (err) desc += `\n错误摘要:\n\`\`\`\n${err.slice(0, 4000)}\n\`\`\`\n`
+  desc += '\n### 问题分析\n'
+  issueForm.value = {
+    title: `实例 ${iv.seq || id} 异常: ${iv.name || id}`,
+    severity: 'P1',
+    category: '缺陷',
+    impact: '',
+    assignee: '',
+    description: desc,
+  }
+  issueDialogOpen.value = true
+}
+
+async function submitIssue() {
+  issueSubmitting.value = true
+  try {
+    const d = await api.post('/issues/from-instance', {
+      instance_id: String(id),
+      ...issueForm.value,
+    })
+    issueDialogOpen.value = false
+    ElMessage.success(`已创建问题单 ${d.code}`)
+    router.push(`/issues/${d.id}`)
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    issueSubmitting.value = false
+  }
 }
 
 // ============ 配置文件查看 ============

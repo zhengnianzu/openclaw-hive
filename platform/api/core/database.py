@@ -1970,6 +1970,84 @@ def init_db_unlocked():
             CREATE INDEX IF NOT EXISTS idx_batch_item_inst  ON batch_experiment_items(instance_id);
         """)
 
+        # 问题单（Issue）：基本信息 + 定性 + 分派角色 + 跟踪状态 + 闭环复盘。
+        # 与任务/实例只有弱关联（task_id / instance_id 存文本，不强外键），
+        # 实例被清理后问题单仍保留，故不做级联。
+        try:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS issues (
+                    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code              TEXT UNIQUE NOT NULL,       -- ISS-YYYYMMDD-NNNN
+                    title             TEXT NOT NULL,
+                    description       TEXT NOT NULL DEFAULT '',
+                    source            TEXT NOT NULL DEFAULT 'manual',   -- manual|task|instance
+                    task_id           TEXT NOT NULL DEFAULT '',
+                    instance_id       TEXT NOT NULL DEFAULT '',
+                    reporter          TEXT NOT NULL DEFAULT '',
+                    severity          TEXT NOT NULL DEFAULT 'P1',   -- P0|P1|P2
+                    category          TEXT NOT NULL DEFAULT '缺陷',
+                    impact            TEXT NOT NULL DEFAULT '',
+                    root_cause_category TEXT NOT NULL DEFAULT '',
+                    assignee          TEXT NOT NULL DEFAULT '',      -- 处理人
+                    owner             TEXT NOT NULL DEFAULT '',      -- 责任归属人
+                    collaborators     TEXT NOT NULL DEFAULT '[]',    -- JSON 数组
+                    oncall_username   TEXT NOT NULL DEFAULT '',      -- 建单时值班人快照
+                    status            TEXT NOT NULL DEFAULT 'open',
+                    root_cause        TEXT NOT NULL DEFAULT '',
+                    resolution        TEXT NOT NULL DEFAULT '',
+                    action_items      TEXT NOT NULL DEFAULT '[]',    -- JSON: [{content,owner,due,done}]
+                    prevention        TEXT NOT NULL DEFAULT '',
+                    retrospective     TEXT NOT NULL DEFAULT '',
+                    resolved_at       TIMESTAMP,
+                    verified_at       TIMESTAMP,
+                    closed_at         TIMESTAMP,
+                    retro_completed_at TIMESTAMP,
+                    created_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_issues_status ON issues(status);
+                CREATE INDEX IF NOT EXISTS idx_issues_severity ON issues(severity);
+                CREATE INDEX IF NOT EXISTS idx_issues_assignee ON issues(assignee);
+                CREATE INDEX IF NOT EXISTS idx_issues_instance ON issues(instance_id);
+                CREATE INDEX IF NOT EXISTS idx_issues_task ON issues(task_id);
+
+                CREATE TABLE IF NOT EXISTS issue_comments (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_id    INTEGER NOT NULL,
+                    author      TEXT NOT NULL DEFAULT '',
+                    content     TEXT NOT NULL,
+                    is_internal INTEGER NOT NULL DEFAULT 0,
+                    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_issue_comments_issue ON issue_comments(issue_id);
+
+                CREATE TABLE IF NOT EXISTS issue_status_histories (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_id    INTEGER NOT NULL,
+                    from_status TEXT NOT NULL DEFAULT '',
+                    to_status   TEXT NOT NULL,
+                    operator    TEXT NOT NULL DEFAULT '',
+                    note        TEXT NOT NULL DEFAULT '',
+                    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_issue_hist_issue ON issue_status_histories(issue_id);
+
+                -- 值班排班：简单区间录入，不做自动轮转。同一时间段可多人。
+                CREATE TABLE IF NOT EXISTS oncall_schedules (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username    TEXT NOT NULL,
+                    role        TEXT NOT NULL DEFAULT '值班',
+                    start_date  TEXT NOT NULL,     -- YYYY-MM-DD（含）
+                    end_date    TEXT NOT NULL,     -- YYYY-MM-DD（含）
+                    note        TEXT NOT NULL DEFAULT '',
+                    created_by  TEXT NOT NULL DEFAULT '',
+                    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_oncall_dates ON oncall_schedules(start_date, end_date);
+            """)
+        except Exception as e:
+            print(f"[db] issues 建表跳过: {str(e)[:120]}")
+
         # 批量实验的展示序号：按创建时间升序分配（最早=1），创建后永不变。
         # 与 task_instances.seq 同款：删除会留空洞，这是「稳定」的代价。
         try:
