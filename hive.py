@@ -1688,30 +1688,27 @@ class OpenClawDistillationTask:
                     )
                 exec_command = ["/bin/bash", "-c", script]
 
+            exec_error = None
             try:
                 result = await self._exec_sandbox(
                     exec_command, self.config.obs_config.upload_timeout
                 )
-            except Exception as exec_error:
+            except Exception as exc:
                 # 执行通道直接抛异常（连接中断/超时）同样属于可重试的传输层故障。
-                if attempt < attempts:
-                    self.logger.warning(
-                        f"[upload_traj] exec error attempt={attempt}/{attempts} | "
-                        f"retry | src={src} | {type(exec_error).__name__}: {exec_error}"
-                    )
-                    recover_task_id = None
-                    continue
-                raise
-            result_data = result.data or {}
+                exec_error = exc
+                result = None
+
+            result_data = (result.data if result is not None else {}) or {}
             stdout = result_data.get("stdout", "") or ""
             stderr = result_data.get("stderr", "") or ""
-            if "HIVE_MISSING" in stdout:
+            if result is not None and "HIVE_MISSING" in stdout:
                 return "missing"
 
             rc_match = re.search(r"HIVE_RC=(-?\d+)", stdout)
             rc = int(rc_match.group(1)) if rc_match else None
             effective_rc = rc if rc is not None else result_data.get("exit_code")
-            if rc == 0 and result.code == ErrorCode.SUCCESS[0]:
+            if (result is not None and rc == 0
+                    and result.code == ErrorCode.SUCCESS[0]):
                 noise = _meaningful_stderr(stderr)
                 if noise:
                     self.logger.warning(
@@ -1725,25 +1722,32 @@ class OpenClawDistillationTask:
                 return "ok"
 
             # 传输层失败（沙箱内执行通道断开/重启）与 obsutil 自查的退出码无关:
-            # 表现为拿不到 HIVE_RC、sdk_code 非成功，或 stderr 出现连接类错误。
+            # 抛异常、拿不到 HIVE_RC、sdk_code 非成功，或 stderr 出现连接类错误。
             # 这类抖动必须重试——否则一次通道抖动就让整批轨迹上传失败。
-            transport_error = (
+            transport_error = exec_error is not None or (
                 result.code != ErrorCode.SUCCESS[0]
                 or rc is None
-                or "<urlopen error" in stderr
-                or "Connection refused" in stderr
-                or "Remote end closed" in stderr
-                or "Connection reset" in stderr
+                or any(marker in stderr for marker in (
+                    "<urlopen error", "Connection refused",
+                    "Remote end closed", "Connection reset",
+                ))
             )
-            if transport_error and attempt < attempts:
-                self.logger.warning(
-                    f"[upload_traj] transport error attempt={attempt}/{attempts} | "
-                    f"retry | rc={effective_rc} | sdk_code={result.code} | "
-                    f"src={src} | stderr={stderr[:200]!r}"
-                )
-                # 通道失败不会产出 Task id, 下一轮重新整目录上传。
-                recover_task_id = None
-                continue
+            if transport_error:
+                if attempt < attempts:
+                    detail = (f"{type(exec_error).__name__}: {exec_error}"
+                              if exec_error is not None else
+                              f"rc={effective_rc} sdk_code={result.code} "
+                              f"stderr={stderr[:200]!r}")
+                    self.logger.warning(
+                        f"[upload_traj] transport error attempt={attempt}/{attempts} | "
+                        f"retry | src={src} | {detail}"
+                    )
+                    # 通道失败不会产出 Task id, 下一轮重新整目录上传。
+                    recover_task_id = None
+                    continue
+                if exec_error is not None:
+                    raise exec_error
+                break
 
             # 部分失败时 obsutil 会生成失败任务清单。recover 本身也可能生成
             # 新 Task id，所以下一轮始终使用本轮输出里的最后一个 id。

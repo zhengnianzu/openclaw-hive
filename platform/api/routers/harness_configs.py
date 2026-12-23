@@ -172,11 +172,7 @@ def md_dir(root_dir: str) -> str:
 
 
 def _scan_md_dir(root_dir: str) -> list[str]:
-    """已初始化的 md 文件（不递归，只取 md/ 顶层）。
-
-    只用于 harness_md 注入与 md 正文；settings.json 这类 extras 由
-    _present_md_names 处理，不会被写进 harness_md。
-    """
+    """已初始化的 md 文件（不递归，只取 md/ 顶层）。"""
     d = md_dir(root_dir)
     if not os.path.isdir(d):
         return []
@@ -184,21 +180,12 @@ def _scan_md_dir(root_dir: str) -> list[str]:
                   if f.lower().endswith(".md") and os.path.isfile(os.path.join(d, f)))
 
 
-def _present_md_names(root_dir: str, harness_type: str) -> list[str]:
-    """md/ 下已初始化、且属于该 harness 模板清单的文件（含 settings.json 等 extras）。"""
-    d = md_dir(root_dir)
-    if not os.path.isdir(d):
-        return []
-    return sorted(name for name in harness_meta.md_templates(harness_type)
-                  if os.path.isfile(os.path.join(d, name)))
-
-
-def _copy_md(src_root: str, dst_root: str, harness_type: str) -> list[str]:
-    """把 src_root/md/ 下已初始化的模板文件复制到 dst_root/md/，返回文件名列表。
+def _copy_md(src_root: str, dst_root: str) -> list[str]:
+    """把 src_root/md/*.md 复制到 dst_root/md/，返回文件名列表。
 
     不递归：md/ 下只应有一层文件，避免历史那种无限嵌套事故。
     """
-    names = _present_md_names(src_root, harness_type)
+    names = _scan_md_dir(src_root)
     if not names:
         return []
     dst_md = md_dir(dst_root)
@@ -222,7 +209,7 @@ def _snapshot_dir(src: str, dst: str, harness_type: str) -> list[str]:
         if os.path.isfile(src_file):
             shutil.copy2(src_file, os.path.join(dst, fname))
             copied.append(fname)
-    _copy_md(src, dst, harness_type)
+    _copy_md(src, dst)
     return copied
 
 
@@ -295,7 +282,7 @@ def _sync_harness_md(root_dir: str):
 
 def _md_file_list(root_dir: str, harness_type: str) -> list[dict]:
     """该方案/版本的 md 文件视图：模板里有的都列出来，未初始化的 exists=False。"""
-    present = set(_present_md_names(root_dir, harness_type))
+    present = set(_scan_md_dir(root_dir))
     out = []
     for name in harness_meta.md_templates(harness_type):
         exists = name in present
@@ -788,12 +775,10 @@ def init_file(config_id: int, req: InitFileRequest, user: dict = Depends(require
     with get_connection() as conn:
         row = _get_scheme_row(conn, config_id)
 
-    # 模板源：优先扁平 settings/<filename>；其次按 harness 分目录的
-    # settings/<harness_type>/<filename>；最后 <harness_type>_<filename>
-    # （如 pi 的 settings.json → settings/pi_settings.json）。
+    # 模板源：扁平 settings/<filename>，或按 harness 加前缀的
+    # settings/<harness_type>_<filename>（如 pi 的 settings.json → pi_settings.json）。
     candidates = [
         os.path.join(settings.SETTINGS_DIR, req.filename),
-        os.path.join(settings.SETTINGS_DIR, row["harness_type"], req.filename),
         os.path.join(settings.SETTINGS_DIR,
                      f"{row['harness_type']}_{req.filename}"),
     ]
@@ -801,10 +786,9 @@ def init_file(config_id: int, req: InitFileRequest, user: dict = Depends(require
     if not src:
         raise HTTPException(
             status_code=404,
-            detail=f"模板文件不存在: {req.filename}"
-                   "（已查找 " + " / ".join(
-                       os.path.relpath(p, settings.SETTINGS_DIR)
-                       for p in candidates) + "）")
+            detail=f"模板文件不存在: {req.filename}（已查找 "
+                   + " / ".join(os.path.relpath(p, settings.SETTINGS_DIR)
+                                for p in candidates) + "）")
 
     d = _ensure_scheme_dirs(row)
     shutil.copy2(src, os.path.join(d, req.filename))
@@ -990,7 +974,7 @@ def apply_version_to_draft(config_id: int, version_id: int,
             os.remove(p)
     old_md = md_dir(dst)
     if os.path.isdir(old_md):
-        for name in _present_md_names(dst, row["harness_type"]):
+        for name in _scan_md_dir(dst):
             try:
                 os.remove(os.path.join(old_md, name))
             except OSError:
@@ -1004,7 +988,7 @@ def apply_version_to_draft(config_id: int, version_id: int,
     return {
         "detail": f"已把版本 {src['version']} 的内容覆盖到工作台",
         "files": copied,
-        "md_files": _present_md_names(dst, row["harness_type"]),
+        "md_files": _scan_md_dir(dst),
     }
 
 
