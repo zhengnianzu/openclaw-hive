@@ -746,11 +746,13 @@ def _with_harness_type(d: dict) -> dict:
 
 # snapshot 是定值字符串，同一实例每次轮询都一样，按 hash 缓存解析结果，
 # 避免 10s 一次的 /instances 反复走 OmegaConf。
-# 单沙箱资源解析缓存。键是 (id, snapshot hash, create_params hash)，快照内容不变
-# 则永远命中。用 LRU 而不是「满了就整体 clear()」：实例总数约 1.1k、上限 2000，
-# 全清一次会让整表 1.1k 份 YAML 同时重新解析（实测约 8s），首页随之卡死。
+# 单沙箱资源解析缓存。键是 (id, snapshot hash, create_params hash)：快照/参数里含
+# 实例名、API key 等逐实例字段，跨实例共享不了，所以仍按实例缓存；但上限必须显著
+# 大于实例数 —— 之前 4000 < 实例数 4002，每轮请求把上一轮插进去的全挤掉，形成
+# 100% miss 的 LRU 抖动（实测 /instances 6s、热态 29s）。用 LRU 而不是整体 clear()，
+# 避免整表同时重解析。
 _RES_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
-_RES_CACHE_MAX = 4000
+_RES_CACHE_MAX = 20000
 
 
 def _res_digest(text: str) -> str:
@@ -777,8 +779,11 @@ def _res_shard_dir() -> str:
     return os.path.dirname(settings.DB_PATH)
 
 
+_RES_SHARD_PREFIX = ".res_cache.v2."
+
+
 def _res_shard_path(pid: int) -> str:
-    return os.path.join(_res_shard_dir(), f".res_cache.{pid}.json")
+    return os.path.join(_res_shard_dir(), f"{_RES_SHARD_PREFIX}{pid}.json")
 
 
 def _save_res_shard(force: bool = False) -> None:
@@ -788,6 +793,10 @@ def _save_res_shard(force: bool = False) -> None:
     """
     now = time.time()
     new_items = len(_RES_CACHE) - _RES_SHARD_SAVED_COUNT[0]
+    # 任何情况下两次落盘至少隔 2s：冷缓存一次性补 4000 条时每条 miss 都会进这里，
+    # 没有这道闸会把整个缓存反复 dump 上百遍（实测冷启动被拖到 29s）。
+    if now - _RES_SHARD_LAST_SAVE[0] < 2:
+        return
     if not force and new_items < _RES_SHARD_SAVE_MIN_NEW \
             and now - _RES_SHARD_LAST_SAVE[0] < _RES_SHARD_SAVE_INTERVAL:
         return
@@ -796,19 +805,64 @@ def _save_res_shard(force: bool = False) -> None:
     try:
         payload = {
             f"{k[0]}|{k[1]}|{k[2]}": v
-            for k, v in list(_RES_CACHE.items())[-_SHARED_CACHE_ENTRY_CAP:]
+            for k, v in list(_RES_CACHE.items())[-_RES_SHARD_ENTRY_CAP:]
         }
         path = _res_shard_path(os.getpid())
         tmp = f"{path}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
         os.replace(tmp, path)
+        _prune_res_shards()
     except Exception:
         pass
 
 
+_RES_SHARD_KEEP = 16
+
+
+def _prune_res_shards() -> None:
+    """只保留最新的 _RES_SHARD_KEEP 个分片（不含自己），避免每次重启多一份累积。"""
+    try:
+        d = _res_shard_dir()
+        me = os.getpid()
+        others = []
+        for name in os.listdir(d):
+            if not (name.startswith(_RES_SHARD_PREFIX) and name.endswith(".json")):
+                continue
+            try:
+                pid = int(name[len(_RES_SHARD_PREFIX):-len(".json")])
+            except ValueError:
+                continue
+            if pid == me:
+                continue
+            try:
+                others.append((os.stat(os.path.join(d, name)).st_mtime, name))
+            except OSError:
+                continue
+        others.sort(reverse=True)
+        for _, name in others[_RES_SHARD_KEEP:]:
+            try:
+                os.remove(os.path.join(d, name))
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+_RES_SHARD_MAX_FILES = 8
+# 单份分片最多带多少条：500 时 4000 个实例要拼 8 个分片才能覆盖，
+# 每次冷启动都要读多份；放大到 5000 后一份分片就能带全（约 0.6MB）。
+_RES_SHARD_ENTRY_CAP = 5000
+# 已读过分片的 (mtime, size)：同一次冷启动里反复 miss 时不再重复读同一份文件。
+_RES_SHARD_LOADED: dict = {}
+
+
 def _load_res_shards() -> None:
-    """把其它 worker 的分片灌进本进程缓存。按 2s 节流，命中路径开销可忽略。"""
+    """把其它 worker 最近的分片灌进本进程缓存。按 2s 节流，命中路径开销可忽略。
+
+    只读 mtime 最新的 _RES_SHARD_MAX_FILES 个分片：历史上每重启一次 worker 就多
+    一个分片（曾累积到 466 个、约 60MB），全读一遍要几十秒，把 /instances 拖死。
+    """
     now = time.time()
     if now - _RES_SHARD_LAST_CHECK[0] < 2:
         return
@@ -816,20 +870,35 @@ def _load_res_shards() -> None:
     try:
         d = _res_shard_dir()
         me = os.getpid()
+        candidates = []
         for name in os.listdir(d):
-            if not (name.startswith(".res_cache.") and name.endswith(".json")):
+            if not (name.startswith(_RES_SHARD_PREFIX) and name.endswith(".json")):
                 continue
             try:
-                pid = int(name[len(".res_cache."):-len(".json")])
+                pid = int(name[len(_RES_SHARD_PREFIX):-len(".json")])
             except ValueError:
                 continue
             if pid == me:
                 continue
             try:
+                st = os.stat(os.path.join(d, name))
+            except OSError:
+                continue
+            sig = (st.st_mtime, st.st_size)
+            if _RES_SHARD_LOADED.get(name) == sig:
+                continue
+            try:
+                candidates.append((st.st_mtime, name, sig))
+            except Exception:
+                continue
+        candidates.sort(reverse=True)
+        for _, name, sig in candidates[:_RES_SHARD_MAX_FILES]:
+            try:
                 with open(os.path.join(d, name), "r", encoding="utf-8") as f:
                     payload = json.load(f)
             except Exception:
                 continue
+            _RES_SHARD_LOADED[name] = sig
             for key, val in (payload or {}).items():
                 parts = key.split("|")
                 if len(parts) != 3:
