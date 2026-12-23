@@ -9,7 +9,12 @@
             实时掌握资源使用、沙箱运行、任务调度与系统健康
             <span v-if="generatedAt"> · 更新于 {{ generatedAt }}</span>
           </template>
-          <template v-else>Worker 进程状态、队列积压与预计完成时间</template>
+          <template v-else-if="activeTab === 'worker'">
+            Worker 进程状态、队列积压与预计完成时间
+          </template>
+          <template v-else>
+            按时间范围统计任务成功率与每天轨迹产出
+          </template>
         </div>
       </div>
       <div v-if="activeTab === 'overview'" class="header-controls">
@@ -468,6 +473,11 @@
       <el-tab-pane label="调度监控" name="worker" lazy>
         <WorkerMonitor :is-operator="authStore.isOperator" />
       </el-tab-pane>
+      <!-- 任务统计：按完成时间分天的任务数 / 成功率 / L2+L3 轨迹产出。
+           自带时间范围控件，不依赖页头的 hours（那个只作用于资源总览）。 -->
+      <el-tab-pane label="任务统计" name="taskstats" lazy>
+        <TaskStats />
+      </el-tab-pane>
     </el-tabs>
   </div>
 </template>
@@ -480,6 +490,7 @@ import {
 import api from '../api'
 import EChart from '../components/EChart.vue'
 import WorkerMonitor from '../components/WorkerMonitor.vue'
+import TaskStats from '../components/TaskStats.vue'
 import { useHarnessStore } from '../stores/harness'
 import { useAuthStore } from '../stores/auth'
 import { SANDBOX_TYPES } from '../utils/sandboxTypes'
