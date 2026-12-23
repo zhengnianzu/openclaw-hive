@@ -1073,15 +1073,92 @@ def _describe_error(e: Exception) -> str:
     return (text or e.__class__.__name__).strip()[:500]
 
 
-@router.get("", response_model=list[InstanceInfo])
-def list_instances(user: dict = Depends(get_current_user)):
-    with get_connection() as conn:
-        rows = conn.execute("SELECT * FROM task_instances ORDER BY created_at DESC").fetchall()
-        ids = [r["id"] for r in rows]
-        # 一次聚合出全部实例的成功轨迹数，避免每个实例单独 COUNT（单次 5ms × 1882 个 = 9s）
-        done_counts = _task_done_counts(ids, conn)
-        # DONE：本地日志口径。字典里没有 = 还没扫过 → 回退 OBS 口径
-        local_done = _done_counts(ids, conn)
+def _row_harness_type(d: dict) -> str:
+    try:
+        return (json.loads(d.get("create_params") or "{}").get("harness_type") or "openclaw")
+    except Exception:
+        return "openclaw"
+
+
+def _row_image_address(d: dict) -> str:
+    try:
+        return json.loads(d.get("create_params") or "{}").get("image_name") or ""
+    except Exception:
+        return ""
+
+
+def _filter_instance_rows(
+    rows: list,
+    *,
+    status: Optional[str] = None,
+    queue: Optional[str] = None,
+    harness: Optional[str] = None,
+    image: Optional[str] = None,
+    imageos: Optional[str] = None,
+    user: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    q: Optional[str] = None,
+    seq: Optional[str] = None,
+) -> list:
+    """首页列表的筛选口径，与原先前端 filteredInstances 保持一致。"""
+    out = rows
+    if seq and seq.strip():
+        wanted = set()
+        for part in seq.replace("，", ",").replace(",", " ").split():
+            try:
+                n = int(part)
+            except ValueError:
+                continue
+            if n > 0:
+                wanted.add(n)
+        if wanted:
+            out = [r for r in out if r.get("seq") in wanted]
+    if status:
+        out = [r for r in out if r.get("status") == status]
+    if queue:
+        if queue == "__none__":
+            out = [r for r in out if not r.get("queue_id")]
+        else:
+            out = [r for r in out if r.get("queue_id") == queue]
+    if harness:
+        out = [r for r in out if _row_harness_type(r) == harness]
+    if image:
+        out = [r for r in out if _row_image_address(r) == image]
+    if imageos:
+        def _os(r):
+            try:
+                return _sandbox_resources(r).get("sandbox_type") or "linux"
+            except Exception:
+                return "linux"
+        out = [r for r in out if _os(r) == imageos]
+    if user:
+        out = [r for r in out if r.get("created_by") == user]
+    if date_from or date_to:
+        def _ok(r):
+            d = (r.get("created_at") or "")[:10]
+            if not d:
+                return False
+            if date_from and d < date_from:
+                return False
+            if date_to and d > date_to:
+                return False
+            return True
+        out = [r for r in out if _ok(r)]
+    if q:
+        kw = q.lower()
+        out = [r for r in out if kw in (r.get("name") or "").lower()]
+    return out
+
+
+def _enrich_instance_rows(rows: list, conn) -> list:
+    if not rows:
+        return []
+    ids = [r["id"] for r in rows]
+    # 一次聚合出这些实例的成功轨迹数，避免每个实例单独 COUNT
+    done_counts = _task_done_counts(ids, conn)
+    # DONE：本地日志口径。字典里没有 = 还没扫过 → 回退 OBS 口径
+    local_done = _done_counts(ids, conn)
     out = []
     for r in rows:
         inst = _sync_instance_status(dict(r))
@@ -1089,6 +1166,109 @@ def list_instances(user: dict = Depends(get_current_user)):
         inst["done_tasks"] = local_done.get(inst["id"], inst["done_trajs"])
         out.append(InstanceInfo(**_with_resources(_with_harness_type(inst))))
     return out
+
+
+@router.get("", response_model=None)
+def list_instances(
+    page: Optional[int] = None,
+    page_size: int = 20,
+    status: Optional[str] = None,
+    queue: Optional[str] = None,
+    harness: Optional[str] = None,
+    image: Optional[str] = None,
+    imageos: Optional[str] = None,
+    user: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    q: Optional[str] = None,
+    seq: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    if page is not None and page < 1:
+        page = 1
+    page_size = max(1, min(200, int(page_size or 20)))
+    with get_connection() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM task_instances ORDER BY created_at DESC").fetchall()]
+        if page is None:
+            # 兼容旧调用方（Queues.vue 等）：不传 page 仍返回全量 list
+            return _enrich_instance_rows(rows, conn)
+        filtered = _filter_instance_rows(
+            rows, status=status, queue=queue, harness=harness, image=image,
+            imageos=imageos, user=user, date_from=date_from, date_to=date_to,
+            q=q, seq=seq)
+        total = len(filtered)
+        start = (page - 1) * page_size
+        page_rows = filtered[start:start + page_size]
+        items = _enrich_instance_rows(page_rows, conn)
+    return {"items": items, "total": total}
+
+
+@router.get("/summary")
+def get_instances_summary(current_user: dict = Depends(get_current_user)):
+    """首页汇总面板（资源占用 / 状态计数 / 下拉选项）的轻量接口。
+
+    首页列表已改为服务端分页，面板不能再靠全量列表在前端算，这里一次给出所需最小字段。
+    """
+    with get_connection() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM task_instances ORDER BY created_at DESC").fetchall()]
+
+    counts = {"total": len(rows), "done": 0, "failed": 0, "running": 0,
+              "preparing": 0, "queued_count": 0}
+    active = []
+    queued = []
+    users = set()
+    images = {}
+    res_fields = ("cpu_request", "cpu_limit", "memory_request", "memory_limit")
+    task_fields = ("status", "concurrent_num", "total_tasks", "completed_tasks", "failed_tasks")
+
+    for r in rows:
+        st = r.get("status")
+        if st in ("completed", "finished"):
+            counts["done"] += 1
+        elif st == "failed":
+            counts["failed"] += 1
+        elif st == "running":
+            counts["running"] += 1
+        elif st == "preparing":
+            counts["preparing"] += 1
+        elif st == "queued":
+            counts["queued_count"] += 1
+        if r.get("created_by"):
+            users.add(r["created_by"])
+        addr = _row_image_address(r)
+        if addr and addr not in images:
+            try:
+                params = json.loads(r.get("create_params") or "{}")
+            except Exception:
+                params = {}
+            images[addr] = params.get("image_name") or addr
+
+        if st in ("running", "preparing", "queued"):
+            res = _sandbox_resources(r)
+            item = {k: r.get(k) for k in task_fields}
+            item.update({k: res.get(k, 0) for k in res_fields})
+            if st == "queued":
+                item.update({k: r.get(k) for k in
+                             ("id", "queue_id", "queue_position", "queue_priority")})
+                queued.append(item)
+            else:
+                active.append(item)
+
+    recent_counts = {}
+    for r in rows[:200]:
+        st = r.get("status") or ""
+        recent_counts[st] = recent_counts.get(st, 0) + 1
+
+    return {
+        **counts,
+        "active": active,
+        "queued": queued,
+        "recent": recent_counts,
+        "users": sorted(users),
+        "images": images,
+    }
 
 
 @router.get("/{instance_id}", response_model=InstanceInfo)
