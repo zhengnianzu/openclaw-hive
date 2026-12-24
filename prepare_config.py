@@ -599,6 +599,25 @@ def _prepare_jiuwenswarm(ctx: "_PrepareContext") -> None:
     logging.info(f"Updated jw_config.yaml with models from {ctx.model_path}")
 
 
+def _normalize_home_paths(value, home: str, counter: List[int]):
+    """递归把配置里残留的 ``/home/ma-user/...`` 改写成沙箱 home 下的路径：如openclaw.json里面的路径
+    """
+    if isinstance(value, dict):
+        return {k: _normalize_home_paths(v, home, counter) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_home_paths(v, home, counter) for v in value]
+    if isinstance(value, str) and value.startswith("/home/ma-user"):
+        rest = value[len("/home/ma-user"):]
+        # 只认 /home/ma-user 本身或 /home/ma-user/<rel>，避免误伤同前缀的其他目录。
+        if rest and not rest.startswith("/"):
+            return value
+        parts = PurePosixPath(rest.lstrip("/")).parts if rest else ()
+        new_path = str(PureWindowsPath(home).joinpath(*parts)) if parts else str(PureWindowsPath(home))
+        counter[0] += 1
+        return new_path
+    return value
+
+
 def _prepare_openclaw(ctx: "_PrepareContext") -> None:
     """openclaw.json：注入 provider 与 agent，兼容 10.6（entries）与 6.6（list）两代 schema。"""
     data = json.loads(Path(ctx.local_path).read_text(encoding="utf-8"))
@@ -723,6 +742,15 @@ def _prepare_openclaw(ctx: "_PrepareContext") -> None:
             if name and not e.get("agentDir"):
                 e["agentDir"] = str(path_cls(home, ".openclaw", "agents", name))
 
+    # Windows 沙箱: 模板里残留的 /home/ma-user/... 统一归一到沙箱 home。
+    if ctx.sandbox_type == "windows":
+        normalized = [0]
+        data = _normalize_home_paths(data, home, normalized)
+        if normalized[0]:
+            logging.info(
+                f"Normalized {normalized[0]} Linux home path(s) -> {home} "
+                f"(plugins.load.paths / template agent entries)"
+            )
     _write_json(ctx.local_path, data)
 
 

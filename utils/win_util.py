@@ -147,7 +147,12 @@ _WINDOWS_AUX_DIRS_BY_IMAGE: dict[str, list[tuple[str, str]]] = {
         ("/root/zengxiang/镜像制作归档/基础材料/default_skills/serper", ".openclaw/skills/serper"),
         ("/root/zengxiang/镜像制作归档/基础材料/xiaoyi-device-env", "xiaoyi-device-env"),
         ("/root/zengxiang/镜像制作归档/基础材料/claude_code_image_reading_tool", "claude_code_image_reading_tool"),
-    ]
+    ],
+    # 从 6.6 基镜像升级 openclaw 到 2026.10.6 的镜像: 同样缺 serper 技能与 xiaoyi 设备侧环境
+    "swr.cn-east-4.myhuaweicloud.com/rl_team/openclaw:windows-26.10.6": [
+        ("/root/zengxiang/镜像制作归档/基础材料/default_skills/serper", ".openclaw/skills/serper"),
+        ("/root/zengxiang/镜像制作归档/基础材料/xiaoyi-device-env", "xiaoyi-device-env"),
+    ],
 }
 
 # 镜像内 TaiChu 原生图片工具；Windows tool entry must be an EXE

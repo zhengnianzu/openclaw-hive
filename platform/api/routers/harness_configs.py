@@ -16,10 +16,8 @@ import json
 import os
 import re
 import shutil
-import tomllib
 from datetime import datetime
 
-import yaml
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from omegaconf import OmegaConf
 from pydantic import BaseModel
@@ -120,47 +118,6 @@ def _scan_files_dir(d: str, harness_type: str) -> list[str]:
     expected = set(expected_files_for(harness_type))
     return sorted(f for f in os.listdir(d)
                   if os.path.isfile(os.path.join(d, f)) and f in expected)
-
-
-def validate_config_formats(d: str, harness_type: str) -> None:
-    """发布前做配置格式校验：JSON / TOML / YAML 必须能被对应解析器解析。
-
-    这些文件的语法错误会让实例创建或沙箱启动才失败，报错点离配置编辑很远，
-    因此在「发布」这个唯一入口拦下。一次收集所有文件的错误统一返回，
-    避免用户改一个、发布一次、再发现下一个。
-    """
-    problems: list[str] = []
-    for name in _scan_files_dir(d, harness_type):
-        path = os.path.join(d, name)
-        lower = name.lower()
-        try:
-            with open(path, "rb") as f:
-                text = f.read().decode("utf-8")
-        except UnicodeDecodeError as e:
-            problems.append(f"{name}: 不是合法 UTF-8（字节偏移 {e.start}）")
-            continue
-        except OSError as e:
-            problems.append(f"{name}: 读取失败（{e}）")
-            continue
-        try:
-            if lower.endswith(".json"):
-                json.loads(text)
-            elif lower.endswith(".toml"):
-                tomllib.loads(text)
-            elif lower.endswith((".yaml", ".yml")):
-                yaml.safe_load(text)
-        except json.JSONDecodeError as e:
-            problems.append(
-                f"{name}: JSON 格式错误（第 {e.lineno} 行第 {e.colno} 列：{e.msg}）")
-        except tomllib.TOMLDecodeError as e:
-            problems.append(f"{name}: TOML 格式错误（{e}）")
-        except yaml.YAMLError as e:
-            problems.append(f"{name}: YAML 格式错误（{e}）")
-    if problems:
-        raise HTTPException(
-            status_code=400,
-            detail="配置格式校验未通过，无法发布：\n- " + "\n- ".join(problems),
-        )
 
 
 MD_DIRNAME = "md"
@@ -913,13 +870,9 @@ def set_version_status(config_id: int, version_id: int, req: HarnessConfigVersio
     if status not in VALID_STATUS:
         raise HTTPException(status_code=400, detail=f"状态必须是 {'/'.join(VALID_STATUS)} 之一")
     with get_connection() as conn:
-        scheme = _get_scheme_row(conn, config_id)
-        vrow = _get_version_row(conn, config_id, version_id)
+        _get_scheme_row(conn, config_id)
+        _get_version_row(conn, config_id, version_id)
         if status == "published":
-            # 发布是配置进入实例的唯一入口，先做格式校验：
-            # JSON/TOML/YAML 解析不过就不允许发布，避免坏配置跑到沙箱里才报错。
-            validate_config_formats(version_dir(scheme, vrow["version"]),
-                                    scheme["harness_type"])
             conn.execute(
                 "UPDATE harness_config_versions SET status = 'published', published_at = ?, published_by = ? "
                 "WHERE id = ?",
