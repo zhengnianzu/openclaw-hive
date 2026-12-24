@@ -175,3 +175,95 @@ class StatsResponse(BaseModel):
     # 模型请求打到哪台代理（按角色拆：主Agent / 用户模拟 / Evaluator）
     proxy_usage: list[ProxyUsageItem] = []
     trend: Trend = Trend()
+
+
+# ---------------------------------------------------------------------------
+# 任务统计（GET /api/stats/tasks）
+# 口径与年度报告一致：成功 = status='任务成功'；有效口径额外剔除「快速失败」。
+# ---------------------------------------------------------------------------
+
+class TaskDailyStat(BaseModel):
+    date: str
+    tasks: int = 0
+    ok: int = 0
+    ok_rate: Optional[float] = None      # 全量成功率（%）
+    eff_rate: Optional[float] = None     # 有效口径成功率（%），剔除快速失败
+    env: int = 0                         # 执行前失败（沙箱/网关/下载/配置）
+    zerotool: int = 0                    # 零工具调用失败
+    fastfail: int = 0                    # env + zerotool
+    graded: int = 0                      # 已分级轨迹（L0~L3）
+    high: int = 0                        # L2+L3 高质量轨迹
+    l3: int = 0                          # L3 完全完成
+
+
+class TaskStatsSummary(BaseModel):
+    tasks: int = 0
+    ok: int = 0
+    ok_rate: Optional[float] = None
+    eff_rate: Optional[float] = None
+    env: int = 0
+    zerotool: int = 0
+    fastfail: int = 0
+    fastfail_pct: Optional[float] = None
+    graded: int = 0
+    high: int = 0
+    l3: int = 0
+    active_owners: int = 0               # 有任务执行的负责人数
+    prev_ok_rate: Optional[float] = None # 单日视图：前一天的全程成功率
+    ok_rate_delta: Optional[float] = None # 单日视图：较昨日（百分点）
+
+
+class TaskHourlyStat(BaseModel):
+    """单日视图的小时桶。"""
+    hour: int = 0                        # 0-23
+    label: str = ""                      # "00:00"
+    tasks: int = 0
+    ok: int = 0
+    ok_rate: Optional[float] = None
+    eff_rate: Optional[float] = None
+    env: int = 0
+    zerotool: int = 0
+    fastfail: int = 0
+    graded: int = 0
+    high: int = 0
+    l3: int = 0
+
+
+class TaskFailureStat(BaseModel):
+    """失败原因分布（按错误码聚合）。"""
+    code: str = ""
+    desc: str = ""
+    count: int = 0
+    pct: Optional[float] = None          # 占失败任务的百分比
+
+
+class TaskOwnerStat(BaseModel):
+    """负责人维度聚合（负责人任务统计 / 贡献排行）。"""
+    owner: str = ""
+    tasks: int = 0
+    ok: int = 0
+    ok_rate: Optional[float] = None
+    high: int = 0
+    l3: int = 0
+
+
+class TaskStatsOptions(BaseModel):
+    """筛选下拉选项。"""
+    owners: list[str] = []
+    harnesses: list[str] = []
+    models: list[str] = []
+
+
+class TaskStatsResponse(BaseModel):
+    start: str
+    end: str
+    generated_at: str
+    min_instance_tasks: int = 10
+    granularity: str = "day"             # day | hour
+    daily: list[TaskDailyStat] = []
+    hourly: list[TaskHourlyStat] = []
+    failures: list[TaskFailureStat] = []
+    owners: list[TaskOwnerStat] = []
+    summary: TaskStatsSummary = TaskStatsSummary()
+
+

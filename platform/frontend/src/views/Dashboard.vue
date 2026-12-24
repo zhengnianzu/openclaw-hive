@@ -110,7 +110,7 @@
                 <span class="resource-total">{{ fmtNum(recentQueued) }}</span>
                 <span class="resource-unit">运行 / 排队</span>
               </div>
-              <div class="resource-sub">最近 {{ recentTasks.length }} 条任务</div>
+              <div class="resource-sub">最近 {{ recentTotal }} 条任务</div>
               <el-progress
                 :percentage="activePercent" :show-text="false" :stroke-width="10"
                 :color="percentColor(activePercent)" />
@@ -120,7 +120,7 @@
               </div>
             </div>
             <div class="legend">
-              <div class="legend-row"><i class="dot" style="background:#94a3b8"></i>全部<b>{{ fmtNum(instances.length) }}</b></div>
+              <div class="legend-row"><i class="dot" style="background:#94a3b8"></i>全部<b>{{ fmtNum(total) }}</b></div>
               <div class="legend-row"><i class="dot" style="background:#059669"></i>已完成<b>{{ fmtNum(doneCount) }}</b></div>
               <div class="legend-row"><i class="dot" style="background:#ef4444"></i>失败<b>{{ fmtNum(failedCount) }}</b></div>
             </div>
@@ -343,11 +343,11 @@
       </el-table>
     </div>
 
-    <div class="pagination-bar" v-if="filteredInstances.length > 0">
+    <div class="pagination-bar" v-if="total > 0">
       <el-pagination
         v-model:current-page="currentPage"
         v-model:page-size="pageSize"
-        :total="filteredInstances.length"
+        :total="total"
         :page-sizes="[10, 20, 50]"
         layout="total, sizes, prev, pager, next, jumper"
         background />
@@ -368,7 +368,13 @@ import { SANDBOX_TYPES, sandboxTypeMeta } from '../utils/sandboxTypes'
 const authStore = useAuthStore()
 const harnessStore = useHarnessStore()
 const instances = ref([])
+const total = ref(0)
 const loading = ref(false)
+// 首页汇总面板数据（资源占用 / 状态计数 / 下拉选项），来自 /instances/summary
+const summary = ref({
+  total: 0, done: 0, failed: 0, running: 0, preparing: 0, queued_count: 0,
+  active: [], queued: [], recent: {}, users: [], images: {},
+})
 const timeEstimates = ref({})
 const prepareProgress = ref({})
 const seqSearch = ref('')
@@ -446,26 +452,27 @@ function doneMergedTip(row) {
 // 期间已占住队列槽位，仍全额计入）；「排队中」单列，不计入已用。
 // 每个实例的沙箱数不是配置并发，而是此刻实际活着的数量（见 effectivePods）。
 const resourcePools = ref({ total_cpu: 0, total_memory_gb: 0, max_sandboxes: 0, pools: [] })
-const activeInstances = computed(() => instances.value.filter(i => ['running', 'preparing'].includes(i.status)))
-const queuedInstances = computed(() => instances.value.filter(i => i.status === 'queued'))
-const doneCount = computed(() => instances.value.filter(i => ['completed', 'finished'].includes(i.status)).length)
+const activeInstances = computed(() => summary.value.active || [])
+const queuedInstances = computed(() => summary.value.queued || [])
+const doneCount = computed(() => summary.value.done || 0)
 
 // ===== 任务统计（进度条口径：最近 200 条）=====
 // instances 由后端按 created_at DESC 返回，所以「最近」= 列表前 200 条。
 // 用固定样本而不是全量：全量被大量历史终态任务稀释，进度条永远贴着 100%，
 // 看不出当下的运行/排队状况。
 const RECENT_TASK_WINDOW = 200
-const recentTasks = computed(() => instances.value.slice(0, RECENT_TASK_WINDOW))
-const recentRunning = computed(() => recentTasks.value.filter(i => i.status === 'running').length)
-const recentQueued = computed(() => recentTasks.value.filter(i => i.status === 'queued').length)
+const recentTotal = computed(() =>
+  Object.values(summary.value.recent || {}).reduce((a, b) => a + (b || 0), 0))
+const recentRunning = computed(() => (summary.value.recent || {}).running || 0)
+const recentQueued = computed(() => (summary.value.recent || {}).queued || 0)
 const recentDone = computed(() =>
-  recentTasks.value.filter(i => ['completed', 'finished'].includes(i.status)).length)
+  ((summary.value.recent || {}).completed || 0) + ((summary.value.recent || {}).finished || 0))
 
 // 进度条 = 运行 + 排队 占样本的比例，和「运行 xx / 排队 xx」是同一个分母，
 // 避免出现「写了 40% 但分子对不上」的困惑。
 const recentActive = computed(() => recentRunning.value + recentQueued.value)
 const activePercent = computed(() => {
-  const n = recentTasks.value.length
+  const n = recentTotal.value
   if (!n) return 0
   return Math.min(100, (recentActive.value / n) * 100)
 })
@@ -484,7 +491,7 @@ function effectivePods(i) {
 
 // 「运行中沙箱」= 活跃实例（运行中 + 准备中）此刻存活沙箱之和
 const totalRunningPods = computed(() => activeInstances.value.reduce((sum, inst) => sum + effectivePods(inst), 0))
-const failedCount = computed(() => instances.value.filter(i => i.status === 'failed').length)
+const failedCount = computed(() => summary.value.failed || 0)
 
 // 每个实例占用 = 当前存活沙箱数 × 单沙箱资源
 function sumResources(list, field) {
@@ -537,20 +544,13 @@ function fmtGi(v) {
   return fmtNum(v) + ' GiB'
 }
 
-const userOptions = computed(() => {
-  const set = new Set()
-  instances.value.forEach(i => { if (i.created_by) set.add(i.created_by) })
-  return Array.from(set).sort()
-})
+const userOptions = computed(() => summary.value.users || [])
 
 // 镜像下拉：只列当前实例实际用到的镜像，按名称排序。
 // 筛选值用 image_address（同一短名理论上唯一，但地址才是实例里存的原值）。
 const imageOptions = computed(() => {
-  const map = new Map()
-  instances.value.forEach(i => {
-    if (i.image_address) map.set(i.image_address, i.image_name || i.image_address)
-  })
-  return Array.from(map, ([value, label]) => ({ value, label }))
+  return Object.entries(summary.value.images || {})
+    .map(([value, label]) => ({ value, label: label || value }))
     .sort((a, b) => a.label.localeCompare(b.label))
 })
 
@@ -565,68 +565,38 @@ function onQueueFilterInput(val) {
   queueSearch.value = val || ''
 }
 
-const filteredInstances = computed(() => {
-  let list = instances.value
-  // 序号筛选：放在最前面，命中集通常只有一条，后面的筛选几乎不用再过数据。
-  // 按「整号精确匹配」而不是子串 —— 子串会让搜 279 同时出 2794/1279，
-  // 而序号的使用场景就是「我要看第 2794 条」。支持逗号/空格分隔多个号。
-  if (seqSearch.value.trim()) {
-    const wanted = new Set(
-      seqSearch.value.split(/[\s,，]+/).map(s => Number(s)).filter(n => Number.isInteger(n) && n > 0)
-    )
-    // 全是非数字（比如只敲了个空格或字母）时不筛选，避免「输入没反应却清空列表」
-    if (wanted.size) list = list.filter(i => wanted.has(Number(i.seq)))
-  }
-  if (statusFilter.value) list = list.filter(i => i.status === statusFilter.value)
-  if (queueFilter.value) {
-    list = queueFilter.value === '__none__'
-      ? list.filter(i => !i.queue_id)
-      : list.filter(i => i.queue_id === queueFilter.value)
-  }
-  if (harnessFilter.value) list = list.filter(i => (i.harness_type || 'openclaw') === harnessFilter.value)
-  if (imageFilter.value) list = list.filter(i => i.image_address === imageFilter.value)
-  // 镜像系统复用 sandbox_type（沙箱配置里的 OS）——实测与镜像自身的 os 标签
-  // 在全部 2191 个实例上完全一致，且它已经在接口里了，不必再按镜像查一次。
-  if (imageOsFilter.value) list = list.filter(i => (i.sandbox_type || 'linux') === imageOsFilter.value)
-  if (userFilter.value) list = list.filter(i => i.created_by === userFilter.value)
+// 筛选/排序/分页已改为服务端处理，instances 就是当前页数据
+const pagedInstances = computed(() => instances.value)
+
+function buildListParams() {
+  const params = { page: currentPage.value, page_size: pageSize.value }
+  if (statusFilter.value) params.status = statusFilter.value
+  if (queueFilter.value) params.queue = queueFilter.value
+  if (harnessFilter.value) params.harness = harnessFilter.value
+  if (imageFilter.value) params.image = imageFilter.value
+  if (imageOsFilter.value) params.imageos = imageOsFilter.value
+  if (userFilter.value) params.user = userFilter.value
   if (dateRange.value && dateRange.value.length === 2) {
-    const [start, end] = dateRange.value
-    list = list.filter(i => {
-      const d = (i.created_at || '').slice(0, 10)
-      return d && d >= start && d <= end
-    })
+    params.date_from = dateRange.value[0]
+    params.date_to = dateRange.value[1]
   }
-  if (nameSearch.value) {
-    const keyword = nameSearch.value.toLowerCase()
-    list = list.filter(i => i.name.toLowerCase().includes(keyword))
-  }
-  // 排序：按创建时间倒序，最新建立的任务排在最前。
-  // 注：这只是「列表显示顺序」。队列内的**执行**顺序另由 queue_position 升序决定，
-  // 因此同一队列在列表里会呈现为 queue_position 递减（最新创建的在最上面）。
-  return [...list].sort((a, b) => {
-    const ta = a.created_at || ''
-    const tb = b.created_at || ''
-    if (ta === tb) return 0
-    return ta < tb ? 1 : -1
-  })
-})
+  if (nameSearch.value) params.q = nameSearch.value
+  if (seqSearch.value.trim()) params.seq = seqSearch.value.trim()
+  return params
+}
 
-const pagedInstances = computed(() => {
-  const start = (currentPage.value - 1) * pageSize.value
-  return filteredInstances.value.slice(start, start + pageSize.value)
-})
-
-// 筛选/每页条数变化时回到第一页；当前页因数据减少而越界时也回退，避免停在空白页
+// 筛选/每页条数变化时回到第一页并重新拉取
 watch([statusFilter, queueFilter, harnessFilter, imageFilter, imageOsFilter,
        userFilter, dateRange, nameSearch, seqSearch, pageSize], () => {
   if (restoring) return
   currentPage.value = 1
   syncQuery()
+  loadInstances()
 })
-watch([currentPage, pageSize], () => { syncQuery() })
-watch(filteredInstances, (list) => {
-  const maxPage = Math.max(1, Math.ceil(list.length / pageSize.value))
-  if (currentPage.value > maxPage) currentPage.value = maxPage
+watch([currentPage, pageSize], () => {
+  if (restoring) return
+  syncQuery()
+  loadInstances()
 })
 
 // 筛选状态写进 URL query，详情页返回时 query 还在即可恢复筛选态
@@ -665,10 +635,22 @@ function restoreFromQuery() {
 }
 
 async function loadInstances() {
-  const isFirstLoad = instances.value.length === 0
+  const isFirstLoad = total.value === 0
   if (isFirstLoad) loading.value = true
   try {
-    instances.value = await api.get('/instances')
+    const [res, sum] = await Promise.all([
+      api.get('/instances', { params: buildListParams() }),
+      api.get('/instances/summary', { silent: true }).catch(() => null),
+    ])
+    instances.value = res.items || []
+    total.value = res.total || 0
+    if (sum) summary.value = sum
+    // 当前页因数据减少而越界时回退，避免停在空白页
+    const maxPage = Math.max(1, Math.ceil(total.value / pageSize.value))
+    if (currentPage.value > maxPage) {
+      currentPage.value = maxPage
+      return
+    }
     await loadOverviews()
   } finally { if (isFirstLoad) loading.value = false }
 }
@@ -744,7 +726,7 @@ function statusText(s) {
 // 只按 position 排的话，插队任务会被算成名次靠后，与它「下一个就被放行」的实际
 // 行为相反 —— 用户插完队看到名次反而变大，会以为没生效。
 function queuePositionLabel(row) {
-  const waiting = instances.value
+  const waiting = (summary.value.queued || [])
     .filter(i => i.queue_id === row.queue_id && i.status === 'queued')
     .sort((a, b) =>
       ((b.queue_priority || 0) - (a.queue_priority || 0))

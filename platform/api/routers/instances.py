@@ -774,11 +774,13 @@ def _with_harness_type(d: dict) -> dict:
 
 # snapshot 是定值字符串，同一实例每次轮询都一样，按 hash 缓存解析结果，
 # 避免 10s 一次的 /instances 反复走 OmegaConf。
-# 单沙箱资源解析缓存。键是 (id, snapshot hash, create_params hash)，快照内容不变
-# 则永远命中。用 LRU 而不是「满了就整体 clear()」：实例总数约 1.1k、上限 2000，
-# 全清一次会让整表 1.1k 份 YAML 同时重新解析（实测约 8s），首页随之卡死。
+# 单沙箱资源解析缓存。键是 (id, snapshot hash, create_params hash)：快照/参数里含
+# 实例名、API key 等逐实例字段，跨实例共享不了，所以仍按实例缓存；但上限必须显著
+# 大于实例数 —— 之前 4000 < 实例数 4002，每轮请求把上一轮插进去的全挤掉，形成
+# 100% miss 的 LRU 抖动（实测 /instances 6s、热态 29s）。用 LRU 而不是整体 clear()，
+# 避免整表同时重解析。
 _RES_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
-_RES_CACHE_MAX = 4000
+_RES_CACHE_MAX = 20000
 
 
 def _res_digest(text: str) -> str:
@@ -805,8 +807,11 @@ def _res_shard_dir() -> str:
     return os.path.dirname(settings.DB_PATH)
 
 
+_RES_SHARD_PREFIX = ".res_cache.v2."
+
+
 def _res_shard_path(pid: int) -> str:
-    return os.path.join(_res_shard_dir(), f".res_cache.{pid}.json")
+    return os.path.join(_res_shard_dir(), f"{_RES_SHARD_PREFIX}{pid}.json")
 
 
 def _save_res_shard(force: bool = False) -> None:
@@ -816,6 +821,10 @@ def _save_res_shard(force: bool = False) -> None:
     """
     now = time.time()
     new_items = len(_RES_CACHE) - _RES_SHARD_SAVED_COUNT[0]
+    # 任何情况下两次落盘至少隔 2s：冷缓存一次性补 4000 条时每条 miss 都会进这里，
+    # 没有这道闸会把整个缓存反复 dump 上百遍（实测冷启动被拖到 29s）。
+    if now - _RES_SHARD_LAST_SAVE[0] < 2:
+        return
     if not force and new_items < _RES_SHARD_SAVE_MIN_NEW \
             and now - _RES_SHARD_LAST_SAVE[0] < _RES_SHARD_SAVE_INTERVAL:
         return
@@ -824,19 +833,64 @@ def _save_res_shard(force: bool = False) -> None:
     try:
         payload = {
             f"{k[0]}|{k[1]}|{k[2]}": v
-            for k, v in list(_RES_CACHE.items())[-_SHARED_CACHE_ENTRY_CAP:]
+            for k, v in list(_RES_CACHE.items())[-_RES_SHARD_ENTRY_CAP:]
         }
         path = _res_shard_path(os.getpid())
         tmp = f"{path}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
         os.replace(tmp, path)
+        _prune_res_shards()
     except Exception:
         pass
 
 
+_RES_SHARD_KEEP = 16
+
+
+def _prune_res_shards() -> None:
+    """只保留最新的 _RES_SHARD_KEEP 个分片（不含自己），避免每次重启多一份累积。"""
+    try:
+        d = _res_shard_dir()
+        me = os.getpid()
+        others = []
+        for name in os.listdir(d):
+            if not (name.startswith(_RES_SHARD_PREFIX) and name.endswith(".json")):
+                continue
+            try:
+                pid = int(name[len(_RES_SHARD_PREFIX):-len(".json")])
+            except ValueError:
+                continue
+            if pid == me:
+                continue
+            try:
+                others.append((os.stat(os.path.join(d, name)).st_mtime, name))
+            except OSError:
+                continue
+        others.sort(reverse=True)
+        for _, name in others[_RES_SHARD_KEEP:]:
+            try:
+                os.remove(os.path.join(d, name))
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+_RES_SHARD_MAX_FILES = 8
+# 单份分片最多带多少条：500 时 4000 个实例要拼 8 个分片才能覆盖，
+# 每次冷启动都要读多份；放大到 5000 后一份分片就能带全（约 0.6MB）。
+_RES_SHARD_ENTRY_CAP = 5000
+# 已读过分片的 (mtime, size)：同一次冷启动里反复 miss 时不再重复读同一份文件。
+_RES_SHARD_LOADED: dict = {}
+
+
 def _load_res_shards() -> None:
-    """把其它 worker 的分片灌进本进程缓存。按 2s 节流，命中路径开销可忽略。"""
+    """把其它 worker 最近的分片灌进本进程缓存。按 2s 节流，命中路径开销可忽略。
+
+    只读 mtime 最新的 _RES_SHARD_MAX_FILES 个分片：历史上每重启一次 worker 就多
+    一个分片（曾累积到 466 个、约 60MB），全读一遍要几十秒，把 /instances 拖死。
+    """
     now = time.time()
     if now - _RES_SHARD_LAST_CHECK[0] < 2:
         return
@@ -844,20 +898,35 @@ def _load_res_shards() -> None:
     try:
         d = _res_shard_dir()
         me = os.getpid()
+        candidates = []
         for name in os.listdir(d):
-            if not (name.startswith(".res_cache.") and name.endswith(".json")):
+            if not (name.startswith(_RES_SHARD_PREFIX) and name.endswith(".json")):
                 continue
             try:
-                pid = int(name[len(".res_cache."):-len(".json")])
+                pid = int(name[len(_RES_SHARD_PREFIX):-len(".json")])
             except ValueError:
                 continue
             if pid == me:
                 continue
             try:
+                st = os.stat(os.path.join(d, name))
+            except OSError:
+                continue
+            sig = (st.st_mtime, st.st_size)
+            if _RES_SHARD_LOADED.get(name) == sig:
+                continue
+            try:
+                candidates.append((st.st_mtime, name, sig))
+            except Exception:
+                continue
+        candidates.sort(reverse=True)
+        for _, name, sig in candidates[:_RES_SHARD_MAX_FILES]:
+            try:
                 with open(os.path.join(d, name), "r", encoding="utf-8") as f:
                     payload = json.load(f)
             except Exception:
                 continue
+            _RES_SHARD_LOADED[name] = sig
             for key, val in (payload or {}).items():
                 parts = key.split("|")
                 if len(parts) != 3:
@@ -1032,15 +1101,92 @@ def _describe_error(e: Exception) -> str:
     return (text or e.__class__.__name__).strip()[:500]
 
 
-@router.get("", response_model=list[InstanceInfo])
-def list_instances(user: dict = Depends(get_current_user)):
-    with get_connection() as conn:
-        rows = conn.execute("SELECT * FROM task_instances ORDER BY created_at DESC").fetchall()
-        ids = [r["id"] for r in rows]
-        # 一次聚合出全部实例的成功轨迹数，避免每个实例单独 COUNT（单次 5ms × 1882 个 = 9s）
-        done_counts = _task_done_counts(ids, conn)
-        # DONE：本地日志口径。字典里没有 = 还没扫过 → 回退 OBS 口径
-        local_done = _done_counts(ids, conn)
+def _row_harness_type(d: dict) -> str:
+    try:
+        return (json.loads(d.get("create_params") or "{}").get("harness_type") or "openclaw")
+    except Exception:
+        return "openclaw"
+
+
+def _row_image_address(d: dict) -> str:
+    try:
+        return json.loads(d.get("create_params") or "{}").get("image_name") or ""
+    except Exception:
+        return ""
+
+
+def _filter_instance_rows(
+    rows: list,
+    *,
+    status: Optional[str] = None,
+    queue: Optional[str] = None,
+    harness: Optional[str] = None,
+    image: Optional[str] = None,
+    imageos: Optional[str] = None,
+    user: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    q: Optional[str] = None,
+    seq: Optional[str] = None,
+) -> list:
+    """首页列表的筛选口径，与原先前端 filteredInstances 保持一致。"""
+    out = rows
+    if seq and seq.strip():
+        wanted = set()
+        for part in seq.replace("，", ",").replace(",", " ").split():
+            try:
+                n = int(part)
+            except ValueError:
+                continue
+            if n > 0:
+                wanted.add(n)
+        if wanted:
+            out = [r for r in out if r.get("seq") in wanted]
+    if status:
+        out = [r for r in out if r.get("status") == status]
+    if queue:
+        if queue == "__none__":
+            out = [r for r in out if not r.get("queue_id")]
+        else:
+            out = [r for r in out if r.get("queue_id") == queue]
+    if harness:
+        out = [r for r in out if _row_harness_type(r) == harness]
+    if image:
+        out = [r for r in out if _row_image_address(r) == image]
+    if imageos:
+        def _os(r):
+            try:
+                return _sandbox_resources(r).get("sandbox_type") or "linux"
+            except Exception:
+                return "linux"
+        out = [r for r in out if _os(r) == imageos]
+    if user:
+        out = [r for r in out if r.get("created_by") == user]
+    if date_from or date_to:
+        def _ok(r):
+            d = (r.get("created_at") or "")[:10]
+            if not d:
+                return False
+            if date_from and d < date_from:
+                return False
+            if date_to and d > date_to:
+                return False
+            return True
+        out = [r for r in out if _ok(r)]
+    if q:
+        kw = q.lower()
+        out = [r for r in out if kw in (r.get("name") or "").lower()]
+    return out
+
+
+def _enrich_instance_rows(rows: list, conn) -> list:
+    if not rows:
+        return []
+    ids = [r["id"] for r in rows]
+    # 一次聚合出这些实例的成功轨迹数，避免每个实例单独 COUNT
+    done_counts = _task_done_counts(ids, conn)
+    # DONE：本地日志口径。字典里没有 = 还没扫过 → 回退 OBS 口径
+    local_done = _done_counts(ids, conn)
     out = []
     for r in rows:
         inst = _sync_instance_status(dict(r))
@@ -1048,6 +1194,109 @@ def list_instances(user: dict = Depends(get_current_user)):
         inst["done_tasks"] = local_done.get(inst["id"], inst["done_trajs"])
         out.append(InstanceInfo(**_with_resources(_with_harness_type(inst))))
     return out
+
+
+@router.get("", response_model=None)
+def list_instances(
+    page: Optional[int] = None,
+    page_size: int = 20,
+    status: Optional[str] = None,
+    queue: Optional[str] = None,
+    harness: Optional[str] = None,
+    image: Optional[str] = None,
+    imageos: Optional[str] = None,
+    user: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    q: Optional[str] = None,
+    seq: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    if page is not None and page < 1:
+        page = 1
+    page_size = max(1, min(200, int(page_size or 20)))
+    with get_connection() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM task_instances ORDER BY created_at DESC").fetchall()]
+        if page is None:
+            # 兼容旧调用方（Queues.vue 等）：不传 page 仍返回全量 list
+            return _enrich_instance_rows(rows, conn)
+        filtered = _filter_instance_rows(
+            rows, status=status, queue=queue, harness=harness, image=image,
+            imageos=imageos, user=user, date_from=date_from, date_to=date_to,
+            q=q, seq=seq)
+        total = len(filtered)
+        start = (page - 1) * page_size
+        page_rows = filtered[start:start + page_size]
+        items = _enrich_instance_rows(page_rows, conn)
+    return {"items": items, "total": total}
+
+
+@router.get("/summary")
+def get_instances_summary(current_user: dict = Depends(get_current_user)):
+    """首页汇总面板（资源占用 / 状态计数 / 下拉选项）的轻量接口。
+
+    首页列表已改为服务端分页，面板不能再靠全量列表在前端算，这里一次给出所需最小字段。
+    """
+    with get_connection() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM task_instances ORDER BY created_at DESC").fetchall()]
+
+    counts = {"total": len(rows), "done": 0, "failed": 0, "running": 0,
+              "preparing": 0, "queued_count": 0}
+    active = []
+    queued = []
+    users = set()
+    images = {}
+    res_fields = ("cpu_request", "cpu_limit", "memory_request", "memory_limit")
+    task_fields = ("status", "concurrent_num", "total_tasks", "completed_tasks", "failed_tasks")
+
+    for r in rows:
+        st = r.get("status")
+        if st in ("completed", "finished"):
+            counts["done"] += 1
+        elif st == "failed":
+            counts["failed"] += 1
+        elif st == "running":
+            counts["running"] += 1
+        elif st == "preparing":
+            counts["preparing"] += 1
+        elif st == "queued":
+            counts["queued_count"] += 1
+        if r.get("created_by"):
+            users.add(r["created_by"])
+        addr = _row_image_address(r)
+        if addr and addr not in images:
+            try:
+                params = json.loads(r.get("create_params") or "{}")
+            except Exception:
+                params = {}
+            images[addr] = params.get("image_name") or addr
+
+        if st in ("running", "preparing", "queued"):
+            res = _sandbox_resources(r)
+            item = {k: r.get(k) for k in task_fields}
+            item.update({k: res.get(k, 0) for k in res_fields})
+            if st == "queued":
+                item.update({k: r.get(k) for k in
+                             ("id", "queue_id", "queue_position", "queue_priority")})
+                queued.append(item)
+            else:
+                active.append(item)
+
+    recent_counts = {}
+    for r in rows[:200]:
+        st = r.get("status") or ""
+        recent_counts[st] = recent_counts.get(st, 0) + 1
+
+    return {
+        **counts,
+        "active": active,
+        "queued": queued,
+        "recent": recent_counts,
+        "users": sorted(users),
+        "images": images,
+    }
 
 
 @router.get("/{instance_id}", response_model=InstanceInfo)

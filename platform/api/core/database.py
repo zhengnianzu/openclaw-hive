@@ -335,6 +335,12 @@ OTHER_INDEXES = (
     ("idx_task_records_finished",
      "CREATE INDEX IF NOT EXISTS idx_task_records_finished "
      "ON task_records(instance_id, finished_at) WHERE finished_at IS NOT NULL"),
+    # 资源看板「任务统计」标签页：WHERE finished_at >= ? AND finished_at < ?
+    # GROUP BY substr(finished_at,1,10)。上面那个索引前导列是 instance_id，
+    # 范围过滤用不上它（实测整棵部分索引扫描 ~0.5s/次）；本索引让范围直接 seek。
+    ("idx_task_records_fin_range",
+     "CREATE INDEX IF NOT EXISTS idx_task_records_fin_range "
+     "ON task_records(finished_at) WHERE finished_at IS NOT NULL"),
 )
 
 

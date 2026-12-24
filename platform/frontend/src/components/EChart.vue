@@ -7,14 +7,14 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts/core'
 import { BarChart, LineChart, PieChart } from 'echarts/charts'
 import {
-  GridComponent, LegendComponent, TooltipComponent,
+  GridComponent, LegendComponent, TooltipComponent, GraphicComponent,
 } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 
 // 按需注册，避免整包引入
 echarts.use([
   BarChart, LineChart, PieChart,
-  GridComponent, LegendComponent, TooltipComponent,
+  GridComponent, LegendComponent, TooltipComponent, GraphicComponent,
   CanvasRenderer,
 ])
 
