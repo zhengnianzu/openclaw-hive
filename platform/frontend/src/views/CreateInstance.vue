@@ -233,64 +233,6 @@
           </el-tabs>
         </el-tab-pane>
 
-        <el-tab-pane label="环境变量配置" name="tools">
-          <el-form-item label="使用说明">
-            <div style="font-size:12px;color:#999">
-              以下留空/关闭均表示不干预，沿用最终 config.yaml 里 env 的值；填写则覆盖同名变量（不存在则追加）
-            </div>
-          </el-form-item>
-
-          <el-form-item label="SERPER_API_URL">
-            <el-select v-model="form.serper_api_url" filterable allow-create default-first-option
-              placeholder="选择预设或输入自定义地址" clearable style="width:100%">
-              <el-option label="yibuapi（https://yibuapi.com/serper/）" value="https://yibuapi.com/serper/" />
-            </el-select>
-            <div style="font-size:12px;color:#999;margin-top:4px">留空沿用 harness/沙箱配置里的值；也可在下拉框里直接输入自定义地址</div>
-          </el-form-item>
-
-          <el-form-item label="SERPER_API_KEY">
-            <div style="display:flex;gap:8px;width:100%">
-              <el-input v-model="form.serper_api_key" placeholder="留空沿用 harness/沙箱配置里的值"
-                clearable show-password style="flex:1" />
-              <el-button :loading="validatingTool.serper" @click="validateTool('serper')">验证工具</el-button>
-            </div>
-            <ValidateModelResult :result="toolResults.serper" />
-          </el-form-item>
-
-          <el-form-item label="Image Reading">
-            <el-switch v-model="form.image_reading" active-text="开启" inactive-text="关闭" />
-            <div style="font-size:12px;color:#999;margin-top:4px">
-              开启后注入 IMAGE_READING=on，并需填写 VL 三件套；关闭时不干预（保留 harness 模板自己的 IMAGE_READING 值）
-            </div>
-          </el-form-item>
-
-          <el-form-item v-if="form.image_reading" label="VL_API_URL">
-            <el-input v-model="form.vl_api_url" placeholder="必填，如 http://x.x.x.x:8082/v1" clearable />
-          </el-form-item>
-          <el-form-item v-if="form.image_reading" label="VL_API_KEY">
-            <el-input v-model="form.vl_api_key" placeholder="必填" clearable show-password />
-          </el-form-item>
-          <el-form-item v-if="form.image_reading" label="VL_MODEL_ID">
-            <el-input v-model="form.vl_model_id" placeholder="必填，如 gemini-3.7-flash" clearable />
-          </el-form-item>
-          <el-form-item v-if="form.image_reading">
-            <el-button :loading="validatingTool.vl" @click="validateTool('vl')">验证工具</el-button>
-            <ValidateModelResult :result="toolResults.vl" />
-          </el-form-item>
-
-          <el-form-item label="自定义环境变量">
-            <div style="width:100%">
-              <div v-for="(ev, idx) in form.extra_envs" :key="idx" class="env-row" style="margin-bottom:6px">
-                <el-input v-model="ev.name" placeholder="变量名（KEY）" style="width:260px" spellcheck="false" />
-                <el-input v-model="ev.value" placeholder="值（VALUE）" style="flex:1" spellcheck="false" />
-                <el-button text type="danger" @click="form.extra_envs.splice(idx, 1)">删除</el-button>
-              </div>
-              <el-button size="small" @click="addExtraEnv">+ 添加环境变量</el-button>
-              <span style="font-size:12px;color:#999;margin-left:8px">同名覆盖 config.yaml 里的 env，不存在则追加</span>
-            </div>
-          </el-form-item>
-        </el-tab-pane>
-
         <el-tab-pane label="高级配置" name="advanced">
           <el-form-item label="起始索引">
             <el-input-number v-model="form.start_index" :min="0" />
@@ -321,7 +263,7 @@
               </el-option>
             </el-select>
             <div style="font-size:12px;color:#999;margin-top:4px">
-              决定沙箱的资源规格、超时、环境变量与镜像；选「默认」则不替换，用 harness 模板原样
+              决定沙箱的资源规格、超时与环境变量；选「默认」则不替换，用 harness 模板原样
             </div>
           </el-form-item>
           <el-form-item label="镜像名称">
@@ -339,9 +281,9 @@
             </el-select>
           </el-form-item>
 
-          <el-alert v-if="windowsImageWarning" type="warning" :closable="false" show-icon
-            title="Windows 沙箱不能搭配默认 Linux 镜像"
-            description="请选择系统类型为 Windows 的镜像，或取消 Windows 沙箱配置后再提交。"
+          <el-alert v-if="sandboxImageWarning" type="warning" :closable="false" show-icon
+            :title="`${sandboxTypeLabel(selectedSandbox?.sandbox_type)} 沙箱与所选镜像系统不匹配`"
+            description="请选择系统类型一致的镜像，或取消沙箱配置后再提交。"
             style="margin-bottom:18px" />
           <el-form-item label="Key 追加沙箱后缀">
             <el-switch v-model="form.suffix_api_keys" active-text="开启" inactive-text="关闭" />
@@ -652,39 +594,43 @@ const selectedSandbox = computed(() =>
   (sandboxList.value || []).find(s => s.id === form.value.sandbox_config_id)
 )
 
-const windowsImageWarning = computed(() => {
-  if (selectedSandbox.value?.sandbox_type !== 'windows') return ''
+// 沙箱与镜像 os 不匹配的提示（windows / harmony_pc_x86 / 其他 都覆盖）。
+// 仅在用户手动改回不匹配镜像或复制实例带回错配时显示；正常自动替换后不弹。
+const sandboxImageWarning = computed(() => {
+  const sbType = selectedSandbox.value?.sandbox_type
+  if (!sbType) return ''
+  const label = sandboxTypeLabel(sbType)
   const address = (form.value.image_name || '').trim()
-  if (!address) return 'Windows 沙箱必须显式选择 Windows 镜像，不能沿用默认 Linux 镜像'
+  if (!address) return `${label} 沙箱必须显式选择 ${label} 镜像，不能沿用其他系统的镜像`
   const image = (imageList.value || []).find(i => i.address === address)
-  if (!image || image.os !== 'windows') {
-    return '当前镜像不是已注册的 Windows 镜像，请重新选择后再提交'
+  if (!image || image.os !== sbType) {
+    return `当前镜像不是已注册的 ${label} 镜像，请重新选择后再提交`
   }
   return ''
 })
 
-// 选择 Windows 沙箱配置时自动换到 Windows 镜像，不能把默认 Linux 镜像带过去。
-// 用户在 Windows 下手动改回 Linux 镜像时不清空，保留警示并在提交时拦截。
+// 选择沙箱配置时自动把镜像切到对应 os，不能把上一系统的镜像带过去。
+// 适用于所有 os（windows / harmony_pc_x86 / 未来新增 os）。
+// 自动替换后不弹提示——用户无需再被告知；仅在用户手动改回不匹配镜像时
+// 由 sandboxImageWarning 在提交时拦截提示。
 watch(selectedSandbox, (sb, previous) => {
-  if (sb?.sandbox_type !== 'windows') return
+  const sbType = sb?.sandbox_type
+  if (!sbType) return
   const enabled = (imageList.value || []).filter(i => i.enabled !== false)
   const current = (form.value.image_name || '').trim()
   const currentImage = enabled.find(i => i.address === current)
-  if (currentImage?.os === 'windows') return
+  if (currentImage?.os === sbType) return
 
-  const previousWindows = (previous?.sandbox_type === 'windows')
-  const windows = enabled.filter(i => i.os === 'windows')
+  const previousSameOs = (previous?.sandbox_type === sbType)
+  const matching = enabled.filter(i => i.os === sbType)
   const ht = form.value.harness_type
-  const preferred = windows.find(i => (i.defaults || []).includes(ht))
-    || windows.find(i => (i.defaults || []).includes('common'))
-  // 已有 Windows 配置仅保留合法选择；从 Linux 切入 Windows 才自动替换。
-  if (windows.length && (!previousWindows || !current)) {
-    if (preferred || windows.length === 1) {
-      form.value.image_name = (preferred || windows[0]).address
+  const preferred = matching.find(i => (i.defaults || []).includes(ht))
+    || matching.find(i => (i.defaults || []).includes('common'))
+  // 已有同 os 配置仅保留合法选择；从其他 os 切入才自动替换。
+  if (matching.length && (!previousSameOs || !current)) {
+    if (preferred || matching.length === 1) {
+      form.value.image_name = (preferred || matching[0]).address
     }
-  }
-  if (!previousWindows) {
-    ElMessage.warning('已选择 Windows 沙箱：请确认使用 Windows 镜像，不能沿用默认 Linux 镜像')
   }
 })
 
@@ -813,10 +759,11 @@ async function validateTool(tool) {
 async function loadSandboxConfigs() {
   try {
     sandboxList.value = await api.get('/sandbox-configs', { params: { enabled_only: true } })
-    // 沙箱配置后加载：切到 Windows 时若仍保留默认 Linux 镜像，同步替换。
-    if (selectedSandbox.value?.sandbox_type === 'windows') {
+    // 沙箱配置后加载：若当前镜像 os 与所选沙箱不一致，清空让 watcher 重新挑。
+    const sbType = selectedSandbox.value?.sandbox_type
+    if (sbType) {
       const current = (imageList.value || []).find(i => i.address === (form.value.image_name || '').trim())
-      if (current?.os !== 'windows') form.value.image_name = ''
+      if (current && current.os !== sbType) form.value.image_name = ''
     }
     // 默认保持「不替换，用模板原样」：只有用户主动选过沙箱配置才保留其选择。
     // 不要自动预选 is_default 的那条——那会改变平台既有行为（模板里的沙箱段被整段覆盖）。
@@ -1027,8 +974,8 @@ async function handleCreate() {
     ElMessage.warning('请填写实例名称、任务标识和用户Config目录')
     return
   }
-  if (windowsImageWarning.value) {
-    ElMessage.warning(windowsImageWarning.value)
+  if (sandboxImageWarning.value) {
+    ElMessage.warning(sandboxImageWarning.value)
     return
   }
   // 镜像/代码仓必须是启用态：复制实例会把源实例的选择原样带回，可能指向已停用的

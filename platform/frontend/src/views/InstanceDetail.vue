@@ -1914,6 +1914,7 @@ const paramGroups = computed(() => {
         row('沙箱文件', cp.sandbox_file),
         row('Key 沙箱后缀', cp.suffix_api_keys ? '已开启' : '未开启', cp.suffix_api_keys ? 'success' : 'info'),
         row('启动本地代理', cp.proxy_enable ? '已开启' : '未开启', cp.proxy_enable ? 'success' : 'info'),
+        row('模型API轮询恢复', cp.api_wait_enabled !== false ? '已开启' : '未开启', cp.api_wait_enabled !== false ? 'success' : 'info'),
         row('资源池', inst.value.sandbox_namespace),
         row('单沙箱资源', inst.value.cpu_request
           ? `${inst.value.cpu_request}/${inst.value.cpu_limit} 核 · ${inst.value.memory_request}/${inst.value.memory_limit} GiB`

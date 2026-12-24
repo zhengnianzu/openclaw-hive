@@ -60,6 +60,34 @@ def _api_wait_env_override(enabled: bool) -> dict[str, str]:
     return {"name": "API_WAIT_ENABLED", "value": "true" if enabled else "false"}
 
 
+def _image_reading_env(req) -> list[dict[str, str]]:
+    """Image Reading 开关的环境变量注入。
+
+    默认关闭 = 不注入，沿用 harness 模板自己的 IMAGE_READING 值；
+    开启 = 注入 IMAGE_READING=on 并覆盖 VL 三件套，三者必填。
+    """
+    if not req.image_reading:
+        return []
+    vl_missing = [
+        label for label, v in (
+            ("VL_API_URL", req.vl_api_url),
+            ("VL_API_KEY", req.vl_api_key),
+            ("VL_MODEL_ID", req.vl_model_id),
+        ) if not (v or "").strip()
+    ]
+    if vl_missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"开启 image-reading 后 {'、'.join(vl_missing)} 为必填",
+        )
+    return [
+        {"name": "IMAGE_READING", "value": "on"},
+        {"name": "VL_API_URL", "value": req.vl_api_url.strip()},
+        {"name": "VL_API_KEY", "value": req.vl_api_key.strip()},
+        {"name": "VL_MODEL_ID", "value": req.vl_model_id.strip()},
+    ]
+
+
 def _apply_timeout_settings(base, max_ttl_second: int) -> tuple[int, int, int]:
     """按沙箱 max_ttl_second 逐级下扣，派生三层超时。
 
@@ -1441,24 +1469,8 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     if (req.serper_api_key or "").strip():
         tool_env.append(
             {"name": "SERPER_API_KEY", "value": req.serper_api_key.strip()})
-    if req.image_reading:
-        # 开启才强制 VL 三件套；关闭 = 完全不干预（保留 harness 模板的 IMAGE_READING 值）
-        vl_missing = [
-            label for label, v in (
-                ("VL_API_URL", req.vl_api_url),
-                ("VL_API_KEY", req.vl_api_key),
-                ("VL_MODEL_ID", req.vl_model_id),
-            ) if not (v or "").strip()
-        ]
-        if vl_missing:
-            raise HTTPException(
-                status_code=400,
-                detail=f"开启 image-reading 后 {'、'.join(vl_missing)} 为必填",
-            )
-        tool_env.append({"name": "IMAGE_READING", "value": "on"})
-        tool_env.append({"name": "VL_API_URL", "value": req.vl_api_url.strip()})
-        tool_env.append({"name": "VL_API_KEY", "value": req.vl_api_key.strip()})
-        tool_env.append({"name": "VL_MODEL_ID", "value": req.vl_model_id.strip()})
+    # Image Reading 默认不注入（沿用 harness 模板值）；开启时覆盖为 on 并注入 VL 三件套。
+    tool_env.extend(_image_reading_env(req))
     for ev in (req.extra_envs or []):
         name = (ev.name or "").strip()
         if not name:
@@ -1666,10 +1678,13 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
         if req.model_api_key:
             main_opts["apiKey"] = req.model_api_key
 
-        # model_id 注入: 写入 provider.models 并更新 agent.main.model
+        # model_id 注入: 写入 provider.models 并更新 agent.main.model。
+        # 合并而不是整条替换：模板里同一 model id 下的 limit/reasoning 等
+        # 调参字段必须保留，否则每建一个实例都会把上下文/输出上限抹掉。
         if req.model_id:
             models_map = providers[main_provider_key].setdefault("models", {})
-            models_map[req.model_id] = {"name": req.model_id}
+            model_entry = models_map.setdefault(req.model_id, {})
+            model_entry["name"] = req.model_id
             agents_section = opencode_cfg.setdefault("agent", {})
             main_agent = agents_section.setdefault("main", {})
             main_agent["model"] = f"{main_provider_key}/{req.model_id}"
@@ -1757,6 +1772,22 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
 
         with open(pi_path, "w", encoding="utf-8") as f:
             json.dump(pi_cfg, f, indent=2, ensure_ascii=False)
+
+        # 方案侧可选配置名由 harness_config.json 的 extra_agent_configs 决定
+        # （Pi 为 pi_settings.json）；Pi 运行时只认 settings.json，实例目录统一落成它。
+        # 末尾的 settings.json 仅兼容改名前的旧版本快照。
+        extra_names = [
+            *harness_meta.extra_agent_configs(req.harness_type),
+            "settings.json",
+        ]
+        pi_settings = next(
+            (os.path.join(harness_settings_dir, name) for name in extra_names
+             if os.path.isfile(os.path.join(harness_settings_dir, name))),
+            None,
+        )
+        if pi_settings:
+            shutil.copy2(pi_settings,
+                         os.path.join(instance_dir, "settings.json"))
     elif req.harness_type == "taichu":
         # .taichu.json 结构: providers[{name, base_url, api_key, models[{id, wire_protocol}]}]
         #                    + default_provider / default_model。
