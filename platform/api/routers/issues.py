@@ -410,8 +410,8 @@ def transition_issue(issue_id: int, req: IssueTransition, user: dict = Depends(r
             )
         root_cause = req.root_cause.strip() or issue["root_cause"]
         resolution = req.resolution.strip() or issue["resolution"]
-        if req.to_status == "resolved" and (not root_cause or not resolution):
-            raise HTTPException(status_code=400, detail="标记为待验证前必须填写根因和解决说明")
+        if req.to_status in ("resolved", "verified") and (not root_cause or not resolution):
+            raise HTTPException(status_code=400, detail="标记为已解决前必须填写根因和解决说明")
         if req.to_status == "closed" and not issue["retro_completed_at"]:
             raise HTTPException(status_code=400, detail="关闭前必须完成闭环复盘")
         sets = ["status = ?", "updated_at = CURRENT_TIMESTAMP"]
@@ -425,10 +425,17 @@ def transition_issue(issue_id: int, req: IssueTransition, user: dict = Depends(r
         if req.to_status == "resolved":
             sets.append("resolved_at = CURRENT_TIMESTAMP")
         elif req.to_status == "verified":
+            sets.append("resolved_at = COALESCE(resolved_at, CURRENT_TIMESTAMP)")
             sets.append("verified_at = CURRENT_TIMESTAMP")
         elif req.to_status == "closed":
             sets.append("closed_at = CURRENT_TIMESTAMP")
-        conn.execute(f"UPDATE issues SET {', '.join(sets)} WHERE id = ?", vals + [issue_id])
+        # 条件更新：只有当前状态仍是读取时的 cur 才写入，防止连点/并发重复记录历史。
+        cur_row = conn.execute(
+            f"UPDATE issues SET {', '.join(sets)} WHERE id = ? AND status = ?",
+            vals + [issue_id, cur],
+        )
+        if cur_row.rowcount == 0:
+            raise HTTPException(status_code=409, detail="问题单状态已变化，请刷新后重试")
         conn.execute(
             """INSERT INTO issue_status_histories (issue_id, from_status, to_status, operator, note)
                VALUES (?,?,?,?,?)""",

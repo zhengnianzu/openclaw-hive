@@ -42,11 +42,23 @@
 
     <el-tabs v-model="tab">
       <el-tab-pane label="跟踪" name="track">
-        <div v-if="authStore.isOperator" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
-          <el-button v-for="ns in nextStatuses" :key="ns" size="small" type="primary" plain @click="openTransition(ns)">
-            流转到「{{ meta.status_labels[ns] || ns }}」
-          </el-button>
-          <el-button v-if="authStore.isOperator" size="small" @click="assignOpen = true">分派</el-button>
+        <div v-if="authStore.isOperator" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center">
+          <el-select
+            v-model="statusPick"
+            size="small"
+            style="width:200px"
+            placeholder="选择要流转到的状态"
+            @change="onStatusPick"
+          >
+            <el-option
+              v-for="st in allStatuses"
+              :key="st"
+              :label="st === issue.status ? `${meta.status_labels[st] || st}（当前）` : (meta.status_labels[st] || st)"
+              :value="st"
+              :disabled="st === issue.status || !nextStatuses.includes(st)"
+            />
+          </el-select>
+          <el-button size="small" @click="assignOpen = true">分派</el-button>
         </div>
 
         <el-card shadow="never" style="margin-bottom:12px">
@@ -147,7 +159,7 @@
       </el-tab-pane>
     </el-tabs>
 
-    <el-dialog v-model="transitionOpen" :title="`流转到 ${meta.status_labels[targetStatus] || targetStatus}`" width="480px">
+    <el-dialog v-model="transitionOpen" :title="`流转到 ${meta.status_labels[targetStatus] || targetStatus}`" width="480px" @closed="statusPick = issue?.status || ''">
       <el-form label-width="90px">
         <el-form-item v-if="['resolved', 'closed'].includes(targetStatus)" label="根因" required>
           <el-input v-model="transitionForm.root_cause" type="textarea" :rows="3" />
@@ -161,7 +173,7 @@
       </el-form>
       <template #footer>
         <el-button @click="transitionOpen = false">取消</el-button>
-        <el-button type="primary" @click="submitTransition">确定</el-button>
+        <el-button type="primary" :loading="transitionSubmitting" @click="submitTransition">确定</el-button>
       </template>
     </el-dialog>
 
@@ -248,6 +260,19 @@ const nextStatuses = computed(() =>
   issue.value ? (meta.transitions[issue.value.status] || []) : [],
 )
 
+// 状态下拉：全部状态做选项，当前状态和不允许流转的置灰。
+const allStatuses = ['open', 'triaged', 'in_progress', 'resolved', 'verified', 'closed', 'rejected', 'duplicate']
+const statusPick = ref('')
+
+function onStatusPick(st) {
+  if (!st || st === issue.value?.status) return
+  if (!nextStatuses.value.includes(st)) {
+    statusPick.value = issue.value?.status || ''
+    return
+  }
+  openTransition(st)
+}
+
 function severityType(s) {
   return s === 'P0' ? 'danger' : s === 'P1' ? 'warning' : 'info'
 }
@@ -268,6 +293,7 @@ async function load() {
     retrospective: issue.value.retrospective || '',
     action_items: JSON.parse(JSON.stringify(issue.value.action_items || [])),
   })
+  statusPick.value = issue.value.status
   Object.assign(editForm, {
     title: issue.value.title,
     description: issue.value.description,
@@ -284,6 +310,7 @@ async function load() {
 
 function openTransition(ns) {
   targetStatus.value = ns
+  if (!ns) return
   Object.assign(transitionForm, {
     note: '',
     root_cause: issue.value.root_cause || '',
@@ -292,11 +319,18 @@ function openTransition(ns) {
   transitionOpen.value = true
 }
 
+const transitionSubmitting = ref(false)
 async function submitTransition() {
-  await transitionIssue(issue.value.id, { to_status: targetStatus.value, ...transitionForm })
-  transitionOpen.value = false
-  await load()
-  ElMessage.success('状态已更新')
+  if (transitionSubmitting.value) return
+  transitionSubmitting.value = true
+  try {
+    await transitionIssue(issue.value.id, { to_status: targetStatus.value, ...transitionForm })
+    transitionOpen.value = false
+    await load()
+    ElMessage.success('状态已更新')
+  } finally {
+    transitionSubmitting.value = false
+  }
 }
 
 async function submitAssign() {

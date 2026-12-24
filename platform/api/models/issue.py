@@ -20,9 +20,9 @@ STATUS_LABELS = {
 
 # 允许的状态流转。进入 resolved 需要 root_cause + resolution；进入 closed 必须先完成复盘。
 TRANSITIONS = {
-    "open": ["triaged", "in_progress", "rejected", "duplicate"],
-    "triaged": ["in_progress", "rejected", "duplicate"],
-    "in_progress": ["resolved", "duplicate"],
+    "open": ["triaged", "in_progress", "verified", "rejected", "duplicate"],
+    "triaged": ["in_progress", "verified", "rejected", "duplicate"],
+    "in_progress": ["resolved", "verified", "duplicate"],
     "resolved": ["verified", "in_progress"],
     "verified": ["closed", "in_progress"],
     "closed": ["open"],
