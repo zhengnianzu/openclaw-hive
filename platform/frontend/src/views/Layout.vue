@@ -25,6 +25,10 @@
           <el-icon><Document /></el-icon>
           <span>数据集管理</span>
         </el-menu-item>
+        <el-menu-item index="/issues">
+          <el-icon><Notebook /></el-icon>
+          <span>问题单</span>
+        </el-menu-item>
         <el-menu-item index="/wiki">
           <el-icon><Reading /></el-icon>
           <span>文档中心</span>

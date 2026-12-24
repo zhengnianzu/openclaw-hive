@@ -20,7 +20,7 @@ from api.routers import batch_output, resource_pools, stats
 # 批量实验：同一测试集 × N 个 Harness 的横向评测，复用 instances + 队列调度
 from api.routers import batch_experiments
 from api.routers import task_export
-from api.routers import wiki, notifications, settings_overview
+from api.routers import wiki, notifications, settings_overview, issues
 from api.routers import public_api
 # 对外 API Key 的签发/列表/吊销（JWT + admin）。发 key 的入口不能用 AK 鉴权，
 # 否则一把 key 能生出无数把，吊销就失去意义。
@@ -88,6 +88,7 @@ app.include_router(batch_experiments.router)
 app.include_router(task_export.router)
 # 文档中心（Wiki）：管理员手写更新说明，可关联配置实体、发布为全局通知
 app.include_router(wiki.router)
+app.include_router(issues.router)
 # 全局站内通知：广播 + 已读表（纯请求驱动，无后台循环）
 app.include_router(notifications.router)
 # 系统设置总览：一次返回所有配置实体入口 + 计数
