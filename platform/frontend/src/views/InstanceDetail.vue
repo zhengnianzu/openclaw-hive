@@ -20,6 +20,7 @@
            同一位置在不同状态下变成不同按钮，容易误点。收拢后入口位置固定，
            各项按状态 disable 而非消失，用户能看到「有这个操作、当前不可用」。
            命令集与首页的「更多」下拉保持一致，两处行为相同。 -->
+      <div style="display:flex;align-items:center;gap:8px">
       <el-dropdown v-if="authStore.isOperator" trigger="click" @command="handleCommand">
         <el-button type="primary">
           操作<el-icon style="margin-left:4px"><ArrowDown /></el-icon>
@@ -47,6 +48,10 @@
           </el-dropdown-menu>
         </template>
       </el-dropdown>
+      <el-button v-if="authStore.isOperator" type="warning" plain @click="createIssueFromInstance">
+        <el-icon style="margin-right:4px"><Notebook /></el-icon>提问题单
+      </el-button>
+      </div>
     </div>
 
     <div v-if="inst.status === 'preparing'" class="glass-card" style="padding:16px 20px;margin-bottom:16px;display:flex;align-items:center;gap:10px">
