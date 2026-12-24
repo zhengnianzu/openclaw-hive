@@ -32,22 +32,19 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import api from '../api'
+import { filterSettingsOverviewItems } from '../utils/navigationHelpers'
 
 const router = useRouter()
 const items = ref([])
 const loading = ref(false)
 const myRole = ref('viewer')
 
-const ROLE_RANK = { viewer: 0, operator: 1, admin: 2 }
 const ROLE_LABELS = { user: '所有用户', operator: '运行者以上', admin: '仅管理员' }
 const roleLabel = (r) => ROLE_LABELS[r] || r
 const roleTagType = (r) => ({ user: 'success', operator: 'warning', admin: 'danger' }[r] || 'info')
 
 const groups = computed(() => {
-  const visible = items.value.filter((i) => {
-    if (!i.role || i.role === 'user') return true
-    return (ROLE_RANK[myRole.value] ?? 0) >= (ROLE_RANK[i.role] ?? 0)
-  })
+  const visible = filterSettingsOverviewItems(items.value, myRole.value)
   const order = []
   const map = new Map()
   visible.forEach((i) => {

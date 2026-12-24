@@ -1,16 +1,19 @@
 <template>
   <div>
     <div class="header-row">
-      <h2>任务实例管理</h2>
-      <el-button v-if="authStore.isOperator" type="primary" @click="router.push('/create')">
-        <el-icon><Plus /></el-icon> 新建任务
-      </el-button>
+      <h2>任务管理</h2>
+      <div class="header-actions">
+        <el-button @click="router.push('/config-templates')">配置模板</el-button>
+        <el-button v-if="canCreateAnyTask" type="primary" data-testid="btn-create-task" @click="goCreateTask">
+          <el-icon><Plus /></el-icon> 新建任务
+        </el-button>
+      </div>
     </div>
 
     <div class="resource-panel">
       <div class="resource-panel-head">
         <span class="resource-panel-title">当前资源使用情况</span>
-        <span class="resource-panel-hint">按当前存活沙箱数 × 沙箱配置计算</span>
+        <span class="resource-panel-hint">按当前存活沙箱数 × 沙箱配置计算（含普通任务与链式编排）</span>
       </div>
 
       <div class="resource-panel-body">
@@ -69,7 +72,7 @@
           </div>
         </div>
 
-        <!-- 沙箱并发：池最多能同时跑多少个沙箱（按机器组派生），分母来自资源池配置 -->
+        <!-- 沙箱并发：合并普通任务运行中沙箱 + 链式编排活跃沙箱 -->
         <div class="resource-card">
           <div class="resource-card-head">
             <el-icon :size="18" style="color:#0ea5e9"><Grid /></el-icon>
@@ -78,13 +81,13 @@
           <div class="resource-main">
             <div class="resource-main-left">
               <div class="resource-value">
-                <span class="resource-used">{{ fmtNum(totalRunningPods) }}</span>
+                <span class="resource-used">{{ fmtNum(totalActiveSandboxes) }}</span>
                 <span class="resource-sep">/</span>
                 <span class="resource-total">{{ maxSandboxes ? fmtNum(maxSandboxes) : '—' }}</span>
                 <span class="resource-unit">个</span>
               </div>
               <div class="resource-sub">
-                可用 {{ maxSandboxes ? fmtNum(availSandboxes) + ' 个' : '—' }}
+                普通 {{ fmtNum(totalRunningPods) }} · 链式 {{ fmtNum(unifiedStats.activeChainSandboxes) }} · 可用 {{ maxSandboxes ? fmtNum(availSandboxes) + ' 个' : '—' }}
               </div>
               <el-progress
                 :percentage="sandboxPercent" :show-text="false" :stroke-width="10"
@@ -94,9 +97,7 @@
           </div>
         </div>
 
-        <!-- 任务统计：与「沙箱并发」卡同构（左侧数值 + 进度条，右侧图例）。
-             进度条口径是「最近 200 条任务里，运行 + 排队占多少」，
-             全量会被历史终态任务稀释，看不出当下的负载。 -->
+        <!-- 统一任务统计（普通任务 + 链式编排合并口径） -->
         <div class="resource-card task-card">
           <div class="resource-card-head">
             <el-icon :size="18" style="color:#64748b"><Histogram /></el-icon>
@@ -105,49 +106,76 @@
           <div class="resource-main">
             <div class="resource-main-left">
               <div class="resource-value">
-                <span class="resource-used">{{ fmtNum(recentRunning) }}</span>
+                <span class="resource-used">{{ fmtNum(unifiedStats.recentRunning) }}</span>
                 <span class="resource-sep">/</span>
-                <span class="resource-total">{{ fmtNum(recentQueued) }}</span>
-                <span class="resource-unit">运行 / 排队</span>
+                <span class="resource-total">{{ fmtNum(unifiedStats.recentWaiting) }}</span>
+                <span class="resource-unit">运行 / 待排</span>
               </div>
-              <div class="resource-sub">最近 {{ recentTotal }} 条任务</div>
+              <div class="resource-sub">最近 {{ unifiedStats.recentTotal }} 条任务</div>
               <el-progress
-                :percentage="activePercent" :show-text="false" :stroke-width="10"
-                :color="percentColor(activePercent)" />
+                :percentage="unifiedStats.activePercent" :show-text="false" :stroke-width="10"
+                :color="percentColor(unifiedStats.activePercent)" />
               <div class="resource-percent">
-                运行 {{ recentRunning }} / 排队 {{ recentQueued }} ·
-                {{ recentActive ? activePercent.toFixed(0) + '%' : '无活跃任务' }}
+                运行 {{ unifiedStats.recentRunning }} / 待排 {{ unifiedStats.recentWaiting }} ·
+                {{ unifiedStats.recentActive ? unifiedStats.activePercent.toFixed(0) + '%' : '无活跃任务' }}
               </div>
             </div>
             <div class="legend">
-              <div class="legend-row"><i class="dot" style="background:#94a3b8"></i>全部<b>{{ fmtNum(total) }}</b></div>
-              <div class="legend-row"><i class="dot" style="background:#059669"></i>已完成<b>{{ fmtNum(doneCount) }}</b></div>
-              <div class="legend-row"><i class="dot" style="background:#ef4444"></i>失败<b>{{ fmtNum(failedCount) }}</b></div>
+              <div class="legend-row"><i class="dot" style="background:#94a3b8"></i>全部<b>{{ fmtNum(unifiedStats.totalAll) }}</b></div>
+              <div class="legend-row"><i class="dot" style="background:#059669"></i>已完成<b>{{ fmtNum(unifiedStats.doneAll) }}</b></div>
+              <div class="legend-row"><i class="dot" style="background:#ef4444"></i>失败<b>{{ fmtNum(unifiedStats.failedAll) }}</b></div>
             </div>
           </div>
         </div>
       </div>
     </div>
 
+    <!-- 任务类型筛选（方案 A：同一列表混排 + 类型筛选） -->
+    <div class="type-filter-row">
+      <div class="type-pills" role="tablist" aria-label="任务类型筛选">
+        <button
+          type="button"
+          class="type-pill"
+          :class="{ active: taskTypeFilter === 'all' }"
+          data-testid="type-filter-all"
+          @click="setTaskTypeFilter('all')"
+        >
+          <span>全部</span>
+          <span class="type-pill-count">{{ fmtNum(unifiedStats.totalAll) }}</span>
+        </button>
+        <button
+          type="button"
+          class="type-pill"
+          :class="{ active: taskTypeFilter === 'normal' }"
+          data-testid="type-filter-normal"
+          @click="setTaskTypeFilter('normal')"
+        >
+          <span>普通任务</span>
+          <span class="type-pill-count">{{ fmtNum(unifiedStats.normalTotal) }}</span>
+        </button>
+        <button
+          type="button"
+          class="type-pill"
+          :class="{ active: taskTypeFilter === 'chain' }"
+          data-testid="type-filter-chain"
+          @click="setTaskTypeFilter('chain')"
+        >
+          <span>链式编排</span>
+          <span class="type-pill-count">{{ fmtNum(unifiedStats.chainTotal) }}</span>
+        </button>
+      </div>
+      <el-button size="default" :loading="loading" @click="loadTasks(false)">
+        <el-icon><Refresh /></el-icon>&nbsp;刷新
+      </el-button>
+    </div>
+
     <div class="filter-bar">
-      <!-- 序号搜索：序号列是后端持久 seq，口头/截图常用「第 2794 条」指认实例，
-           给一个直接跳到该条的入口。支持精确号（2794）与多个号（2794,2800 / 空格分隔）；
-           非数字字符忽略，输入为空等于不筛选。放在最左边，与序号列的位置对应。 -->
+      <!-- 序号搜索：支持精确号（2794）与多个号（2794,2800 / 空格分隔） -->
       <el-input v-model="seqSearch" placeholder="序号" clearable size="default"
-        style="width:120px" prefix-icon="Search" />
+        style="width:120px" :prefix-icon="Search" />
       <el-select v-model="statusFilter" placeholder="状态" size="default" style="width:140px">
-        <el-option label="全部" value="" />
-        <el-option label="运行中" value="running" />
-        <el-option label="准备中" value="preparing" />
-        <el-option label="排队中" value="queued" />
-        <el-option label="已完成" value="completed" />
-        <el-option label="已结束" value="finished" />
-        <el-option label="已停止" value="stopped" />
-        <el-option label="失败" value="failed" />
-        <el-option label="待启动" value="created" />
+        <el-option v-for="opt in UNIFIED_STATUS_OPTIONS" :key="opt.value" :label="opt.label" :value="opt.value" />
       </el-select>
-      <!-- filterable：队列可能上百个，下拉里直接带输入框过滤，按 id 子串匹配。
-           clearable 让「取消队列筛选」不用再滚到顶部点「全部」。 -->
       <el-select v-model="queueFilter" placeholder="任务队列" clearable filterable
         size="default" style="width:200px" :filter-method="onQueueFilterInput">
         <el-option label="全部" value="" />
@@ -155,159 +183,319 @@
         <el-option v-for="q in matchedQueueOptions" :key="q.id" :label="q.id" :value="q.id" />
       </el-select>
       <el-select v-model="harnessFilter" placeholder="Harness筛选" clearable size="default" style="width:140px">
-        <el-option v-for="t in harnessStore.types" :key="t" :label="harnessStore.label(t)" :value="t" />
+        <el-option v-for="t in harnessFilterOptions" :key="t" :label="harnessLabel(t)" :value="t" />
       </el-select>
       <el-select v-model="userFilter" placeholder="创建者筛选" clearable filterable size="default" style="width:160px">
         <el-option v-for="u in userOptions" :key="u" :label="u" :value="u" />
       </el-select>
-      <!-- 镜像类型：四十多个镜像，filterable 直接输入过滤。选项只取当前实际在用的，
-           避免把历史上注册过但没人用的镜像也列进来。 -->
       <el-select v-model="imageFilter" placeholder="镜像筛选" clearable filterable
         size="default" style="width:200px">
         <el-option v-for="img in imageOptions" :key="img.value"
           :label="img.label" :value="img.value" />
       </el-select>
-      <el-select v-model="imageOsFilter" placeholder="镜像系统" clearable size="default" style="width:150px">
+      <el-select v-model="imageOsFilter" placeholder="镜像系统" clearable size="default" style="width:140px">
         <el-option v-for="o in SANDBOX_TYPES" :key="o.value" :label="o.label" :value="o.value" />
       </el-select>
       <el-date-picker v-model="dateRange" type="daterange" range-separator="~"
         start-placeholder="开始" end-placeholder="结束" value-format="YYYY-MM-DD"
         size="default" style="width:220px" clearable />
-      <el-input v-model="nameSearch" placeholder="搜索任务名称" clearable size="default" style="width:260px" prefix-icon="Search" />
+      <el-input v-model="nameSearch" placeholder="搜索任务名称 / ID" clearable size="default" style="width:250px" :prefix-icon="Search" />
     </div>
 
     <div class="glass-card" style="padding:0;overflow:hidden">
-      <el-table :data="pagedInstances" v-loading="loading" stripe style="width:100%" border>
-        <!-- 序号：实例名称又长又像（2611032107-wanyi26110321070534-d5b7），
-             先给一列短编号方便口头/截图指认「第 23 条」。
-             用后端的持久 seq（按创建时间升序，最早=1、最新最大），**不是行号** ——
-             行号会随筛选/翻页/排序变，而这个编号创建后永不变，删实例也不影响其他行。
-             代价是会有空洞（删掉的号消失），取舍见后端注释。 -->
+      <el-table :data="pagedRows" row-key="row_key" v-loading="loading" stripe style="width:100%" border>
         <el-table-column prop="seq" label="序号" width="80" align="center" sortable>
-          <template #default="{row}">
+          <template #default="{ row }">
             <span style="color:var(--text-muted);font-variant-numeric:tabular-nums">
               {{ row.seq || '—' }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column prop="name" label="实例名称" min-width="160" show-overflow-tooltip resizable>
-          <template #default="{row}">
-            <span>{{ row.name }}</span>
-            <el-tooltip v-if="row.suffix_api_keys" content="模型 Key 带沙箱后缀（自部署模型归因）" placement="top">
-              <span style="color:#f56c6c;margin-left:4px;cursor:help">✱</span>
-            </el-tooltip>
+
+        <el-table-column label="类型" width="98" align="center">
+          <template #default="{ row }">
+            <el-tag
+              v-if="row.task_kind === TASK_KIND_CHAIN"
+              size="small"
+              type="primary"
+              effect="light"
+              class="kind-tag kind-tag-chain"
+            >
+              链式编排
+            </el-tag>
+            <el-tag
+              v-else
+              size="small"
+              type="info"
+              effect="plain"
+              class="kind-tag kind-tag-normal"
+            >
+              普通任务
+            </el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="harness_type" label="Harness" width="160" align="center" resizable>
-          <template #default="{row}">
-            <!-- 柔和标签：浅底 + 同色深字。原先 effect="dark" 是主色铺底 + 白字，
-                 遇到 Grok 的 #00d084、通用的 #c0c4cc 这类高明度色时白字几乎看不清，
-                 整列排开非常刺眼。样式统一由 store.tagStyle 派生。 -->
-            <el-tag :style="{ ...harnessTagStyle(row.harness_type), maxWidth: '140px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }" size="default">
+
+        <el-table-column prop="name" label="任务名称" min-width="210" resizable>
+          <template #default="{ row }">
+            <div v-if="row.task_kind === TASK_KIND_CHAIN" class="task-name-cell">
+              <div class="task-name-main">
+                <el-link
+                  type="primary"
+                  :underline="false"
+                  class="task-name-link"
+                  :title="row.name"
+                  @click="goRowDetail(row)"
+                >
+                  {{ row.name }}
+                </el-link>
+                <span class="stage-chip">{{ row.stage_count || 1 }}阶段</span>
+                <span v-if="row.current_stage" class="stage-chip stage-chip-active">
+                  S{{ row.current_stage.stage_index + 1 }} 运行中
+                </span>
+              </div>
+              <div class="task-name-sub">
+                <span class="mono-sub">{{ row.id }}</span>
+                <span v-if="row.config_template_id" class="tpl-sub">
+                  · 模板 #{{ row.config_template_id }}
+                </span>
+              </div>
+            </div>
+            <div v-else class="task-name-main">
+              <el-link
+                type="primary"
+                :underline="false"
+                class="task-name-link"
+                :title="row.name"
+                @click="goRowDetail(row)"
+              >
+                {{ row.name }}
+              </el-link>
+              <el-tooltip v-if="row.suffix_api_keys" content="模型 Key 带沙箱后缀（自部署模型归因）" placement="top">
+                <span style="color:#f56c6c;flex:0 0 auto;cursor:help">✱</span>
+              </el-tooltip>
+            </div>
+          </template>
+        </el-table-column>
+
+        <el-table-column prop="harness_type" label="Harness" width="150" align="center" resizable>
+          <template #default="{ row }">
+            <el-tag :style="{ ...harnessTagStyle(row.harness_type), maxWidth: '132px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }" size="default">
               {{ harnessLabel(row.harness_type) }}
             </el-tag>
           </template>
         </el-table-column>
-        <!-- 镜像列默认隐藏（表already 15 列，再加一列横向就撑不开了），
-             按「镜像」筛选时才出现，这样筛完能看到筛的是哪个镜像。 -->
+
         <el-table-column v-if="imageFilter || imageOsFilter" label="镜像" width="200"
           align="center" show-overflow-tooltip resizable>
-          <template #default="{row}">
-            <el-tooltip :content="row.image_address || '未记录镜像'" placement="top">
+          <template #default="{ row }">
+            <el-tooltip :content="row.image_address || row.image_name || '未记录镜像'" placement="top">
               <span style="display:inline-flex;align-items:center;gap:4px">
                 <el-tag :type="sandboxTypeMeta(row.sandbox_type).tagType" size="small">
                   {{ sandboxTypeMeta(row.sandbox_type).shortLabel }}
                 </el-tag>
-                <span class="img-name">{{ row.image_name || '—' }}</span>
+                <span class="img-name">{{ shortImageName(row.image_name || row.image_address) }}</span>
               </span>
             </el-tooltip>
           </template>
         </el-table-column>
+
         <el-table-column prop="status" label="状态" width="90" resizable>
-          <template #default="{row}">
-            <el-tag :type="statusColor(row.status)" size="small">{{ statusText(row.status) }}</el-tag>
+          <template #default="{ row }">
+            <el-tag :type="unifiedStatusColor(row.status)" size="small">{{ unifiedStatusText(row.status) }}</el-tag>
           </template>
         </el-table-column>
-        <!-- 队列位置：只在**按队列筛选后**出现（与上面「镜像」列同款条件显示）。
-             原来「任务队列」+「队列位置」两列常驻,占 240px 让表格一屏装不下,
-             而它们只在排队场景有意义 —— 非 queued 实例恒显示 "-"。
-             「任务队列」列也不再需要:筛选条件本身就说明了是哪个队列,
-             列里再重复一遍每行都一样的队列名是冗余。 -->
+
         <el-table-column v-if="queueFilter && queueFilter !== '__none__'"
           label="队列位置" width="130" align="center" resizable>
-          <template #default="{row}">
-            <span v-if="row.status === 'queued'" class="mono-num" style="color:#e6a23c">
-              {{ queuePositionLabel(row) }}
-            </span>
+          <template #default="{ row }">
+            <template v-if="row.task_kind === TASK_KIND_NORMAL">
+              <span v-if="row.status === 'queued'" class="mono-num" style="color:#e6a23c">
+                {{ queuePositionLabel(row) }}
+              </span>
+              <span v-else class="mono-num">-</span>
+              <el-tooltip v-if="row.status === 'queued' && isJumped(row)"
+                content="已插队：下一个空出的槽位优先放行" placement="top">
+                <el-tag type="danger" size="small" effect="plain" style="margin-left:4px">插队</el-tag>
+              </el-tooltip>
+            </template>
             <span v-else class="mono-num">-</span>
-            <el-tooltip v-if="row.status === 'queued' && isJumped(row)"
-              content="已插队：下一个空出的槽位优先放行" placement="top">
-              <el-tag type="danger" size="small" effect="plain" style="margin-left:4px">插队</el-tag>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="进度" width="175" resizable>
+          <template #default="{ row }">
+            <template v-if="row.task_kind === TASK_KIND_CHAIN">
+              <el-progress
+                :percentage="chainProgressInfo(row).pct"
+                :stroke-width="8"
+                :show-text="false"
+                :color="progressColor"
+              />
+              <div class="progress-meta">
+                <span class="mono-num">{{ chainProgressInfo(row).finished }}/{{ chainProgressInfo(row).total }}</span>
+                <span v-if="row.active_sandboxes" class="active-sbx-hint">⚡{{ row.active_sandboxes }}</span>
+                <span v-else-if="row.archive_summary?.archived_count > 0" class="archive-hint">
+                  归档 {{ row.archive_summary.archived_count }}
+                </span>
+              </div>
+            </template>
+            <template v-else>
+              <el-progress :percentage="normalProgress(row)" :stroke-width="8" :show-text="false"
+                :color="progressColor" />
+              <div class="progress-meta">
+                <span v-if="row.status === 'preparing'" class="mono-num" style="color:#e6a23c">
+                  下载 {{ prepareProgress[row.id]?.downloaded_configs ?? 0 }} 个
+                </span>
+                <span v-else class="mono-num">{{ row.completed_tasks + row.failed_tasks }}/{{ row.total_tasks }}</span>
+                <span v-if="timeEstimates[row.id]">
+                  {{ formatDuration(timeEstimates[row.id].estimated_remaining_seconds) }}
+                </span>
+              </div>
+            </template>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="成功" width="78" align="center" resizable>
+          <template #default="{ row }">
+            <el-tooltip
+              v-if="row.task_kind === TASK_KIND_CHAIN"
+              placement="top"
+              :content="`首阶段产出通过 ${firstStagePass(row)} 题；全链全部阶段通过请看 DONE 列`"
+            >
+              <span class="mono-num" style="color:#059669">{{ firstStagePass(row) }}</span>
             </el-tooltip>
-          </template>
-        </el-table-column>
-        <!-- 进度：原来拆成「进度」(进度条) + 「数字进度」(4655/10000) 两列，
-             信息重复且占 290px。合成一列，数字放进度条下方一行。 -->
-        <el-table-column label="进度" width="170" resizable>
-          <template #default="{row}">
-            <el-progress :percentage="progress(row)" :stroke-width="8" :show-text="false"
-              :color="progressColor" />
-            <div style="font-size:11px;color:var(--text-muted);margin-top:2px;display:flex;justify-content:space-between">
-              <span v-if="row.status === 'preparing'" class="mono-num" style="color:#e6a23c">
-                下载 {{ prepareProgress[row.id]?.downloaded_configs ?? 0 }} 个
-              </span>
-              <span v-else class="mono-num">{{ row.completed_tasks + row.failed_tasks }}/{{ row.total_tasks }}</span>
-              <span v-if="timeEstimates[row.id]">
-                {{ formatDuration(timeEstimates[row.id].estimated_remaining_seconds) }}
-              </span>
-            </div>
-          </template>
-        </el-table-column>
-        <el-table-column prop="completed_tasks" label="成功" width="80" align="center" resizable>
-          <template #default="{row}">
-            <el-tooltip placement="top"
-              content="流水线跑完且没抛异常的任务数（沙箱起来了、模型调通了、轨迹已上传）。注意它不代表任务真的做完 —— 那看 DONE 列。">
+            <el-tooltip
+              v-else
+              placement="top"
+              content="流水线跑完且没抛异常的任务数（沙箱起来了、模型调通了、轨迹已上传）。注意它不代表任务真的做完 —— 那看 DONE 列。"
+            >
               <span class="mono-num" style="color:#059669">{{ row.completed_tasks }}</span>
             </el-tooltip>
           </template>
         </el-table-column>
-        <!-- DONE：assistant 自己在回复末尾打【Task_Done】的任务数 = 「任务真的做完了」。
-             原来拆成「成功轨迹」(task_traj_records，来自 OBS 的 tsr) 和「DONE」
-             (task_records，worker 扫本地 task-N.log) 两列 —— **判据完全相同**，
-             只是两条数据链路，属历史双写。两者各有盲区：
-               · 老实例 shallow-local 没扫过本地日志 → DONE=0（实测 1056 个实例）
-               · 老批次 OBS 上没有 tsr            → 成功轨迹=0（实测 324 个实例）
-             所以取 max()：含义是「两条链路里至少有一条确认了」，而不是凭空编的口径。
-             hover 里仍给出两个来源的原始值，便于排查链路本身的问题。 -->
-        <el-table-column label="DONE" width="92" align="center" resizable
-          :sort-by="doneMerged" sortable="custom">
-          <template #default="{row}">
-            <el-tooltip placement="top" :content="doneMergedTip(row)">
-              <span class="mono-num" :style="{color: doneTaskColor(row)}">{{ doneMerged(row) }}</span>
+
+        <el-table-column label="DONE" width="88" align="center" resizable>
+          <template #default="{ row }">
+            <el-tooltip v-if="row.task_kind === TASK_KIND_CHAIN" placement="top" :content="chainDoneTip(row)">
+              <span class="mono-num" :style="{ color: chainDoneColor(row) }">{{ row.case_counts?.completed || 0 }}</span>
+            </el-tooltip>
+            <el-tooltip v-else placement="top" :content="doneMergedTip(row)">
+              <span class="mono-num" :style="{ color: doneTaskColor(row) }">{{ doneMerged(row) }}</span>
             </el-tooltip>
           </template>
         </el-table-column>
-        <el-table-column prop="failed_tasks" label="失败" width="80" align="center" resizable>
-          <template #default="{row}">
-            <span class="mono-num" :style="{color: row.failed_tasks > 0 ? '#ef4444' : 'var(--text-muted)'}">{{ row.failed_tasks }}</span>
+
+        <el-table-column label="失败" width="78" align="center" resizable>
+          <template #default="{ row }">
+            <el-tooltip
+              v-if="row.task_kind === TASK_KIND_CHAIN"
+              placement="top"
+              :content="`执行异常 ${row.case_counts?.failed || 0} / 质检拒收 ${row.case_counts?.rejected || 0}`"
+            >
+              <span class="mono-num" :style="{ color: chainFailedTotal(row) > 0 ? '#ef4444' : 'var(--text-muted)' }">
+                {{ chainFailedTotal(row) }}
+              </span>
+            </el-tooltip>
+            <span v-else class="mono-num" :style="{ color: row.failed_tasks > 0 ? '#ef4444' : 'var(--text-muted)' }">
+              {{ row.failed_tasks }}
+            </span>
           </template>
         </el-table-column>
-        <el-table-column prop="concurrent_num" label="并发" width="70" align="center" resizable>
-          <template #default="{row}"><span class="mono-num">{{ row.concurrent_num }}</span></template>
+
+        <el-table-column prop="concurrent_num" label="并发" width="68" align="center" resizable>
+          <template #default="{ row }"><span class="mono-num">{{ row.concurrent_num }}</span></template>
         </el-table-column>
-        <el-table-column prop="created_by" label="创建者" width="120" show-overflow-tooltip resizable />
-        <el-table-column prop="created_at" label="创建时间" width="180" resizable />
-        <el-table-column label="操作" width="280">
-          <template #default="{row}">
+
+        <el-table-column prop="created_by" label="创建者" width="115" show-overflow-tooltip resizable>
+          <template #default="{ row }">{{ row.created_by || '—' }}</template>
+        </el-table-column>
+
+        <el-table-column prop="created_at" label="创建时间" width="168" resizable>
+          <template #default="{ row }">
+            <span class="mono-num">{{ formatTaskCreatedAt(row.created_at) }}</span>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="操作" width="275" fixed="right">
+          <template #default="{ row }">
             <div style="display:flex;align-items:center;gap:4px">
-              <el-button size="small" @click="router.push(`/instance/${row.id}`)">详情</el-button>
-              <el-button size="small" type="primary" @click="router.push(`/instance/${row.id}?tab=logs`)">日志</el-button>
-              <el-button size="small" @click="router.push(`/instance/${row.id}?tab=outputs`)">输出</el-button>
-              <!-- 「更多」对所有人可见：里面的「队列信息 / 沙箱交付物」是只读页面跳转，
-                   不该被 operator 权限挡住。写操作（插队/启动/停止/删除）各自带
-                   v-if="authStore.isOperator" 单独控制。 -->
-              <el-dropdown trigger="click" @command="cmd => handleCommand(cmd, row)">
-                <el-button size="small">更多<el-icon style="margin-left:4px"><ArrowDown /></el-icon></el-button>
+              <el-button size="small" @click="goRowDetail(row)">详情</el-button>
+              <el-button size="small" type="primary" @click="goRowDetail(row, 'logs')">日志</el-button>
+              <el-button size="small" @click="goRowDetail(row, 'outputs')">输出</el-button>
+
+              <!-- 链式编排操作下拉 -->
+              <el-dropdown
+                v-if="row.task_kind === TASK_KIND_CHAIN"
+                trigger="click"
+                @command="cmd => handleChainCommand(cmd, row)"
+              >
+                <el-button size="small" :loading="opLoadingId === row.row_key">
+                  更多<el-icon style="margin-left:4px"><ArrowDown /></el-icon>
+                </el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item v-if="row.obs_browser_url" command="openObs">
+                      OBS 目录 ↗
+                    </el-dropdown-item>
+                    <el-dropdown-item v-if="chainPerms.canCreate" command="copy" :divided="!!row.obs_browser_url">
+                      复制新建
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      v-if="chainPerms.canCreate && row.config_template_id"
+                      command="sameTemplate"
+                    >
+                      同模板新建
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      v-if="chainPerms.canControl && row.status === 'created'"
+                      command="start"
+                      divided
+                    >
+                      启动
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      v-if="chainPerms.canControl && row.status === 'paused'"
+                      command="resume"
+                      divided
+                    >
+                      恢复执行
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      v-if="chainPerms.canControl && row.status === 'running'"
+                      command="pause"
+                      divided
+                    >
+                      暂停调度
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      v-if="chainPerms.canControl && ['running', 'paused'].includes(row.status)"
+                      command="cancel"
+                    >
+                      停止 / 取消
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      v-if="chainPerms.canRerun && chainFailedTotal(row) > 0 && row.status !== 'running'"
+                      command="rerun"
+                      divided
+                    >
+                      重跑失败
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      v-if="chainPerms.canDelete && row.status !== 'running'"
+                      command="delete"
+                      divided
+                    >
+                      删除
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+
+              <!-- 普通任务操作下拉 -->
+              <el-dropdown v-else trigger="click" @command="cmd => handleNormalCommand(cmd, row)">
+                <el-button size="small" :loading="opLoadingId === row.row_key">
+                  更多<el-icon style="margin-left:4px"><ArrowDown /></el-icon>
+                </el-button>
                 <template #dropdown>
                   <el-dropdown-menu>
                     <el-dropdown-item v-if="row.queue_id"
@@ -317,8 +505,6 @@
                     <el-dropdown-item @click="router.push(`/instance/${row.id}?tab=artifacts`)">
                       沙箱交付物
                     </el-dropdown-item>
-                    <!-- 插队：只对「排队中」的任务显示。已插队的换成「取消插队」，
-                         否则给了入口也只会报错（后端只接受 queued 状态）。 -->
                     <el-dropdown-item v-if="authStore.isOperator && row.queue_id
                         && row.status === 'queued' && !row.is_jumped"
                       command="jump" divided>插队</el-dropdown-item>
@@ -340,6 +526,14 @@
             </div>
           </template>
         </el-table-column>
+
+        <template #empty>
+          <el-empty :description="emptyDescription">
+            <el-button v-if="canCreateAnyTask" type="primary" @click="goCreateTask">
+              新建任务
+            </el-button>
+          </el-empty>
+        </template>
       </el-table>
     </div>
 
@@ -359,32 +553,74 @@
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowDown, Search, Cpu, Coin, Histogram, Grid } from '@element-plus/icons-vue'
+import { ArrowDown, Search, Cpu, Coin, Histogram, Grid, Plus, Refresh } from '@element-plus/icons-vue'
 import api from '../api'
+import {
+  cancelChain,
+  deleteChain,
+  getChainOptions,
+  listChains,
+  pauseChain,
+  resumeChain,
+  startChain,
+} from '../api/chains'
 import { useAuthStore } from '../stores/auth'
 import { useHarnessStore } from '../stores/harness'
 import { SANDBOX_TYPES, sandboxTypeMeta } from '../utils/sandboxTypes'
+import { computeChainBatchProgress, computeChainPermissions } from '../utils/chainHelpers'
+import {
+  TASK_KIND_CHAIN,
+  TASK_KIND_NORMAL,
+  UNIFIED_STATUS_OPTIONS,
+  computeUnifiedDashboardStats,
+  computeUnifiedFetchPlan,
+  filterChainTasksForUnifiedList,
+  formatTaskCreatedAt,
+  mergeAndSliceUnifiedTasks,
+  mergeHarnessOptions,
+  mergeImageOptions,
+  mergeUserOptions,
+  normalizeTaskTypeFilter,
+  shortImageName,
+  unifiedStatusColor,
+  unifiedStatusText,
+} from '../utils/taskListHelpers'
 
 const authStore = useAuthStore()
 const harnessStore = useHarnessStore()
-const instances = ref([])
-const total = ref(0)
+const router = useRouter()
+const route = useRoute()
+
+const serverRole = ref('')
+const chainPerms = computed(() => computeChainPermissions(serverRole.value || authStore.role))
+const canCreateAnyTask = computed(() => authStore.isOperator || chainPerms.value.canCreate)
+
+// 核心列表状态（普通任务窗口 + 链式编排全量）
+const normalWindow = ref([])
+const normalWindowOffset = ref(0)
+const normalFilteredTotal = ref(0)
+const chainBatches = ref([])
 const loading = ref(false)
-// 首页汇总面板数据（资源占用 / 状态计数 / 下拉选项），来自 /instances/summary
+const hasLoadedOnce = ref(false)
+const opLoadingId = ref('')
+let loadSeq = 0
+
+// 首页汇总面板数据（普通任务资源占用 / 状态计数 / 下拉选项），来自 /instances/summary
 const summary = ref({
   total: 0, done: 0, failed: 0, running: 0, preparing: 0, queued_count: 0,
   active: [], queued: [], recent: {}, users: [], images: {},
 })
+const resourcePools = ref({ total_cpu: 0, total_memory_gb: 0, max_sandboxes: 0, pools: [] })
 const timeEstimates = ref({})
 const prepareProgress = ref({})
+const queueOptions = ref([])
+const queueSearch = ref('')
+
+// 筛选与分页状态
+const taskTypeFilter = ref('all')
 const seqSearch = ref('')
 const statusFilter = ref('')
 const queueFilter = ref('')
-const queueOptions = ref([])
-// 队列下拉的实时搜索词（el-select 的 filter-method 给的输入）。
-// 只做「下拉里显示哪些选项」的过滤，不改 queueFilter 的选中值 ——
-// 用内联 filter 时用户打完字一失焦，选项会缩成一条，看起来像筛选失效了。
-const queueSearch = ref('')
 const harnessFilter = ref('')
 const imageFilter = ref('')
 const imageOsFilter = ref('')
@@ -393,8 +629,6 @@ const dateRange = ref(null)
 const nameSearch = ref('')
 const currentPage = ref(1)
 const pageSize = ref(20)
-const router = useRouter()
-const route = useRoute()
 let timer = null
 
 const progressColor = [
@@ -403,130 +637,60 @@ const progressColor = [
   { color: '#10b981', percentage: 100 },
 ]
 
-// 「成功轨迹」列：task_traj_records 里 task_done=1 的行数。
-// 与「成功」列（loop 内没抛异常就算成功）不是一个口径，差得远时标红提醒。
-
-// DONE 列：本地日志口径（task_records.task_done=1，worker 直接扫 task-N.log）。
-// 与「成功轨迹」的区别是数据源不依赖 OBS，所以不会出现「补全没拉该字段 → 恒为 0」。
-function doneTaskColor(row) {
-  // 用合并后的值判色：否则「OBS 口径有值、本地口径为 0」的老实例会被标成橙色告警，
-  // 而它其实是有 DONE 的（只是 shallow-local 没扫过本地日志）。
-  const done = Math.max(row.done_trajs ?? 0, row.done_tasks ?? 0)
-  const ok = row.completed_tasks ?? 0
-  if (!done) return ok ? '#d97706' : 'var(--text-muted)'
-  return done < ok * 0.9 ? '#d97706' : '#059669'
-}
-function doneTaskTip(row) {
-  const done = row.done_tasks ?? 0
-  const ok = row.completed_tasks ?? 0
-  const gap = ok - done
-  if (gap > 0) {
-    return `DONE ${done} / 成功 ${ok}（差 ${gap} 个：流水线跑通但 agent 没打出【Task_Done】）`
-  }
-  return `DONE ${done}：本地 task-N.log 里含【Task_Done】的任务数（不依赖 OBS）`
-}
-
-// ── 合并后的 DONE 列 ──
-// 「成功轨迹」(done_trajs，OBS tsr 口径) 与「DONE」(done_tasks，本地日志口径)
-// 判据完全相同（都是 assistant 打的【Task_Done】），属历史双写。取 max 的含义是
-// 「两条链路里至少有一条确认了这个任务做完了」—— 两者各有盲区，见模板里的说明。
-function doneMerged(row) {
-  return Math.max(row.done_trajs ?? 0, row.done_tasks ?? 0)
-}
-function doneMergedTip(row) {
-  const traj = row.done_trajs ?? 0
-  const recs = row.done_tasks ?? 0
-  const done = Math.max(traj, recs)
-  const ok = row.completed_tasks ?? 0
-  const gap = ok - done
-  const src = `来源：本地日志 ${recs} / OBS 统计 ${traj}`
-  if (gap > 0) {
-    return `DONE ${done} / 成功 ${ok}（差 ${gap} 个：流水线跑通但 agent 没打出【Task_Done】，`
-      + `多为撞最大轮次或 agent 自判失败）\n${src}`
-  }
-  return `DONE ${done}：assistant 在回复末尾打出【Task_Done】的任务数\n${src}`
-}
-
-// ===== 资源使用情况 =====
-// 口径与后端 stats.effective_pods 一致：「已用」= running + preparing（preparing
-// 期间已占住队列槽位，仍全额计入）；「排队中」单列，不计入已用。
-// 每个实例的沙箱数不是配置并发，而是此刻实际活着的数量（见 effectivePods）。
-const resourcePools = ref({ total_cpu: 0, total_memory_gb: 0, max_sandboxes: 0, pools: [] })
+// ==================== 顶部 4 张资源/统计卡 ====================
 const activeInstances = computed(() => summary.value.active || [])
 const queuedInstances = computed(() => summary.value.queued || [])
-const doneCount = computed(() => summary.value.done || 0)
 
-// ===== 任务统计（进度条口径：最近 200 条）=====
-// instances 由后端按 created_at DESC 返回，所以「最近」= 列表前 200 条。
-// 用固定样本而不是全量：全量被大量历史终态任务稀释，进度条永远贴着 100%，
-// 看不出当下的运行/排队状况。
-const RECENT_TASK_WINDOW = 200
-const recentTotal = computed(() =>
-  Object.values(summary.value.recent || {}).reduce((a, b) => a + (b || 0), 0))
-const recentRunning = computed(() => (summary.value.recent || {}).running || 0)
-const recentQueued = computed(() => (summary.value.recent || {}).queued || 0)
-const recentDone = computed(() =>
-  ((summary.value.recent || {}).completed || 0) + ((summary.value.recent || {}).finished || 0))
-
-// 进度条 = 运行 + 排队 占样本的比例，和「运行 xx / 排队 xx」是同一个分母，
-// 避免出现「写了 40% 但分子对不上」的困惑。
-const recentActive = computed(() => recentRunning.value + recentQueued.value)
-const activePercent = computed(() => {
-  const n = recentTotal.value
-  if (!n) return 0
-  return Math.min(100, (recentActive.value / n) * 100)
-})
-
-// 实例此刻真实占用的沙箱数，与后端 stats.effective_pods 同口径。
-// hive.py 是 concurrent_num 个 worker 各领一个任务、每个任务一个沙箱，所以尾部
-// 只剩 total - finished 个沙箱活着；total 未知（0）时回退到配置并发。
 function effectivePods(i) {
   const n = i.concurrent_num || 0
   if (i.status !== 'running') return n
-  const total = i.total_tasks || 0
-  if (total <= 0) return n
-  const remaining = total - ((i.completed_tasks || 0) + (i.failed_tasks || 0))
+  const t = i.total_tasks || 0
+  if (t <= 0) return n
+  const remaining = t - ((i.completed_tasks || 0) + (i.failed_tasks || 0))
   return Math.max(0, Math.min(n, remaining))
 }
 
-// 「运行中沙箱」= 活跃实例（运行中 + 准备中）此刻存活沙箱之和
-const totalRunningPods = computed(() => activeInstances.value.reduce((sum, inst) => sum + effectivePods(inst), 0))
-const failedCount = computed(() => summary.value.failed || 0)
-
-// 每个实例占用 = 当前存活沙箱数 × 单沙箱资源
 function sumResources(list, field) {
   return list.reduce((sum, i) => sum + effectivePods(i) * (i[field] || 0), 0)
 }
+
 const runningCpu = computed(() => sumResources(activeInstances.value, 'cpu_request'))
-const runningCpuLimit = computed(() => sumResources(activeInstances.value, 'cpu_limit'))
+const usedCpuLimit = computed(() => sumResources(activeInstances.value, 'cpu_limit'))
 const runningMem = computed(() => sumResources(activeInstances.value, 'memory_request'))
-const runningMemLimit = computed(() => sumResources(activeInstances.value, 'memory_limit'))
+const usedMemLimit = computed(() => sumResources(activeInstances.value, 'memory_limit'))
 const queuedCpu = computed(() => sumResources(queuedInstances.value, 'cpu_request'))
 const queuedMem = computed(() => sumResources(queuedInstances.value, 'memory_request'))
 
 const usedCpu = runningCpu
-const usedCpuLimit = runningCpuLimit
 const usedMem = runningMem
-const usedMemLimit = runningMemLimit
 const totalCpu = computed(() => resourcePools.value.total_cpu || 0)
 const totalMem = computed(() => resourcePools.value.total_memory_gb || 0)
-// 沙箱并发上限：资源池按机器组派生（Σ 节点数 × 单机可用沙箱数）。老格式池为 0。
 const maxSandboxes = computed(() => resourcePools.value.max_sandboxes || 0)
 
-// 可用 = 总量 - 已用 - 排队；夹到 0，避免三段图例出现负数
+const totalRunningPods = computed(() =>
+  activeInstances.value.reduce((sum, inst) => sum + effectivePods(inst), 0),
+)
+
+const unifiedStats = computed(() =>
+  computeUnifiedDashboardStats({
+    summary: summary.value,
+    chains: chainBatches.value,
+  }),
+)
+
+const totalActiveSandboxes = computed(() => totalRunningPods.value + unifiedStats.value.activeChainSandboxes)
+
 const availCpu = computed(() => Math.max(0, totalCpu.value - runningCpu.value - queuedCpu.value))
 const availMem = computed(() => Math.max(0, totalMem.value - runningMem.value - queuedMem.value))
-const availSandboxes = computed(() =>
-  Math.max(0, maxSandboxes.value - totalRunningPods.value))
+const availSandboxes = computed(() => Math.max(0, maxSandboxes.value - totalActiveSandboxes.value))
 
-// 进度条与主数值同口径（只算已用），排队中的量单独列在右侧图例里
+function calcPercent(used, totalVal) {
+  if (!totalVal) return 0
+  return Math.min(100, Math.max(0, (used / totalVal) * 100))
+}
 const cpuPercent = computed(() => calcPercent(runningCpu.value, totalCpu.value))
 const memPercent = computed(() => calcPercent(runningMem.value, totalMem.value))
-const sandboxPercent = computed(() => calcPercent(totalRunningPods.value, maxSandboxes.value))
-function calcPercent(used, total) {
-  if (!total) return 0
-  return Math.min(100, Math.max(0, (used / total) * 100))
-}
+const sandboxPercent = computed(() => calcPercent(totalActiveSandboxes.value, maxSandboxes.value))
 
 function percentColor(p) {
   if (p >= 90) return '#ef4444'
@@ -538,24 +702,15 @@ function fmtNum(v) {
   const n = Number(v) || 0
   return n % 1 === 0 ? n.toLocaleString() : n.toFixed(1)
 }
-
-// 内存统一用 GiB 展示（与资源池配置同单位），大数值带千分位
 function fmtGi(v) {
   return fmtNum(v) + ' GiB'
 }
 
-const userOptions = computed(() => summary.value.users || [])
+// ==================== 筛选选项与混排计算 ====================
+const harnessFilterOptions = computed(() => mergeHarnessOptions(harnessStore.types, chainBatches.value))
+const userOptions = computed(() => mergeUserOptions(summary.value.users, chainBatches.value))
+const imageOptions = computed(() => mergeImageOptions(summary.value.images, chainBatches.value))
 
-// 镜像下拉：只列当前实例实际用到的镜像，按名称排序。
-// 筛选值用 image_address（同一短名理论上唯一，但地址才是实例里存的原值）。
-const imageOptions = computed(() => {
-  return Object.entries(summary.value.images || {})
-    .map(([value, label]) => ({ value, label: label || value }))
-    .sort((a, b) => a.label.localeCompare(b.label))
-})
-
-// 队列下拉的搜索：按 id 子串过滤候选项（队列常有上百个，纯下拉翻不动）。
-// 「全部 / 未入队」两个固定项始终保留，否则搜到一半就没法清筛选了。
 const matchedQueueOptions = computed(() => {
   const kw = queueSearch.value.trim().toLowerCase()
   if (!kw) return queueOptions.value
@@ -565,11 +720,143 @@ function onQueueFilterInput(val) {
   queueSearch.value = val || ''
 }
 
-// 筛选/排序/分页已改为服务端处理，instances 就是当前页数据
-const pagedInstances = computed(() => instances.value)
+const filteredChains = computed(() =>
+  filterChainTasksForUnifiedList(chainBatches.value, {
+    seqSearch: seqSearch.value,
+    statusFilter: statusFilter.value,
+    queueFilter: queueFilter.value,
+    harnessFilter: harnessFilter.value,
+    imageFilter: imageFilter.value,
+    imageOsFilter: imageOsFilter.value,
+    userFilter: userFilter.value,
+    dateRange: dateRange.value,
+    nameSearch: nameSearch.value,
+  }),
+)
 
-function buildListParams() {
-  const params = { page: currentPage.value, page_size: pageSize.value }
+const mergedPage = computed(() =>
+  mergeAndSliceUnifiedTasks({
+    taskType: taskTypeFilter.value,
+    page: currentPage.value,
+    pageSize: pageSize.value,
+    normalItems: normalWindow.value,
+    normalTotal: normalFilteredTotal.value,
+    normalWindowOffset: normalWindowOffset.value,
+    filteredChains: filteredChains.value,
+  }),
+)
+
+const pagedRows = computed(() => mergedPage.value.items)
+const total = computed(() => mergedPage.value.total)
+
+const emptyDescription = computed(() => {
+  if (taskTypeFilter.value === 'normal') return '暂无普通任务'
+  if (taskTypeFilter.value === 'chain') return '暂无链式编排任务'
+  return '暂无任务'
+})
+
+function setTaskTypeFilter(nextType) {
+  const normalized = normalizeTaskTypeFilter(nextType)
+  if (taskTypeFilter.value === normalized) return
+  taskTypeFilter.value = normalized
+}
+
+function goCreateTask() {
+  if (taskTypeFilter.value === 'chain') {
+    router.push({ path: '/create', query: { mode: 'chain' } })
+  } else {
+    router.push('/create')
+  }
+}
+
+// ==================== URL Query 同步 ====================
+let restoring = false
+let resettingPage = false
+let lastSyncedQueryKey = ''
+
+function serializeQueryObj(q) {
+  return JSON.stringify(
+    Object.keys(q || {})
+      .sort()
+      .map((k) => [k, String(q[k] ?? '')]),
+  )
+}
+
+function syncQuery() {
+  if (restoring) return
+  const q = {}
+  if (taskTypeFilter.value !== 'all') q.type = taskTypeFilter.value
+  if (statusFilter.value) q.status = statusFilter.value
+  if (queueFilter.value) q.queue = queueFilter.value
+  if (harnessFilter.value) q.harness = harnessFilter.value
+  if (imageFilter.value) q.image = imageFilter.value
+  if (imageOsFilter.value) q.imageos = imageOsFilter.value
+  if (userFilter.value) q.user = userFilter.value
+  if (dateRange.value && dateRange.value.length === 2) q.date = dateRange.value.join(',')
+  if (nameSearch.value) q.q = nameSearch.value
+  if (seqSearch.value.trim()) q.seq = seqSearch.value.trim()
+  if (currentPage.value > 1) q.page = String(currentPage.value)
+  if (pageSize.value !== 20) q.size = String(pageSize.value)
+  lastSyncedQueryKey = serializeQueryObj(q)
+  router.replace({ query: q })
+}
+
+function restoreFromQuery() {
+  restoring = true
+  const q = route.query
+  taskTypeFilter.value = normalizeTaskTypeFilter(q.type)
+  statusFilter.value = q.status ? String(q.status) : ''
+  queueFilter.value = q.queue ? String(q.queue) : ''
+  harnessFilter.value = q.harness ? String(q.harness) : ''
+  imageFilter.value = q.image ? String(q.image) : ''
+  imageOsFilter.value = q.imageos ? String(q.imageos) : ''
+  userFilter.value = q.user ? String(q.user) : ''
+  dateRange.value = q.date ? String(q.date).split(',') : null
+  nameSearch.value = q.q ? String(q.q) : ''
+  seqSearch.value = q.seq ? String(q.seq) : ''
+  currentPage.value = q.page ? Number(q.page) || 1 : 1
+  pageSize.value = q.size ? Number(q.size) || 20 : 20
+  lastSyncedQueryKey = serializeQueryObj(q)
+  restoring = false
+}
+
+watch(
+  [taskTypeFilter, statusFilter, queueFilter, harnessFilter, imageFilter, imageOsFilter,
+   userFilter, dateRange, nameSearch, seqSearch, pageSize],
+  () => {
+    if (restoring) return
+    if (currentPage.value !== 1) {
+      resettingPage = true
+      currentPage.value = 1
+      resettingPage = false
+    }
+    syncQuery()
+    loadTasks(false)
+  },
+)
+
+watch([currentPage], () => {
+  if (restoring || resettingPage) return
+  syncQuery()
+  loadTasks(false)
+})
+
+// 外部导航（如旧链接 /native-chains?status=running 重定向到 /dashboard?type=chain&status=running）时同步全部查询参数
+watch(
+  () => route.query,
+  (nextQuery) => {
+    if (restoring) return
+    const nextKey = serializeQueryObj(nextQuery)
+    if (nextKey === lastSyncedQueryKey) return
+    restoreFromQuery()
+    loadTasks(false)
+  },
+  { deep: true },
+)
+
+// ==================== 数据加载 ====================
+function buildNormalFilterParams() {
+  const params = {}
   if (statusFilter.value) params.status = statusFilter.value
   if (queueFilter.value) params.queue = queueFilter.value
   if (harnessFilter.value) params.harness = harnessFilter.value
@@ -585,101 +872,113 @@ function buildListParams() {
   return params
 }
 
-// 筛选/每页条数变化时回到第一页并重新拉取
-watch([statusFilter, queueFilter, harnessFilter, imageFilter, imageOsFilter,
-       userFilter, dateRange, nameSearch, seqSearch, pageSize], () => {
-  if (restoring) return
-  currentPage.value = 1
-  syncQuery()
-  loadInstances()
-})
-watch([currentPage, pageSize], () => {
-  if (restoring) return
-  syncQuery()
-  loadInstances()
-})
-
-// 筛选状态写进 URL query，详情页返回时 query 还在即可恢复筛选态
-let restoring = false
-function syncQuery() {
-  if (restoring) return
-  const q = {}
-  if (statusFilter.value) q.status = statusFilter.value
-  if (queueFilter.value) q.queue = queueFilter.value
-  if (harnessFilter.value) q.harness = harnessFilter.value
-  if (imageFilter.value) q.image = imageFilter.value
-  if (imageOsFilter.value) q.imageos = imageOsFilter.value
-  if (userFilter.value) q.user = userFilter.value
-  if (dateRange.value && dateRange.value.length === 2) q.date = dateRange.value.join(',')
-  if (nameSearch.value) q.q = nameSearch.value
-  if (seqSearch.value.trim()) q.seq = seqSearch.value.trim()
-  if (currentPage.value > 1) q.page = String(currentPage.value)
-  if (pageSize.value !== 20) q.size = String(pageSize.value)
-  router.replace({ query: q })
-}
-function restoreFromQuery() {
-  restoring = true
-  const q = route.query
-  if (q.status) statusFilter.value = String(q.status)
-  if (q.queue) queueFilter.value = String(q.queue)
-  if (q.harness) harnessFilter.value = String(q.harness)
-  if (q.image) imageFilter.value = String(q.image)
-  if (q.imageos) imageOsFilter.value = String(q.imageos)
-  if (q.user) userFilter.value = String(q.user)
-  if (q.date) dateRange.value = String(q.date).split(',')
-  if (q.q) nameSearch.value = String(q.q)
-  if (q.seq) seqSearch.value = String(q.seq)
-  if (q.page) currentPage.value = Number(q.page) || 1
-  if (q.size) pageSize.value = Number(q.size) || 20
-  restoring = false
-}
-
-async function loadInstances() {
-  const isFirstLoad = total.value === 0
-  if (isFirstLoad) loading.value = true
+async function loadTasks(silent = false) {
+  const seq = ++loadSeq
+  const showSpinner = !silent && !hasLoadedOnce.value
+  if (showSpinner) loading.value = true
   try {
-    const [res, sum] = await Promise.all([
-      api.get('/instances', { params: buildListParams() }),
+    // 1. 先同步刷新链式批次 + 普通汇总（并行）
+    const [sumRes, chainsRes] = await Promise.all([
       api.get('/instances/summary', { silent: true }).catch(() => null),
+      listChains({ limit: 500 }, { silent: true }).catch(() => null),
     ])
-    instances.value = res.items || []
-    total.value = res.total || 0
-    if (sum) summary.value = sum
-    // 当前页因数据减少而越界时回退，避免停在空白页
-    const maxPage = Math.max(1, Math.ceil(total.value / pageSize.value))
+    if (seq !== loadSeq) return
+    if (sumRes) summary.value = sumRes
+    if (chainsRes && Array.isArray(chainsRes.items)) {
+      chainBatches.value = chainsRes.items
+    }
+
+    // 2. 按筛选后的链式条数计算普通任务最小拉取计划
+    const currentFilteredChains = filterChainTasksForUnifiedList(chainBatches.value, {
+      seqSearch: seqSearch.value,
+      statusFilter: statusFilter.value,
+      queueFilter: queueFilter.value,
+      harnessFilter: harnessFilter.value,
+      imageFilter: imageFilter.value,
+      imageOsFilter: imageOsFilter.value,
+      userFilter: userFilter.value,
+      dateRange: dateRange.value,
+      nameSearch: nameSearch.value,
+    })
+
+    const plan = computeUnifiedFetchPlan({
+      taskType: taskTypeFilter.value,
+      page: currentPage.value,
+      pageSize: pageSize.value,
+      chainCount: currentFilteredChains.length,
+    })
+
+    if (plan.fetchNormal && plan.requests.length > 0) {
+      const baseParams = buildNormalFilterParams()
+      const responses = await Promise.all(
+        plan.requests.map((req) =>
+          api.get('/instances', {
+            params: { ...baseParams, page: req.page, page_size: req.page_size },
+            silent,
+          }),
+        ),
+      )
+      if (seq !== loadSeq) return
+      const mergedNormal = []
+      let fetchedTotal = 0
+      responses.forEach((res) => {
+        if (Array.isArray(res?.items)) {
+          mergedNormal.push(...res.items)
+        }
+        if (typeof res?.total === 'number') {
+          fetchedTotal = res.total
+        }
+      })
+      normalWindow.value = mergedNormal
+      normalFilteredTotal.value = fetchedTotal
+      normalWindowOffset.value = plan.windowNormalOffset
+    } else if (!plan.fetchNormal) {
+      normalWindow.value = []
+      normalWindowOffset.value = 0
+    }
+
+    hasLoadedOnce.value = true
+
+    const maxPage = mergedPage.value.maxPage
     if (currentPage.value > maxPage) {
       currentPage.value = maxPage
       return
     }
     await loadOverviews()
-  } finally { if (isFirstLoad) loading.value = false }
+  } finally {
+    if (showSpinner && seq === loadSeq) loading.value = false
+  }
 }
 
 async function loadQueueOptions() {
   try {
-    queueOptions.value = await api.get('/queues')
+    queueOptions.value = await api.get('/queues', { silent: true })
   } catch {
     queueOptions.value = []
   }
 }
 
-// 资源池总量来自 settings/sandbox/resource_pools.yaml，只有配置文件变更才需要重读，
-// 因此挂载时加载一次即可，不跟着 10s 轮询。
 async function loadResourcePools() {
   try {
-    resourcePools.value = await api.get('/resource-pools')
+    resourcePools.value = await api.get('/resource-pools', { silent: true })
   } catch {
     resourcePools.value = { total_cpu: 0, total_memory_gb: 0, pools: [] }
   }
 }
 
-// 运行中/准备中实例的概览（剩余时间、下载进度）走批量接口。
-// 之前每个实例单独发一次 /overview，30+ 个实例 → 每轮 30+ 个并发请求；
-// 现在一次请求拿全，后端也只做一遍扫描。
+async function loadChainRole() {
+  try {
+    const opts = await getChainOptions({ silent: true })
+    if (opts?.role) serverRole.value = opts.role
+  } catch {
+    // 降级使用 authStore.role
+  }
+}
+
 async function loadOverviews() {
-  const ids = instances.value
-    .filter(i => i.status === 'running' || i.status === 'preparing')
-    .map(i => i.id)
+  const ids = pagedRows.value
+    .filter((row) => row.task_kind === TASK_KIND_NORMAL && (row.status === 'running' || row.status === 'preparing'))
+    .map((row) => row.id)
   if (!ids.length) {
     timeEstimates.value = {}
     prepareProgress.value = {}
@@ -699,6 +998,7 @@ async function loadOverviews() {
   prepareProgress.value = res.prepare_progress || {}
 }
 
+// ==================== 格式化与列辅助 ====================
 function formatDuration(seconds) {
   if (seconds == null) return ''
   const s = Math.round(seconds)
@@ -709,22 +1009,31 @@ function formatDuration(seconds) {
   return `~${m}min`
 }
 
-function statusColor(s) {
-  return { running: 'success', preparing: 'warning', queued: 'warning', completed: 'info', finished: 'warning', stopped: 'danger', failed: 'danger', created: '' }[s] || ''
-}
-function statusText(s) {
-  return { running: '运行中', preparing: '准备中', queued: '排队中', completed: '已完成', finished: '已结束', stopped: '已停止', failed: '失败', created: '待启动' }[s] || s
+function doneTaskColor(row) {
+  const done = Math.max(row.done_trajs ?? 0, row.done_tasks ?? 0)
+  const ok = row.completed_tasks ?? 0
+  if (!done) return ok ? '#d97706' : 'var(--text-muted)'
+  return done < ok * 0.9 ? '#d97706' : '#059669'
 }
 
-// 队列位置：显示「在当前排队队列里的名次」，而不是绝对序号。
-// queue_position 是只增不减的序号（每次「启动」重新入队都会 +1），会有空洞，
-// 直接显示会误导（例如队里第 4 个任务却显示 9）。这里算出名次，与设计图的
-// 「1 (等待中)」一致。
-//
-// 排序口径必须与调度器（queue_scheduler._try_claim_next）完全一致：
-//   ORDER BY queue_priority DESC, queue_position ASC
-// 只按 position 排的话，插队任务会被算成名次靠后，与它「下一个就被放行」的实际
-// 行为相反 —— 用户插完队看到名次反而变大，会以为没生效。
+function doneMerged(row) {
+  return Math.max(row.done_trajs ?? 0, row.done_tasks ?? 0)
+}
+
+function doneMergedTip(row) {
+  const traj = row.done_trajs ?? 0
+  const recs = row.done_tasks ?? 0
+  const done = Math.max(traj, recs)
+  const ok = row.completed_tasks ?? 0
+  const gap = ok - done
+  const src = `来源：本地日志 ${recs} / OBS 统计 ${traj}`
+  if (gap > 0) {
+    return `DONE ${done} / 成功 ${ok}（差 ${gap} 个：流水线跑通但 agent 没打出【Task_Done】，`
+      + `多为撞最大轮次或 agent 自判失败）\n${src}`
+  }
+  return `DONE ${done}：assistant 在回复末尾打出【Task_Done】的任务数\n${src}`
+}
+
 function queuePositionLabel(row) {
   const waiting = (summary.value.queued || [])
     .filter(i => i.queue_id === row.queue_id && i.status === 'queued')
@@ -734,18 +1043,15 @@ function queuePositionLabel(row) {
   const rank = waiting.findIndex(i => i.id === row.id) + 1
   return rank > 0 ? `${rank} (等待中)` : '-'
 }
-// 已插队标记：名次本身看不出「为什么排第一」，列表里补一个角标说明
+
 function isJumped(row) {
   return (row.queue_priority || 0) > 0
 }
-function harnessColor(t) { return harnessStore.color(t) }
+
 function harnessTagStyle(t) { return harnessStore.tagStyle(t) }
 function harnessLabel(t) { return harnessStore.label(t) }
-function progress(row) {
-  // total=0 有两种含义，不能一律当 0%：
-  //   1) 重跑实例继承了源实例的全部成功任务，本次没有活可干（total 减完为 0）；
-  //   2) 还没统计出任务数（preparing/qeueued，界面另有提示）。
-  // 前者是终态，一条进度都不该显示成 0%。
+
+function normalProgress(row) {
   if (!row.total_tasks) {
     const terminal = ['completed', 'finished', 'stopped'].includes(row.status)
     const nothingToDo = (row.completed_tasks + row.failed_tasks) === 0
@@ -754,51 +1060,187 @@ function progress(row) {
   return Math.round(((row.completed_tasks + row.failed_tasks) / row.total_tasks) * 100)
 }
 
-async function startInstance(id) { await api.post(`/instances/${id}/start`); ElMessage.success('已启动'); loadInstances() }
-async function stopInstance(id) { await ElMessageBox.confirm('确认停止该实例？', '提示', { type: 'warning' }); await api.post(`/instances/${id}/stop`); ElMessage.success('已停止'); loadInstances() }
-async function retryFailed(id) { router.push(`/create?copy_from=${id}&copy_complete_from=${id}`) }
-async function deleteInstance(id) { await ElMessageBox.confirm('确认删除该实例？配置文件也会被删除。', '提示', { type: 'warning' }); await api.delete(`/instances/${id}`); ElMessage.success('已删除'); loadInstances() }
+function chainProgressInfo(row) {
+  return computeChainBatchProgress(row)
+}
 
-function handleCommand(cmd, row) {
+function firstStagePass(row) {
+  if (row?.first_stage_pass_count !== undefined && row?.first_stage_pass_count !== null) {
+    return Number(row.first_stage_pass_count) || 0
+  }
+  return Number(row?.funnel?.[0]?.pass_count ?? row?.case_counts?.completed ?? 0) || 0
+}
+
+function chainFailedTotal(row) {
+  return (Number(row?.case_counts?.failed) || 0) + (Number(row?.case_counts?.rejected) || 0)
+}
+
+function chainDoneColor(row) {
+  const done = Number(row?.case_counts?.completed) || 0
+  const ok = firstStagePass(row)
+  if (!done) return ok ? '#d97706' : 'var(--text-muted)'
+  return done < ok * 0.9 ? '#d97706' : '#059669'
+}
+
+function chainDoneTip(row) {
+  const done = Number(row?.case_counts?.completed) || 0
+  const rejected = Number(row?.case_counts?.rejected) || 0
+  const failed = Number(row?.case_counts?.failed) || 0
+  const archived = Number(row?.archive_summary?.archived_count) || 0
+  return `全链通过 ${done} 题 · 质检拒收 ${rejected} 题 · 执行异常 ${failed} 题 · 已归档 ${archived} 题`
+}
+
+// ==================== 导航与操作 ====================
+function goRowDetail(row, tab = '') {
+  if (row.task_kind === TASK_KIND_CHAIN) {
+    const path = `/native-chains/${encodeURIComponent(row.id)}`
+    if (tab) router.push({ path, query: { tab } })
+    else router.push(path)
+    return
+  }
+  const path = `/instance/${encodeURIComponent(row.id)}`
+  if (tab) router.push({ path, query: { tab } })
+  else router.push(path)
+}
+
+async function startInstance(row) {
+  opLoadingId.value = row.row_key
+  try {
+    await api.post(`/instances/${row.id}/start`)
+    ElMessage.success('已启动')
+    await loadTasks(true)
+  } finally {
+    opLoadingId.value = ''
+  }
+}
+
+async function stopInstance(row) {
+  try {
+    await ElMessageBox.confirm('确认停止该实例？', '提示', { type: 'warning' })
+  } catch { return }
+  opLoadingId.value = row.row_key
+  try {
+    await api.post(`/instances/${row.id}/stop`)
+    ElMessage.success('已停止')
+    await loadTasks(true)
+  } finally {
+    opLoadingId.value = ''
+  }
+}
+
+function retryFailedNormal(row) {
+  router.push({ path: '/create', query: { mode: 'normal', copy_from: row.id, copy_complete_from: row.id } })
+}
+
+async function deleteInstance(row) {
+  try {
+    await ElMessageBox.confirm('确认删除该实例？配置文件也会被删除。', '提示', { type: 'warning' })
+  } catch { return }
+  opLoadingId.value = row.row_key
+  try {
+    await api.delete(`/instances/${row.id}`)
+    ElMessage.success('已删除')
+    await loadTasks(true)
+  } finally {
+    opLoadingId.value = ''
+  }
+}
+
+async function jumpTask(row) {
+  opLoadingId.value = row.row_key
+  try {
+    await api.post(`/queues/${encodeURIComponent(row.queue_id)}/tasks/${encodeURIComponent(row.id)}/jump`)
+    ElMessage.success('已插队，将优先放行')
+    await loadTasks(true)
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '插队失败')
+  } finally {
+    opLoadingId.value = ''
+  }
+}
+
+async function cancelJumpTask(row) {
+  opLoadingId.value = row.row_key
+  try {
+    await api.post(`/queues/${encodeURIComponent(row.queue_id)}/tasks/${encodeURIComponent(row.id)}/cancel-jump`)
+    ElMessage.success('已取消插队')
+    await loadTasks(true)
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '取消插队失败')
+  } finally {
+    opLoadingId.value = ''
+  }
+}
+
+function handleNormalCommand(cmd, row) {
   const actions = {
-    copy: () => router.push(`/create?copy_from=${row.id}`),
-    start: () => startInstance(row.id),
-    stop: () => stopInstance(row.id),
-    retry: () => retryFailed(row.id),
-    delete: () => deleteInstance(row.id),
+    copy: () => router.push({ path: '/create', query: { mode: 'normal', copy_from: row.id } }),
+    start: () => startInstance(row),
+    stop: () => stopInstance(row),
+    retry: () => retryFailedNormal(row),
+    delete: () => deleteInstance(row),
     jump: () => jumpTask(row),
     cancelJump: () => cancelJumpTask(row),
   }
   actions[cmd]?.()
 }
 
-// 插队 / 取消插队：成功后立即重拉列表，否则首页要等下一轮 20s 轮询才更新名次，
-// 用户点完看不到变化会以为没生效。
-async function jumpTask(row) {
-  try {
-    await api.post(`/queues/${encodeURIComponent(row.queue_id)}/tasks/${encodeURIComponent(row.id)}/jump`)
-    ElMessage.success('已插队，将优先放行')
-    loadInstances()
-  } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '插队失败')
+async function doChainAction(action, row) {
+  if (!row?.id) return
+  if (action === 'cancel' || action === 'delete') {
+    const label = action === 'cancel' ? '停止并取消该链式任务' : '删除该链式任务记录'
+    try {
+      await ElMessageBox.confirm(`确认${label}（${row.name} / ${row.id}）？`, '提示', { type: 'warning' })
+    } catch { return }
   }
-}
-async function cancelJumpTask(row) {
+  opLoadingId.value = row.row_key
   try {
-    await api.post(`/queues/${encodeURIComponent(row.queue_id)}/tasks/${encodeURIComponent(row.id)}/cancel-jump`)
-    ElMessage.success('已取消插队')
-    loadInstances()
-  } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '取消插队失败')
+    if (action === 'start') {
+      await startChain(row.id)
+      ElMessage.success('已启动')
+    } else if (action === 'pause') {
+      await pauseChain(row.id)
+      ElMessage.success('已暂停')
+    } else if (action === 'resume') {
+      await resumeChain(row.id)
+      ElMessage.success('已恢复执行')
+    } else if (action === 'cancel') {
+      await cancelChain(row.id)
+      ElMessage.success('已取消')
+    } else if (action === 'delete') {
+      await deleteChain(row.id)
+      ElMessage.success('已删除')
+    }
+    await loadTasks(true)
+  } catch {
+    // interceptor 已提示
+  } finally {
+    opLoadingId.value = ''
   }
 }
 
-// 轮询间隔从 10s 放宽到 20s：首页数据本身不是秒级敏感，而每轮都要拉
-// 1000+ 条实例，间隔减半等于后端负载减半。标签页隐藏时暂停，切回时补拉一次。
+function handleChainCommand(cmd, row) {
+  const actions = {
+    openObs: () => {
+      if (row.obs_browser_url) window.open(row.obs_browser_url, '_blank', 'noopener,noreferrer')
+    },
+    copy: () => router.push({ path: '/create', query: { mode: 'chain', copy_from: row.id } }),
+    sameTemplate: () => router.push({ path: '/create', query: { mode: 'chain', template_id: row.config_template_id } }),
+    start: () => doChainAction('start', row),
+    resume: () => doChainAction('resume', row),
+    pause: () => doChainAction('pause', row),
+    cancel: () => doChainAction('cancel', row),
+    rerun: () => router.push({ path: `/native-chains/${encodeURIComponent(row.id)}`, query: { tab: 'outputs', rerun: '1' } }),
+    delete: () => doChainAction('delete', row),
+  }
+  actions[cmd]?.()
+}
+
+// ==================== 轮询 ====================
 const POLL_INTERVAL = 20000
 function startPolling() {
   stopPolling()
-  timer = setInterval(loadInstances, POLL_INTERVAL)
+  timer = setInterval(() => loadTasks(true), POLL_INTERVAL)
 }
 function stopPolling() {
   if (timer) { clearInterval(timer); timer = null }
@@ -807,7 +1249,7 @@ function handleVisibility() {
   if (document.hidden) {
     stopPolling()
   } else {
-    loadInstances()
+    loadTasks(true)
     startPolling()
   }
 }
@@ -816,9 +1258,10 @@ onMounted(() => {
   restoreFromQuery()
   document.addEventListener('visibilitychange', handleVisibility)
   harnessStore.load()
-  loadInstances()
+  loadTasks(false)
   loadQueueOptions()
   loadResourcePools()
+  loadChainRole()
   startPolling()
 })
 onUnmounted(() => {
@@ -828,7 +1271,17 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; }
+.header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 20px;
+}
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
 h2 { color: var(--text-primary); font-size: 24px; font-weight: 700; }
 
 /* ===== 当前资源使用情况 ===== */
@@ -838,7 +1291,7 @@ h2 { color: var(--text-primary); font-size: 24px; font-weight: 700; }
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-sm);
   padding: 16px 20px 18px;
-  margin-bottom: 20px;
+  margin-bottom: 18px;
 }
 .resource-panel-head {
   display: flex; align-items: baseline; justify-content: space-between;
@@ -886,19 +1339,154 @@ h2 { color: var(--text-primary); font-size: 24px; font-weight: 700; }
 .legend-row b { margin-left: auto; font-weight: 600; color: var(--text-primary); padding-left: 10px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
 
-/* 任务卡已改成与「沙箱并发」同构（resource-main + legend），不再需要
-   .task-stats / .task-stat* 这套独立网格样式。 */
-
-@media (max-width: 1400px) {
-  /* 四张卡挤一行会压扁数值，先退成两行两列 */
+@media (max-width: 1480px) {
   .resource-panel-body { grid-template-columns: 1fr 1fr; }
 }
-@media (max-width: 1200px) {
+@media (max-width: 1100px) {
   .resource-panel-body { grid-template-columns: 1fr; }
 }
 
+/* ===== 任务类型筛选栏 ===== */
+.type-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.type-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #fff;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  padding: 4px;
+  box-shadow: var(--shadow-sm);
+}
+.type-pill {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 14px;
+  border-radius: 7px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  transition: all 0.16s ease;
+}
+.type-pill:hover {
+  color: var(--text-primary);
+  background: #f1f5f9;
+}
+.type-pill.active {
+  background: var(--accent-gradient);
+  color: #fff;
+  font-weight: 600;
+  box-shadow: 0 2px 6px rgba(99, 102, 241, 0.28);
+}
+.type-pill-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  color: inherit;
+}
+.type-pill.active .type-pill-count {
+  background: rgba(255, 255, 255, 0.24);
+  color: #fff;
+}
+
 .filter-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
-/* 镜像名偏长（multiharness:26.10.12-test-trajfix-1021），超出省略，完整地址看 tooltip */
+
+.kind-tag {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.kind-tag-chain {
+  background: #eef2ff !important;
+  color: #4f46e5 !important;
+  border-color: #c7d2fe !important;
+}
+.kind-tag-normal {
+  background: #f8fafc !important;
+  color: #475569 !important;
+  border-color: #cbd5e1 !important;
+}
+
+.task-name-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.task-name-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.task-name-link {
+  font-weight: 600;
+  min-width: 0;
+  max-width: 100%;
+  justify-content: flex-start;
+}
+.task-name-link :deep(.el-link__inner) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stage-chip {
+  flex: 0 0 auto;
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px solid #e2e8f0;
+}
+.stage-chip-active {
+  background: #eef2ff;
+  color: #4f46e5;
+  border-color: #c7d2fe;
+}
+.task-name-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mono-sub {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.tpl-sub {
+  margin-left: 4px;
+}
+.progress-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.active-sbx-hint {
+  color: #6366f1;
+  font-weight: 600;
+}
+.archive-hint {
+  color: #059669;
+}
 .img-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .mono-num { font-size: 13px; font-variant-numeric: tabular-nums; color: var(--text-secondary); white-space: nowrap; }
 .pagination-bar { display: flex; justify-content: flex-end; margin-top: 16px; }

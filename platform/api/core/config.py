@@ -79,10 +79,53 @@ class Settings(BaseSettings):
     EXPORT_BASE: str = ""
     EXPORT_ACCESS_KEY: str = ""
 
-    # Git 来源代码仓的拉取凭据（单个全局 token，私有仓必填，公开仓可留空）。
-    # 只在 code_repo_sync 里拼进 clone URL，不入库、不进日志、报错前先脱敏。
-    # 按仓独立凭据等以后有需要再说，现在全局一个够用。
+    # Git 来源代码仓的拉取凭据（按主机隔离，绝不跨域名发送；不入库、不落 .git/config、
+    # 不进命令行参数与日志、报错前先全量脱敏）。
+    # - GITHUB_TOKEN：仅发往 GITHUB_HOSTS（默认 github.com 及其子域）；
+    # - FORGEJO_TOKEN / FORGEJO_TOKEN_FILE：仅发往 FORGEJO_HOSTS（默认 git.example.com），
+    #   支持可选 FORGEJO_USERNAME（留空按 Gitea/Forgejo 规范以 token 作为 Basic 用户名）；
+    # - GIT_HOST_TOKENS：通用多主机映射（JSON 对象或分号/换行分隔的 host=token / host=user:token），
+    #   优先级高于 FORGEJO_TOKEN / GITHUB_TOKEN。
     GITHUB_TOKEN: str = ""
+    GITHUB_HOSTS: str = "github.com"
+    FORGEJO_TOKEN: str = ""
+    FORGEJO_TOKEN_FILE: str = ""
+    FORGEJO_USERNAME: str = ""
+    FORGEJO_HOSTS: str = "git.example.com"
+    GIT_HOST_TOKENS: str = ""
+
+    # SIT 认证 release-tag 准入正则白名单（分号或换行分隔，也支持 JSON 数组字符串；
+    # 留空时使用 code_repo_sync.DEFAULT_RELEASE_TAG_PATTERNS）。
+    RELEASE_TAG_PATTERNS: str = ""
+
+    @property
+    def release_tag_patterns(self) -> tuple[str, ...]:
+        raw = (self.RELEASE_TAG_PATTERNS or "").strip()
+        if not raw:
+            return ()
+        if raw.startswith("["):
+            import json
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return tuple(str(p).strip() for p in parsed if str(p).strip())
+            except ValueError:
+                pass
+        sep = "\n" if "\n" in raw else (";" if ";" in raw else ",")
+        return tuple(p.strip() for p in raw.split(sep) if p.strip())
+
+    # ===== 统一批跑入口与鉴权配置（HIVE 账号核心 V1） =====
+    # 同源登录态 Cookie 名称（辅助 EventSource / iframe / 跨子页免二次登录，
+    # Authorization: Bearer 头始终优先）。
+    AUTH_COOKIE_NAME: str = "hive_access_token"
+    # 统一入口反向代理下游地址（留空表示独立 HIVE 模式，不启用对应子模块代理）
+    UNIFIED_QC_URL: str = ""
+    UNIFIED_PIPELINE_URL: str = ""
+    UNIFIED_QC_PREVIEW_URL: str = ""
+    # 外围只读工具外链（留空则前端不显示或置灰）
+    EXTERNAL_OBS_URL: str = ""
+    EXTERNAL_CONFIG_URL: str = ""
+    EXTERNAL_TRAJ_URL: str = ""
 
     class Config:
         env_file = ".env"

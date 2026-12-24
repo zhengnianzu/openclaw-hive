@@ -1107,9 +1107,8 @@ const form = ref({
     model_id: '',
     model_api_type: '',
     suffix_api_keys: true,
-    // 批量默认开本地代理：模型流量经本地端口转发、轨迹日志才完整。
-    // 单任务那边也是默认开启的，这里跟它对齐。
-    proxy_enable: true,
+    // 批量本地代理与单任务口径对齐，维持主仓默认关闭（TEAM-333）。
+    proxy_enable: false,
     api_wait_enabled: true,
     agents: [],
     sandbox_config_id: 0,
@@ -2235,16 +2234,15 @@ async function prefillFromCopy(batchId) {
     // 通用参数
     const common = saved
     if (common && typeof common === 'object') {
-      for (const k of ('concurrent_num','max_ttl_second','start_index','suffix_api_keys','proxy_enable','api_wait_enabled')) {
+      for (const k of ['concurrent_num', 'max_ttl_second', 'start_index', 'suffix_api_keys', 'proxy_enable', 'api_wait_enabled']) {
         if (common[k] !== undefined && common[k] !== null) form.value.common[k] = common[k]
       }
-      // 本地网关：与单实例「复制」一致，老实验继承来的 false 不算用户显式关闭，
-      // 复制一律回到默认开启；真要关再自己切。
-      form.value.common.proxy_enable = true
+      // 本地网关维持主仓策略：复制时保留源实验配置（历史缺失时回落默认关闭）。
+      form.value.common.proxy_enable = Boolean(common.proxy_enable)
       form.value.common.sandbox_config_id = common.sandbox_config_id ?? 0
       form.value.common.code_repo_id = common.code_repo_id ?? null
       // 环境变量配置：留空/关闭 = 不干预
-      for (const k of ('serper_api_url','serper_api_key','image_reading','vl_api_url','vl_api_key','vl_model_id')) {
+      for (const k of ['serper_api_url', 'serper_api_key', 'image_reading', 'vl_api_url', 'vl_api_key', 'vl_model_id']) {
         if (common[k] !== undefined && common[k] !== null) form.value.common[k] = common[k]
       }
       if (Array.isArray(common.extra_envs)) {

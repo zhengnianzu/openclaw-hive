@@ -1,4 +1,9 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
+import {
+  buildNativeChainCreateRedirect,
+  buildNativeChainsRedirect,
+  resolveRouteGuard,
+} from '../utils/navigationHelpers'
 
 const routes = [
   { path: '/login', name: 'Login', component: () => import('../views/Login.vue') },
@@ -9,8 +14,38 @@ const routes = [
     redirect: '/dashboard',
     children: [
       { path: 'dashboard', name: 'Dashboard', component: () => import('../views/Dashboard.vue') },
+      // 批跑录入与审批（TEAM-329）：仅对管理员（role === 'admin'）可见与放行
+      {
+        path: 'qc-submit',
+        name: 'QcSubmit',
+        component: () => import('../views/UnifiedModuleFrame.vue'),
+        meta: {
+          adminOnly: true,
+          fullBleed: true,
+          unifiedModule: 'qc_submit',
+          unifiedTitle: '批跑录入与审批',
+          unifiedDesc: '需求提交、V4 门禁、Lego 转化、管理员审批与排队启动',
+        },
+      },
+      // 已下线前端页面（TEAM-329）：保留平滑回落重定向，避免历史书签白屏或 404
+      { path: 'qc-console', redirect: '/dashboard' },
+      { path: 'qc-console/:pathMatch(.*)*', redirect: '/dashboard' },
+      { path: 'pipeline-sandbox', redirect: '/dashboard' },
+      { path: 'pipeline-sandbox/:pathMatch(.*)*', redirect: '/dashboard' },
+      // 原生链式编排已合并入「任务管理」（TEAM-329 方案 A）：
+      // - /native-chains 与 /chains 列表页重定向至 /dashboard?type=chain（保留原 query）
+      // - /native-chains/create 与 /chains/create 重定向至统一新建页 /create?mode=chain
+      // - /native-chains/:id 继续直达独立详情页，保证外部通知与书签 100% 不断链
+      // native-chains/create 必须排在 native-chains/:id 之前，否则 "create" 会被当成 batchId
+      { path: 'native-chains', redirect: to => buildNativeChainsRedirect(to.query) },
+      { path: 'native-chains/create', redirect: to => buildNativeChainCreateRedirect(to.query) },
+      { path: 'native-chains/:id', name: 'NativeChainDetail', component: () => import('../views/NativeChainDetail.vue') },
+      { path: 'chains', redirect: to => buildNativeChainsRedirect(to.query) },
+      { path: 'chains/create', redirect: to => buildNativeChainCreateRedirect(to.query) },
+      { path: 'chains/:id', redirect: to => ({ path: `/native-chains/${to.params.id}`, query: to.query }) },
       { path: 'analytics', name: 'Analytics', component: () => import('../views/Analytics.vue'), meta: { operatorOnly: true } },
-      { path: 'create', name: 'Create', component: () => import('../views/CreateInstance.vue') },
+      // 统一任务新建页（TEAM-329）：支持在页面顶部一键切换「普通任务」与「链式编排」
+      { path: 'create', name: 'Create', component: () => import('../views/CreateTask.vue'), meta: { operatorOnly: true } },
       { path: 'queues', name: 'Queues', component: () => import('../views/Queues.vue'), meta: { operatorOnly: true } },
       // 批量实验：同一测试集 × N 个 Harness 的横向评测。
       // batch/new 必须排在 batch/:id 之前，否则 "new" 会被当成实验 id（同 wiki 的坑）。
@@ -42,7 +77,11 @@ const routes = [
       { path: 'issues/oncall', name: 'IssueOncall', component: () => import('../views/OncallManage.vue'), meta: { adminOnly: true } },
       { path: 'issues/:id', name: 'IssueDetail', component: () => import('../views/IssueDetail.vue') },
       { path: 'notifications', name: 'NotificationCenter', component: () => import('../views/NotificationCenter.vue') },
+      // 版本更新日志（TEAM-332）：所有登录角色可读，不设 operatorOnly
+      { path: 'changelog', name: 'Changelog', component: () => import('../views/Changelog.vue') },
       { path: 'settings', name: 'SettingsOverview', component: () => import('../views/SettingsOverview.vue') },
+      // 兜底：未知子路径回落至任务管理，避免白屏
+      { path: ':pathMatch(.*)*', redirect: '/dashboard' },
     ],
   },
 ]
@@ -50,29 +89,15 @@ const routes = [
 const router = createRouter({ history: createWebHashHistory(), routes })
 
 router.beforeEach((to, from, next) => {
-  const token = localStorage.getItem('token')
-  if (to.name !== 'Login' && to.name !== 'Register' && !token) {
-    next({ name: 'Login' })
+  const redirectTarget = resolveRouteGuard({
+    toName: to.name,
+    toMeta: to.meta,
+    token: localStorage.getItem('token'),
+    role: localStorage.getItem('role'),
+  })
+  if (redirectTarget) {
+    next(redirectTarget)
     return
-  }
-  // 角色守卫只是防误触（role 取自 localStorage），真正的边界在后端。
-  // 未登录时放过，交给上面的登录跳转。
-  // 退回 Dashboard：它对所有角色可见，是唯一所有人都进得去的落点。
-  if (to.meta?.adminOnly && token && localStorage.getItem('role') !== 'admin') {
-    next({ name: 'Dashboard' })
-    return
-  }
-  // operatorOnly：admin + operator 放行（viewer 不行）。覆盖资源看板/队列/
-  // 镜像/代码仓/沙箱配置，以及文档中心的新建与编辑 —— 和侧边栏的
-  // isOperator 条件一一对应，菜单隐藏之外再挡住直接输 URL。
-  // 文档编辑页的「只能改自己的」由后端 _load_owned 判定，这里拿不到文档归属，
-  // 不做前端预判 —— 越权时后端 403，编辑页会提示并退回。
-  if (to.meta?.operatorOnly && token) {
-    const role = localStorage.getItem('role')
-    if (role !== 'admin' && role !== 'operator') {
-      next({ name: 'Dashboard' })
-      return
-    }
   }
   next()
 })

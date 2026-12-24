@@ -25,7 +25,17 @@
             </template>
           </el-table-column>
           <el-table-column prop="id" label="队列名称" min-width="120" />
-          <el-table-column label="当前运行/并发量" width="130" align="center">
+          <el-table-column label="沙箱并发配额" width="140" align="center">
+            <template #default="{row}">
+              <el-tooltip :content="quotaDisplay(row).tooltip" placement="top">
+                <span v-if="quotaDisplay(row).hasLimit" class="mono">
+                  {{ quotaDisplay(row).active }} / {{ quotaDisplay(row).cap }}
+                </span>
+                <el-tag v-else type="info" size="small" effect="plain">不限</el-tag>
+              </el-tooltip>
+            </template>
+          </el-table-column>
+          <el-table-column label="传统任务槽位" width="110" align="center">
             <template #default="{row}">{{ row.active_tasks }} / {{ row.effective_concurrent }}</template>
           </el-table-column>
           <el-table-column label="排队任务数" width="100" align="center">
@@ -46,7 +56,13 @@
         <div v-if="picked" class="q-detail">
           <div class="q-detail-title">队列详情：{{ picked.id }}</div>
           <div class="q-detail-stats">
-            <span>并发量：<b>{{ picked.effective_concurrent }}</b></span>
+            <span>
+              软隔离并发配额：<b>{{ quotaDisplay(picked).capLabel }}</b>
+              <template v-if="quotaDisplay(picked).hasLimit || quotaDisplay(picked).active > 0">
+                （已占 {{ quotaDisplay(picked).active }}<template v-if="quotaDisplay(picked).queued > 0">，排队 {{ quotaDisplay(picked).queued }}</template>）
+              </template>
+            </span>
+            <span>传统任务槽位：<b>{{ picked.effective_concurrent }}</b></span>
             <span>当前运行任务：<b>{{ picked.active_tasks }}</b></span>
             <span>排队中任务：<b>{{ picked.queued_tasks }}</b></span>
           </div>
@@ -83,7 +99,7 @@
 
       <!-- ========== 新建队列 ========== -->
       <el-tab-pane label="新建队列" name="create">
-        <el-form :model="newQueue" label-width="90px" style="max-width:520px">
+        <el-form :model="newQueue" label-width="120px" style="max-width:580px">
           <el-form-item label="队列名称" required>
             <el-input v-model="newQueue.id" maxlength="50" placeholder="例如 queue1" show-word-limit />
             <div v-if="dupMsg" class="q-dup-error">
@@ -93,9 +109,41 @@
               <el-icon><CircleCheckFilled /></el-icon> 队列名称可用
             </div>
           </el-form-item>
-          <el-form-item label="并发量" required>
-            <el-input-number v-model="newQueue.max_concurrent" :min="1" :max="99" />
-            <div class="q-hint">本队列同时运行的最大任务数；实际生效 = min(全局上限, 该值)</div>
+          <el-form-item label="软隔离并发上限">
+            <div class="q-quota-row">
+              <el-input-number
+                v-model="newQueue.max_concurrency"
+                :min="0"
+                :step="1"
+                :precision="0"
+                :value-on-clear="0"
+                controls-position="right"
+                style="width:180px"
+              />
+              <el-tag v-if="!newQueue.max_concurrency" type="info" size="small" effect="plain">
+                不限（取消队列软隔离上限）
+              </el-tag>
+              <el-tag v-else type="primary" size="small" effect="plain">
+                上限 {{ newQueue.max_concurrency }} 路沙箱
+              </el-tag>
+            </div>
+            <div class="q-presets">
+              <el-button
+                v-for="val in QUEUE_MAX_CONCURRENCY_PRESETS"
+                :key="val"
+                size="small"
+                :type="Number(newQueue.max_concurrency || 0) === val ? 'primary' : 'default'"
+                :plain="Number(newQueue.max_concurrency || 0) === val"
+                @click="newQueue.max_concurrency = val"
+              >
+                {{ val === 0 ? '不限 (0)' : val }}
+              </el-button>
+            </div>
+            <div class="q-hint">{{ QUEUE_MAX_CONCURRENCY_HELPER }}</div>
+          </el-form-item>
+          <el-form-item label="传统任务槽位" required>
+            <el-input-number v-model="newQueue.max_concurrent" :min="1" :max="99" :precision="0" />
+            <div class="q-hint">{{ LEGACY_MAX_CONCURRENT_HELPER }}</div>
           </el-form-item>
           <el-form-item label="长尾跳过">
             <el-switch v-model="newQueue.tail_skip_enabled" />
@@ -131,6 +179,16 @@ import { ref, computed, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { CircleCloseFilled, CircleCheckFilled } from '@element-plus/icons-vue'
 import api from '../api'
+import {
+  LEGACY_MAX_CONCURRENT_HELPER,
+  QUEUE_MAX_CONCURRENCY_HELPER,
+  QUEUE_MAX_CONCURRENCY_PRESETS,
+  buildCreateQueuePayload,
+  createDefaultQueueForm,
+  formatQueueMaxConcurrency,
+  getQueueStatus,
+  matchesQueueStatusFilter,
+} from '../utils/queueHelpers'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -155,7 +213,7 @@ const picked = ref(null)
 const pickedTasks = ref([])
 const loadingTasks = ref(false)
 
-const newQueue = ref({ id: '', max_concurrent: 1, description: '', tail_skip_enabled: false, tail_skip_percent: 10 })
+const newQueue = ref(createDefaultQueueForm())
 const creating = ref(false)
 const dupMsg = ref('')
 
@@ -165,7 +223,7 @@ watch(() => props.modelValue, (open) => {
     pickedId.value = props.selectedId || ''
     picked.value = null
     pickedTasks.value = []
-    newQueue.value = { id: '', max_concurrent: 1, description: '', tail_skip_enabled: false, tail_skip_percent: 10 }
+    newQueue.value = createDefaultQueueForm()
     dupMsg.value = ''
     loadQueues()
   }
@@ -194,24 +252,20 @@ const creatorOptions = computed(() => {
 const filteredQueues = computed(() => queues.value.filter(q => {
   if (search.value && !q.id.toLowerCase().includes(search.value.toLowerCase())) return false
   if (creatorF.value && q.created_by !== creatorF.value) return false
-  if (statusF.value) {
-    const full = q.active_tasks >= q.effective_concurrent
-    if (statusF.value === 'full' && !full) return false
-    if (statusF.value === 'running' && !(q.active_tasks > 0 && !full)) return false
-    if (statusF.value === 'idle' && q.active_tasks !== 0) return false
-  }
+  if (statusF.value && !matchesQueueStatusFilter(q, statusF.value)) return false
   return true
 }))
 
 const canCreate = computed(() => !!newQueue.value.id && !dupMsg.value)
 
+function quotaDisplay(q) {
+  return formatQueueMaxConcurrency(q)
+}
 function queueStatusType(q) {
-  if (q.active_tasks >= q.effective_concurrent) return 'danger'
-  return q.active_tasks > 0 ? 'success' : 'info'
+  return getQueueStatus(q).tagType
 }
 function queueStatusText(q) {
-  if (q.active_tasks >= q.effective_concurrent) return '已满'
-  return q.active_tasks > 0 ? '运行中' : '空闲'
+  return getQueueStatus(q).text
 }
 function taskStatusType(s) {
   return { running: 'success', preparing: 'warning', queued: 'warning', completed: 'info', finished: 'warning', stopped: 'danger', failed: 'danger' }[s] || ''
@@ -263,18 +317,16 @@ function confirmPick() {
 
 async function createQueue() {
   if (!canCreate.value) return
+  const { payload, error } = buildCreateQueuePayload(newQueue.value)
+  if (error || !payload) {
+    ElMessage.warning(error || '队列配置无效')
+    return
+  }
   creating.value = true
   try {
-    await api.post('/queues', {
-      id: newQueue.value.id,
-      name: newQueue.value.id,
-      max_concurrent: newQueue.value.max_concurrent,
-      description: newQueue.value.description,
-      tail_skip_enabled: newQueue.value.tail_skip_enabled,
-      tail_skip_percent: newQueue.value.tail_skip_percent,
-    })
-    ElMessage.success(`队列 ${newQueue.value.id} 创建成功`)
-    emit('picked', newQueue.value.id)
+    await api.post('/queues', payload)
+    ElMessage.success(`队列 ${payload.id} 创建成功`)
+    emit('picked', payload.id)
     visible.value = false
   } catch (e) {
     dupMsg.value = e?.response?.data?.detail || '创建失败'
@@ -292,7 +344,9 @@ function onClosed() {
 .q-detail-title { font-weight: 600; margin-bottom: 10px; color: var(--text-primary); }
 .q-detail-stats { display: flex; gap: 24px; margin-bottom: 12px; font-size: 13px; color: var(--text-secondary); }
 .q-detail-stats b { color: var(--text-primary); }
-.q-hint { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+.q-hint { font-size: 12px; color: var(--text-muted); margin-top: 4px; line-height: 1.5; }
+.q-quota-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.q-presets { display: flex; align-items: center; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .q-tail-unit { font-size: 13px; color: var(--text-secondary); margin-left: 4px; }
 .q-dup-error { font-size: 12px; color: #f56c6c; margin-top: 4px; display: flex; align-items: center; gap: 4px; }
 .q-dup-ok { font-size: 12px; color: #67c23a; margin-top: 4px; display: flex; align-items: center; gap: 4px; }

@@ -12,6 +12,13 @@ import httpx
 from fastapi import Depends, HTTPException, Query
 from typing import Optional
 
+# Shared Hive helpers (used by both the platform API and the task worker).
+from pathlib import Path
+
+hive_root = str(Path(__file__).resolve().parents[1])
+if hive_root not in sys.path:
+    sys.path.append(hive_root)
+
 from api.core.config import settings
 from api.core.database import init_db, init_db_lock, init_db_unlocked, get_connection
 from api.core.security import get_current_user, get_password_hash
@@ -19,8 +26,12 @@ from api.routers import auth, instances, obs, logs, registrations, images, code_
 from api.routers import batch_output, resource_pools, stats
 # 批量实验：同一测试集 × N 个 Harness 的横向评测，复用 instances + 队列调度
 from api.routers import batch_experiments
+# 原生单题流式多阶段链式编排（TEAM-273）：零侵入存量实例与 PipelineSandbox
+from api.routers import chains
 from api.routers import task_export
 from api.routers import wiki, notifications, settings_overview, issues
+# 版本号与版本更新日志（Changelog）：单一事实源在 api/services/changelog.py
+from api.routers import changelog
 from api.routers import public_api
 # 对外 API Key 的签发/列表/吊销（JWT + admin）。发 key 的入口不能用 AK 鉴权，
 # 否则一把 key 能生出无数把，吊销就失去意义。
@@ -31,6 +42,8 @@ from api.routers import worker_monitor
 from api.routers import sandbox_live
 # 导出方式 / 代理来源下拉选项：转发导出服务 (EXPORT_BASE) 的实时接口
 from api.routers import export_meta
+# 统一批跑入口网关：整合 QC 录入审批/后质检/成果视图 与 PipelineSandbox DAG 编排
+from api.routers import unified_gateway
 # 检查 settings 目录：如果实际配置文件不存在，从 .example 复制
 # 子目录项（worker/config.yaml）也在这里，os.path.join 能正常处理；
 # 复制前需要先确保父目录存在，否则 copy2 会 FileNotFoundError。
@@ -85,6 +98,7 @@ app.include_router(batch_output.router)
 # 批量实验（独立入口）：实验配置 → 任务矩阵 → 执行监控 → 结果对比。
 # 子任务就是普通 task_instances，创建后与手工建的任务完全无差别。
 app.include_router(batch_experiments.router)
+app.include_router(chains.router)
 app.include_router(task_export.router)
 # 文档中心（Wiki）：管理员手写更新说明，可关联配置实体、发布为全局通知
 app.include_router(wiki.router)
@@ -93,6 +107,8 @@ app.include_router(issues.router)
 app.include_router(notifications.router)
 # 系统设置总览：一次返回所有配置实体入口 + 计数
 app.include_router(settings_overview.router)
+# 版本号与版本更新日志：GET /api/changelog 与 /api/changelog/version
+app.include_router(changelog.router)
 # 对外 API：两套 AK 并存，见 routers/public_api.py
 #   - 只读查询接口走 settings.PUBLIC_API_KEYS（.env 固定串，老调用方）
 #   - 任务提交/状态走 openapi_keys 表（绑用户 + scope + 可吊销）
@@ -102,6 +118,8 @@ app.include_router(openapi_keys.router)
 app.include_router(artifacts.router)
 # Worker 调度监控（资源看板）：心跳 / 进程指标 / 队列积压 / ETA
 app.include_router(worker_monitor.router)
+# 统一入口网关（必须在 "/" 静态 SPA 挂载之前注册，保障 /qc-app /pipeline-app /api/* 路由优先命中）
+app.include_router(unified_gateway.router)
 
 # 启动期的**所有**写库动作必须共享同一把跨进程锁。
 # uvicorn --workers 4 会起 4 个进程，每个进程 import main 时都会把这段跑一遍；
@@ -137,10 +155,19 @@ with init_db_lock():
     except Exception as e:
         print(f"[startup] 警告: 创建管理员账号失败（{e}），跳过", flush=True)
 
+    # 幂等为管理员空模板库初始化 general-agent 默认配置模板（绝不覆盖用户已有/手工修改模板）
+    try:
+        config_templates.ensure_defaults()
+    except Exception as e:
+        print(f"[startup] 警告: config_templates.ensure_defaults 失败（{e}），跳过", flush=True)
+
 
 @app.get("/api/health")
-def health():
-    return {"status": "ok", "project": settings.PROJECT_NAME}
+async def health():
+    # app_version 取自 changelog 单一事实源（HIVE 平台 SemVer，与 Git release-tag 无关）；
+    # 其余字段保持不变，探活方按旧结构解析不受影响。
+    from api.services.changelog import CURRENT_APP_VERSION
+    return {"status": "ok", "project": settings.PROJECT_NAME, "app_version": CURRENT_APP_VERSION}
 
 
 @app.on_event("startup")
@@ -151,6 +178,23 @@ async def _start_background_tasks():
         instances.recover_orphan_preparing()
     except Exception as e:
         print(f"[startup] recover_orphan_preparing error: {e}")
+    try:
+        from api.services.chain_scheduler import recover_orphan_running, resume_running_batches
+        recovered_chains = recover_orphan_running()
+        if recovered_chains:
+            print(f"[startup] 恢复 {recovered_chains} 条中断的链式阶段执行记录")
+        resumed_batches = resume_running_batches()
+        if resumed_batches:
+            print(f"[startup] 恢复 {resumed_batches} 个运行中链式批次的流式调度")
+    except Exception as e:
+        print(f"[startup] chain recover_orphan_running error: {e}")
+    try:
+        from api.services.chain_archive import recover_orphan_archive_runs
+        recovered_archives = recover_orphan_archive_runs()
+        if recovered_archives:
+            print(f"[startup] 恢复 {recovered_archives} 条中断的链式归档执行记录")
+    except Exception as e:
+        print(f"[startup] chain recover_orphan_archive_runs error: {e}")
     asyncio.create_task(instances.background_cache_refresher())
     # 调度是事件驱动的，重启后若整条队列都停在 queued，没有任何事件会再触发它，
     # 任务会被永久搁死。启动时对所有含排队任务的队列兜底调度一次。
@@ -173,6 +217,11 @@ async def _start_background_tasks():
             print(f"[startup] prewarm worker-monitor error: {e}")
 
     threading.Thread(target=_prewarm_worker_monitor, daemon=True).start()
+
+
+@app.on_event("shutdown")
+async def _shutdown_background_tasks():
+    await unified_gateway.close_gateway_client()
 
 
 @app.post("/api/generate-api-key")

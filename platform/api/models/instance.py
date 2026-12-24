@@ -1,6 +1,8 @@
 from pydantic import BaseModel, computed_field, field_validator
 from typing import Dict, Optional, List
 
+from .code_repo import GitCodeSourceSpec
+
 
 class AgentConfig(BaseModel):
     name: str
@@ -21,11 +23,22 @@ class QueueInfo(BaseModel):
     """队列信息模型"""
     id: str
     name: str
-    max_concurrent: int = 1    # 队列自己设置的上限（1 = 串行）
-    effective_concurrent: int = 1  # 实际生效 = min(全局 QUEUE_MAX_CONCURRENT, max_concurrent)
+    max_concurrent: int = 1    # 队列自己设置的实例槽位上限（1 = 串行）
+    effective_concurrent: int = 1  # 实际生效实例槽位 = min(全局 QUEUE_MAX_CONCURRENT, max_concurrent)
     description: str = ""
     tail_skip_enabled: bool = False   # 长尾跳过：任务剩余量 <= 阈值时额外放行一个
     tail_skip_percent: int = 10       # 剩余任务数百分比阈值（1-50）
+    # 专项软隔离队列扩展（TEAM-245 / 1.2 & A5）
+    specialty: str = ""               # 主专项归属标识（如 finance / frontend / search / general）
+    specialties: List[str] = []       # 全部专项归属标签列表（持久化在 specialties_json）
+    max_concurrency: Optional[int] = None   # 软隔离逻辑并发配额上限（NULL 表示不额外限流）
+    active_concurrency: int = 0       # 实时已占并发（preparing + running 实例 concurrent_num 累计）
+    queued_concurrency: int = 0       # 实时排队并发（queued 实例 concurrent_num 累计）
+    available_concurrency: Optional[int] = None  # 实时剩余可用并发配额（启用软隔离时有效）
+    enabled: bool = True              # 启停状态（停用时不再放行新排队任务）
+    paused: bool = False              # 暂停调度状态
+    priority: int = 0                 # 推荐优先级（越大越优先）
+    is_default_for_specialty: bool = False  # 是否为该专项默认队列
     created_by: Optional[str] = None
     created_at: str
     active_tasks: int = 0      # 派生字段：运行中的任务数
@@ -39,19 +52,44 @@ class QueueCreate(BaseModel):
     """创建队列请求模型"""
     id: str                        # 队列ID，用户输入，必须唯一
     name: str = ""                 # 队列显示名称（留空时用 id 兜底）
-    max_concurrent: int = 1        # 本队列的并发上限（仍受全局 QUEUE_MAX_CONCURRENT 约束）
+    max_concurrent: Optional[int] = None   # 本队列的实例槽位上限（未传时：软隔离队列取全局上限，其余默认 1）
     description: str = ""
     tail_skip_enabled: bool = False
     tail_skip_percent: int = 10    # 剩余任务数 <= 该百分比时额外放行一个
+    specialty: str = ""            # 主专项归属（金融/前端/搜索/通用等）
+    domain: Optional[str] = None   # specialty 兼容别名
+    specialties: Optional[List[str]] = None  # 多专项标签列表
+    max_concurrency: Optional[int] = None    # 软隔离逻辑并发配额上限（>0 启用软隔离配额检查）
+    enabled: bool = True
+    priority: int = 0
+    is_default_for_specialty: bool = False
 
 
 class QueueUpdate(BaseModel):
-    """更新队列请求模型（目前只开放长尾跳过与描述/并发量展示值）。"""
+    """更新队列请求模型（支持长尾跳过、描述、实例槽位及专项软隔离配额/启停配置）。"""
     name: Optional[str] = None
     max_concurrent: Optional[int] = None
     description: Optional[str] = None
     tail_skip_enabled: Optional[bool] = None
     tail_skip_percent: Optional[int] = None
+    specialty: Optional[str] = None
+    domain: Optional[str] = None
+    specialties: Optional[List[str]] = None
+    max_concurrency: Optional[int] = None    # 传 0 清除软隔离并发配额上限，正整数更新配额
+    enabled: Optional[bool] = None
+    paused: Optional[bool] = None
+    priority: Optional[int] = None
+    is_default_for_specialty: Optional[bool] = None
+
+
+class QueueRecommendResponse(BaseModel):
+    """按专项推荐队列响应"""
+    specialty: str = ""
+    required_concurrency: int = 1
+    fallback_used: bool = False
+    reason: str = ""
+    recommended: Optional[QueueInfo] = None
+    candidates: List[QueueInfo] = []
 
 
 class QueueTaskItem(BaseModel):
@@ -104,7 +142,7 @@ class InstanceCreate(BaseModel):
     model_id: str = ""
     model_api_type: str = ""          # anthropic-messages 或 openai-completions
     suffix_api_keys: bool = True      # true: 模型 key 追加 _<沙箱标识>（默认开启；用第三方模型时须手动关闭）
-    proxy_enable: bool = True         # true: 沙箱内启动 llm_proxy_lite 本地代理（默认开启，需手动关闭）
+    proxy_enable: bool = False        # true: 沙箱内启动 llm_proxy_lite 本地代理（主仓默认关闭，需手动开启）
     # 模型 API 轮询恢复：统一注入所有 Harness 的沙箱 env（API_WAIT_ENABLED=true/false）。
     api_wait_enabled: bool = True
 
@@ -120,11 +158,23 @@ class InstanceCreate(BaseModel):
 
     code_repo_id: Optional[int] = None
 
+    # 双 Git 代码源（TEAM-246）：可选独立指定批跑与 Verifier 代码源（支持同仓不同子目录或独立 Repo URL，
+    # 含 release-tag 准入校验与独立挂载目录）；留空时完全沿用旧 code_repo_id 单源行为。
+    batch_code_source: Optional[GitCodeSourceSpec] = None
+    verifier_code_source: Optional[GitCodeSourceSpec] = None
+    verifier_code_repo_id: Optional[int] = None
+
     invite_code: str = ""
 
     # 配置方案（harness_configs.id）。新客户端应改用下面的版本 id；
     # 仅传方案时后端取该方案最新的已发布版本（兼容旧客户端）。
     harness_config_id: Optional[int] = None
+
+    # 沙箱内 LLM mock（可选）。mock_llm_dir 非空 = 启用：hive.py 会把该 OBS 目录下载到
+    # 沙箱的 <workspace>/llm-mock-server 并在起 gateway / 主脚本前启动 mock_llm_server.mjs。
+    mock_llm_dir: str = ""
+    mock_llm_script_dir: str = ""       # 沙箱内 --script-dir；留空 = <下载目录>/scripts
+    mock_llm_port: int = 18555
 
     # 方案下的具体版本（harness_config_versions.id）。必须是已发布状态。
     harness_config_version_id: Optional[int] = None

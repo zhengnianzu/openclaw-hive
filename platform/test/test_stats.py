@@ -536,7 +536,8 @@ class ExportMetaTest(unittest.TestCase):
             {"id": "legacy", "mode_label": "老版本无 public 字段"},
             {"mode_label": "没有 id 的脏数据"},
         ]}
-        with mock.patch.object(export_meta, "_get_json",
+        with mock.patch.object(export_meta, "_configured", return_value=True), \
+             mock.patch.object(export_meta, "_get_json",
                                mock.AsyncMock(return_value=payload)):
             modes = asyncio.run(export_meta.list_modes())
         self.assertEqual([m["id"] for m in modes], ["export", "legacy"])

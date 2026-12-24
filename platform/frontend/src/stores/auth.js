@@ -28,6 +28,8 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.removeItem('token')
     localStorage.removeItem('username')
     localStorage.removeItem('role')
+    localStorage.removeItem('qc_auth_token')
+    localStorage.removeItem('qc_auth_user')
   }
 
   async function fetchMe() {

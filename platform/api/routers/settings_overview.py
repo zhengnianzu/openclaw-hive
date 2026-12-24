@@ -74,5 +74,17 @@ def settings_overview(user: dict = Depends(get_current_user)):
         {"key": "users", "group": "系统", "title": "用户管理",
          "desc": "账号、角色（admin / operator / viewer）与启用状态",
          "route": "/users", "count": users, "role": "admin"},
+        {"key": "submit_settings", "group": "全链路批跑", "title": "提交模板与新旧链路开关",
+         "desc": "管理命名运行/质检预设模板、独立审批开关与新旧执行引擎并存策略",
+         "route": "/qc-submit", "count": "进入配置", "role": "user"},
+        {"key": "pipeline_funnel", "group": "全链路批跑", "title": "PipelineSandbox 管线与漏斗",
+         "desc": "可视化 DAG 节点编排、父级管线逐层漏斗看板与节点四流式归档控制",
+         "route": "/pipeline-sandbox", "count": "实时看板", "role": "user"},
+        {"key": "native_chains", "group": "全链路批跑", "title": "原生链式编排",
+         "desc": "同批次单题流式多阶段线性串联（原沙箱质检、跨沙箱异构配置、漏斗与定点补跑）",
+         "route": "/native-chains", "count": "流式编排", "role": "user"},
+        {"key": "changelog", "group": "文档与通知", "title": "版本更新日志",
+         "desc": "平台版本号、发布日期与各版本变更清单（Changelog）",
+         "route": "/changelog", "count": "版本记录", "role": "user"},
     ]
     return {"items": items, "role": user.get("role", "viewer")}

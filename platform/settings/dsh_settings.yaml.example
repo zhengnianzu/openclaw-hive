@@ -13,9 +13,19 @@ llm-pi-ai:
       apiKeyEnv: CUSTOM_API_KEY
       api: anthropic-messages
       baseURL: http://115.120.120.64:8082/
+      # 路由级思考开关(off/minimal/low/medium/high/xhigh/max);配合 models[].reasoningEfforts
+      # 会在 anthropic-messages (/v1/messages) 发送 thinking: {type: enabled},
+      # 在 openai-completions 可选配 compat.thinkingFormat(如 deepseek/openai)。
+      reasoning: high
       models:
         - id: claude-opus-4-7
           contextWindow: 200000
+          reasoningEfforts:
+            "off":
+            low: low
+            medium: medium
+            high: high
+            max: max
 
 credentials:
   CUSTOM_API_KEY: sk-xxxxx

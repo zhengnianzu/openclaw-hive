@@ -3,7 +3,7 @@ models:
   defaults:
     - model_client_config:
         api_base: http://115.120.113.66:8082/
-        api_key: sk-bmMVb0E4fl9N18sUibcV1DOlhi7fmOsJdimDgQdYYaoXrQzT
+        api_key: sk-REDACTED
         model_name: deepseek-v4.1-flash-1017
         client_provider: Anthropic
         timeout: 1800

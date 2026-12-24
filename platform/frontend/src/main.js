@@ -3,10 +3,10 @@ import { createPinia } from 'pinia'
 import { ElLoading } from 'element-plus'
 import 'element-plus/dist/index.css'
 import {
-  ArrowDown, Bell, Box, CircleCheckFilled, CircleCloseFilled, Coin, Cpu, DataAnalysis,
-  Delete, Document, Download, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, List,
-  Loading, Lock, Monitor, Notebook, Plus, Reading, Search, Setting, SwitchButton, Timer,
-  Tools, User,
+  ArrowDown, Bell, Box, CircleCheckFilled, CircleCloseFilled, Coin, Connection, Cpu, DataAnalysis,
+  Delete, Document, Download, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, Link, List,
+  Loading, Lock, Monitor, Notebook, Operation, Plus, Reading, Refresh, Search, Setting, Share,
+  SwitchButton, Timer, Tools, User,
 } from '@element-plus/icons-vue'
 import App from './App.vue'
 import router from './router'
@@ -29,10 +29,10 @@ app.use(router)
 app.use(ElLoading)
 
 const icons = {
-  ArrowDown, Bell, Box, CircleCheckFilled, CircleCloseFilled, Coin, Cpu, DataAnalysis,
-  Delete, Document, Download, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, List,
-  Loading, Lock, Monitor, Notebook, Plus, Reading, Search, Setting, SwitchButton, Timer,
-  Tools, User,
+  ArrowDown, Bell, Box, CircleCheckFilled, CircleCloseFilled, Coin, Connection, Cpu, DataAnalysis,
+  Delete, Document, Download, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, Link, List,
+  Loading, Lock, Monitor, Notebook, Operation, Plus, Reading, Refresh, Search, Setting, Share,
+  SwitchButton, Timer, Tools, User,
 }
 for (const [key, component] of Object.entries(icons)) {
   app.component(key, component)

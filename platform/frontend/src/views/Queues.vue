@@ -15,13 +15,23 @@
       </div>
       <div class="ov-divider" />
       <div class="ov-item">
-        <span class="ov-label">正在运行的任务数</span>
-        <span class="ov-value stat hot">{{ totalRunningTasks }}</span>
+        <span class="ov-label">活跃沙箱并发</span>
+        <span class="ov-value stat hot">{{ totalActiveConcurrency }}</span>
       </div>
       <div class="ov-divider" />
       <div class="ov-item">
-        <span class="ov-label">排队中的任务数</span>
-        <span class="ov-value stat warn">{{ totalQueuedTasks }}</span>
+        <span class="ov-label">排队沙箱并发</span>
+        <span class="ov-value stat warn">{{ totalQueuedConcurrency }}</span>
+      </div>
+      <div class="ov-divider" />
+      <div class="ov-item">
+        <span class="ov-label">传统运行任务数</span>
+        <span class="ov-value stat">{{ totalRunningTasks }}</span>
+      </div>
+      <div class="ov-divider" />
+      <div class="ov-item">
+        <span class="ov-label">传统排队任务数</span>
+        <span class="ov-value stat">{{ totalQueuedTasks }}</span>
       </div>
       <div class="ov-divider" />
       <div class="ov-item">
@@ -49,17 +59,71 @@
           <el-option label="运行中" value="running" />
           <el-option label="空闲" value="idle" />
           <el-option label="已满" value="full" />
+          <el-option label="已暂停" value="paused" />
+          <el-option label="已停用" value="disabled" />
         </el-select>
         <el-button size="default" @click="resetFilters">重置筛选</el-button>
       </div>
 
       <el-table :data="pagedQueues" v-loading="loading" stripe style="width:100%">
-        <el-table-column prop="id" label="队列名称" min-width="120" show-overflow-tooltip />
-        <el-table-column label="当前运行/并发量" min-width="118" align="center">
+        <el-table-column prop="id" label="队列名称" min-width="140" show-overflow-tooltip>
+          <template #default="{ row }">
+            <div class="queue-name-cell">
+              <span class="queue-id-text">{{ row.id }}</span>
+              <span v-if="row.name && row.name !== row.id" class="queue-alias">{{ row.name }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column min-width="176" align="center">
+          <template #header>
+            <el-tooltip
+              content="软隔离沙箱并发配额（max_concurrency）：控制原生链式等任务的活跃沙箱并发上限，实际并发 = min(批次/阶段并发上限, 队列 max_concurrency)；0 表示不限，修改热生效。"
+              placement="top"
+            >
+              <span class="col-head-tip">沙箱并发配额 (软隔离)</span>
+            </el-tooltip>
+          </template>
+          <template #default="{ row }">
+            <el-tooltip :content="quotaDisplay(row).tooltip" placement="top">
+              <div class="quota-cell">
+                <div class="quota-main">
+                  <template v-if="quotaDisplay(row).hasLimit">
+                    <span class="mono quota-num" :class="{ bad: quotaDisplay(row).isFull }">
+                      {{ quotaDisplay(row).active }} / {{ quotaDisplay(row).cap }}
+                    </span>
+                    <el-tag v-if="quotaDisplay(row).isFull" type="danger" size="small" effect="plain">
+                      已满
+                    </el-tag>
+                  </template>
+                  <template v-else>
+                    <el-tag type="info" size="small" effect="plain">不限</el-tag>
+                    <span v-if="quotaDisplay(row).active > 0" class="mono quota-active-inline">
+                      活跃 {{ quotaDisplay(row).active }}
+                    </span>
+                  </template>
+                </div>
+                <div v-if="quotaDisplay(row).queued > 0 || quotaDisplay(row).hasLimit" class="quota-sub">
+                  <span v-if="quotaDisplay(row).queued > 0">排队 {{ quotaDisplay(row).queued }}</span>
+                  <span v-if="quotaDisplay(row).queued > 0 && quotaDisplay(row).hasLimit"> · </span>
+                  <span v-if="quotaDisplay(row).hasLimit">余 {{ quotaDisplay(row).available }}</span>
+                </div>
+              </div>
+            </el-tooltip>
+          </template>
+        </el-table-column>
+        <el-table-column min-width="124" align="center">
+          <template #header>
+            <el-tooltip
+              content="传统任务槽位（max_concurrent）：仅控制传统 /instances 队列同时运行的任务实例数，与软隔离沙箱并发配额相互独立。"
+              placement="top"
+            >
+              <span class="col-head-tip">传统任务槽位</span>
+            </el-tooltip>
+          </template>
           <template #default="{ row }">
             <span class="mono">{{ row.active_tasks }} / {{ row.effective_concurrent }}</span>
             <el-tooltip v-if="row.effective_concurrent < row.max_concurrent"
-              :content="`队列设置为 ${row.max_concurrent}，受全局上限限制为 ${row.effective_concurrent}`" placement="top">
+              :content="`队列传统槽位设置为 ${row.max_concurrent}，受全局上限限制为 ${row.effective_concurrent}`" placement="top">
               <el-tag type="warning" size="small" effect="plain" style="margin-left:6px">封顶</el-tag>
             </el-tooltip>
           </template>
@@ -96,9 +160,10 @@
         <el-table-column prop="created_at" label="创建时间" min-width="150">
           <template #default="{ row }"><span class="mono">{{ formatTime(row.created_at) }}</span></template>
         </el-table-column>
-        <el-table-column label="操作" width="248" fixed="right">
+        <el-table-column label="操作" width="296" fixed="right">
           <template #default="{ row }">
             <div class="op-cell">
+              <el-button size="small" type="primary" plain @click="openEdit(row)">编辑</el-button>
               <el-button size="small" @click="filterTasksByQueue(row)">查看任务</el-button>
               <el-button size="small" type="success" @click="startQueue(row)"
                 :disabled="!canStartQueue(row)">启动队列</el-button>
@@ -233,10 +298,10 @@
     </div>
 
     <!-- 创建队列对话框 -->
-    <el-dialog v-model="showCreateDialog" title="新建队列" width="520px">
-      <el-form :model="createForm" label-width="90px">
+    <el-dialog v-model="showCreateDialog" title="新建队列" width="580px">
+      <el-form :model="createForm" label-width="124px">
         <el-form-item label="队列名称" required>
-          <el-input v-model="createForm.id" maxlength="50" show-word-limit placeholder="英文字母/数字/下划线" />
+          <el-input v-model="createForm.id" maxlength="50" show-word-limit placeholder="英文字母/数字/下划线/短横线" />
           <div v-if="createDup" class="dup-error">
             <el-icon><CircleCloseFilled /></el-icon> 队列名称已存在，请更换
           </div>
@@ -244,9 +309,42 @@
             <el-icon><CircleCheckFilled /></el-icon> 队列名称可用
           </div>
         </el-form-item>
-        <el-form-item label="并发量" required>
-          <el-input-number v-model="createForm.max_concurrent" :min="1" :max="99" />
-          <div class="hint">本队列同时运行的最大任务数；实际生效 = min(全局上限, 该值)</div>
+        <el-form-item label="软隔离并发上限">
+          <div class="quota-input-row">
+            <el-input-number
+              v-model="createForm.max_concurrency"
+              :min="0"
+              :step="1"
+              :precision="0"
+              :value-on-clear="0"
+              controls-position="right"
+              style="width:180px"
+            />
+            <el-tag v-if="!createForm.max_concurrency" type="info" size="small" effect="plain">
+              不限（取消队列软隔离上限）
+            </el-tag>
+            <el-tag v-else type="primary" size="small" effect="plain">
+              上限 {{ createForm.max_concurrency }} 路沙箱
+            </el-tag>
+          </div>
+          <div class="quota-presets">
+            <span class="preset-label">常用配额：</span>
+            <el-button
+              v-for="val in QUEUE_MAX_CONCURRENCY_PRESETS"
+              :key="val"
+              size="small"
+              :type="Number(createForm.max_concurrency || 0) === val ? 'primary' : 'default'"
+              :plain="Number(createForm.max_concurrency || 0) === val"
+              @click="createForm.max_concurrency = val"
+            >
+              {{ val === 0 ? '不限 (0)' : val }}
+            </el-button>
+          </div>
+          <div class="hint">{{ QUEUE_MAX_CONCURRENCY_HELPER }}</div>
+        </el-form-item>
+        <el-form-item label="传统任务槽位" required>
+          <el-input-number v-model="createForm.max_concurrent" :min="1" :max="99" :precision="0" />
+          <div class="hint">{{ LEGACY_MAX_CONCURRENT_HELPER }}</div>
         </el-form-item>
         <el-form-item label="长尾跳过">
           <el-switch v-model="createForm.tail_skip_enabled" />
@@ -274,11 +372,55 @@
     </el-dialog>
 
     <!-- 编辑队列设置对话框 -->
-    <el-dialog v-model="showEditDialog" :title="`编辑队列：${editForm.id}`" width="520px">
-      <el-form :model="editForm" label-width="90px">
-        <el-form-item label="并发量">
-          <el-input-number v-model="editForm.max_concurrent" :min="1" :max="99" />
-          <div class="hint">本队列同时运行的最大任务数；实际生效 = min(全局上限, 该值)</div>
+    <el-dialog v-model="showEditDialog" :title="`编辑队列：${editForm.id}`" width="580px">
+      <el-form :model="editForm" label-width="124px">
+        <el-form-item label="软隔离并发上限">
+          <div class="quota-input-row">
+            <el-input-number
+              v-model="editForm.max_concurrency"
+              :min="0"
+              :step="1"
+              :precision="0"
+              :value-on-clear="0"
+              controls-position="right"
+              style="width:180px"
+            />
+            <el-tag v-if="!editForm.max_concurrency" type="info" size="small" effect="plain">
+              不限（取消队列软隔离上限）
+            </el-tag>
+            <el-tag v-else type="primary" size="small" effect="plain">
+              上限 {{ editForm.max_concurrency }} 路沙箱
+            </el-tag>
+          </div>
+          <div class="quota-presets">
+            <span class="preset-label">常用配额：</span>
+            <el-button
+              v-for="val in QUEUE_MAX_CONCURRENCY_PRESETS"
+              :key="val"
+              size="small"
+              :type="Number(editForm.max_concurrency || 0) === val ? 'primary' : 'default'"
+              :plain="Number(editForm.max_concurrency || 0) === val"
+              @click="editForm.max_concurrency = val"
+            >
+              {{ val === 0 ? '不限 (0)' : val }}
+            </el-button>
+          </div>
+          <div class="quota-live-hint">
+            当前队列实时占用：活跃并发 <strong class="mono">{{ editForm.active_concurrency }}</strong>，排队并发 <strong class="mono">{{ editForm.queued_concurrency }}</strong>
+          </div>
+          <el-alert
+            v-if="editLoweringWarning"
+            type="warning"
+            :closable="false"
+            show-icon
+            :title="editLoweringWarning"
+            style="margin-top:6px"
+          />
+          <div class="hint">{{ QUEUE_MAX_CONCURRENCY_HELPER }}</div>
+        </el-form-item>
+        <el-form-item label="传统任务槽位">
+          <el-input-number v-model="editForm.max_concurrent" :min="1" :max="99" :precision="0" />
+          <div class="hint">{{ LEGACY_MAX_CONCURRENT_HELPER }}</div>
         </el-form-item>
         <el-form-item label="长尾跳过">
           <el-switch v-model="editForm.tail_skip_enabled" />
@@ -317,6 +459,19 @@ import {
 import api from '../api'
 import { downloadBlob, exportStamp } from '../utils/download'
 import { useHarnessStore } from '../stores/harness'
+import {
+  LEGACY_MAX_CONCURRENT_HELPER,
+  QUEUE_MAX_CONCURRENCY_HELPER,
+  QUEUE_MAX_CONCURRENCY_PRESETS,
+  buildCreateQueuePayload,
+  buildEditQueueForm,
+  buildUpdateQueuePayload,
+  createDefaultQueueForm,
+  formatQueueMaxConcurrency,
+  getLoweringQuotaWarning,
+  getQueueStatus,
+  matchesQueueStatusFilter,
+} from '../utils/queueHelpers'
 
 const router = useRouter()
 const harnessStore = useHarnessStore()
@@ -337,7 +492,11 @@ const creatorOptions = computed(() => {
   return [...s].sort()
 })
 
-// 顶部汇总：所有队列当前运行中的任务数、排队中的任务数
+// 顶部汇总：所有队列的活跃/排队沙箱并发与传统运行/排队任务数
+const totalActiveConcurrency = computed(() =>
+  queues.value.reduce((s, q) => s + (q.active_concurrency || 0), 0))
+const totalQueuedConcurrency = computed(() =>
+  queues.value.reduce((s, q) => s + (q.queued_concurrency || 0), 0))
 const totalRunningTasks = computed(() =>
   queues.value.reduce((s, q) => s + (q.active_tasks || 0), 0))
 const totalQueuedTasks = computed(() =>
@@ -347,12 +506,7 @@ const filteredQueues = computed(() => queues.value.filter(q => {
   const kw = nameSearch.value.trim().toLowerCase()
   if (kw && !`${q.id} ${q.name || ''}`.toLowerCase().includes(kw)) return false
   if (creatorFilter.value && q.created_by !== creatorFilter.value) return false
-  if (statusFilter.value) {
-    const full = q.active_tasks >= q.effective_concurrent
-    if (statusFilter.value === 'full' && !full) return false
-    if (statusFilter.value === 'running' && !(q.active_tasks > 0 && !full)) return false
-    if (statusFilter.value === 'idle' && q.active_tasks !== 0) return false
-  }
+  if (statusFilter.value && !matchesQueueStatusFilter(q, statusFilter.value)) return false
   return true
 }))
 
@@ -470,17 +624,18 @@ function filterTasksByQueue(queue) {
 const showCreateDialog = ref(false)
 const creating = ref(false)
 const createDup = ref(false)
-const createForm = ref({
-  id: '', max_concurrent: 1, description: '',
-  tail_skip_enabled: false, tail_skip_percent: 10,
-})
+const createForm = ref(createDefaultQueueForm())
 
 const showEditDialog = ref(false)
 const saving = ref(false)
-const editForm = ref({
-  id: '', max_concurrent: 1, description: '',
-  tail_skip_enabled: false, tail_skip_percent: 10,
-})
+const editForm = ref(buildEditQueueForm({}))
+
+const editLoweringWarning = computed(() =>
+  getLoweringQuotaWarning(editForm.value.max_concurrency, editForm.value.active_concurrency))
+
+function quotaDisplay(row) {
+  return formatQueueMaxConcurrency(row)
+}
 
 function canStartQueue(q) {
   // 「启动队列」做的是 created/stopped → queued，与队列里是否已有任务在跑无关。
@@ -496,13 +651,7 @@ function handleQueueCommand(cmd, row) {
 }
 
 function openEdit(row) {
-  editForm.value = {
-    id: row.id,
-    max_concurrent: row.max_concurrent ?? 1,
-    description: row.description || '',
-    tail_skip_enabled: !!row.tail_skip_enabled,
-    tail_skip_percent: row.tail_skip_percent ?? 10,
-  }
+  editForm.value = buildEditQueueForm(row)
   showEditDialog.value = true
 }
 
@@ -547,22 +696,17 @@ async function handleCreate() {
     ElMessage.warning('请填写有效的队列名称')
     return
   }
+  const { payload, error } = buildCreateQueuePayload(createForm.value)
+  if (error || !payload) {
+    ElMessage.warning(error || '队列配置无效')
+    return
+  }
   creating.value = true
   try {
-    await api.post('/queues', {
-      id: createForm.value.id,
-      name: createForm.value.id,
-      max_concurrent: createForm.value.max_concurrent,
-      description: createForm.value.description,
-      tail_skip_enabled: createForm.value.tail_skip_enabled,
-      tail_skip_percent: createForm.value.tail_skip_percent,
-    })
+    await api.post('/queues', payload)
     ElMessage.success('队列创建成功')
     showCreateDialog.value = false
-    createForm.value = {
-      id: '', max_concurrent: 1, description: '',
-      tail_skip_enabled: false, tail_skip_percent: 10,
-    }
+    createForm.value = createDefaultQueueForm()
     loadQueues()
   } catch (err) {
     // error shown by interceptor
@@ -572,15 +716,15 @@ async function handleCreate() {
 }
 
 async function handleEditSave() {
+  const { payload, error } = buildUpdateQueuePayload(editForm.value)
+  if (error || !payload) {
+    ElMessage.warning(error || '队列配置无效')
+    return
+  }
   saving.value = true
   try {
-    await api.patch(`/queues/${encodeURIComponent(editForm.value.id)}`, {
-      max_concurrent: editForm.value.max_concurrent,
-      description: editForm.value.description,
-      tail_skip_enabled: editForm.value.tail_skip_enabled,
-      tail_skip_percent: editForm.value.tail_skip_percent,
-    })
-    ElMessage.success('队列设置已保存')
+    await api.patch(`/queues/${encodeURIComponent(editForm.value.id)}`, payload)
+    ElMessage.success('队列设置已保存（并发配额热生效）')
     showEditDialog.value = false
     loadQueues()
   } catch (err) {
@@ -698,14 +842,12 @@ function statusText(status) {
   }[status] || status
 }
 
-// 队列状态：按「当前运行 / 有效并发」派生（已满 / 运行中 / 空闲）
+// 队列状态：兼顾软隔离并发配额与传统任务槽位（已满 / 运行中 / 空闲 / 已暂停 / 已停用）
 function queueStatusType(q) {
-  if (q.active_tasks >= q.effective_concurrent) return 'danger'
-  return q.active_tasks > 0 ? 'success' : 'info'
+  return getQueueStatus(q).tagType
 }
 function queueStatusText(q) {
-  if (q.active_tasks >= q.effective_concurrent) return '已满'
-  return q.active_tasks > 0 ? '运行中' : '空闲'
+  return getQueueStatus(q).text
 }
 
 onMounted(async () => {
@@ -768,8 +910,21 @@ h1 { font-size: 24px; font-weight: 600; margin: 0; }
 .foot-hint { font-size: 13px; color: var(--text-muted); }
 .caret { margin-left: 2px; }
 
-.hint { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+.hint { font-size: 12px; color: var(--text-muted); margin-top: 4px; line-height: 1.5; }
 .tail-unit { font-size: 13px; color: var(--text-secondary); margin-left: 4px; }
 .dup-error { font-size: 12px; color: #f56c6c; margin-top: 4px; display: flex; align-items: center; gap: 4px; }
 .dup-ok { font-size: 12px; color: #67c23a; margin-top: 4px; display: flex; align-items: center; gap: 4px; }
+.col-head-tip { cursor: help; border-bottom: 1px dashed var(--border-color, #cbd5e1); }
+.queue-name-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.queue-id-text { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.queue-alias { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
+.quota-cell { display: flex; flex-direction: column; align-items: center; gap: 2px; cursor: help; }
+.quota-main { display: inline-flex; align-items: center; gap: 6px; }
+.quota-num { font-weight: 600; color: var(--text-primary); }
+.quota-active-inline { font-size: 12px; color: var(--text-secondary); }
+.quota-sub { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.quota-input-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.quota-presets { display: flex; align-items: center; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.preset-label { font-size: 12px; color: var(--text-muted); }
+.quota-live-hint { font-size: 12px; color: var(--text-secondary); margin-top: 6px; }
 </style>
