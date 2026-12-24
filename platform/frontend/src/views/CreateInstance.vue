@@ -233,64 +233,6 @@
           </el-tabs>
         </el-tab-pane>
 
-        <el-tab-pane label="环境变量配置" name="tools">
-          <el-form-item label="使用说明">
-            <div style="font-size:12px;color:#999">
-              以下留空/关闭均表示不干预，沿用最终 config.yaml 里 env 的值；填写则覆盖同名变量（不存在则追加）
-            </div>
-          </el-form-item>
-
-          <el-form-item label="SERPER_API_URL">
-            <el-select v-model="form.serper_api_url" filterable allow-create default-first-option
-              placeholder="选择预设或输入自定义地址" clearable style="width:100%">
-              <el-option label="yibuapi（https://yibuapi.com/serper/）" value="https://yibuapi.com/serper/" />
-            </el-select>
-            <div style="font-size:12px;color:#999;margin-top:4px">留空沿用 harness/沙箱配置里的值；也可在下拉框里直接输入自定义地址</div>
-          </el-form-item>
-
-          <el-form-item label="SERPER_API_KEY">
-            <div style="display:flex;gap:8px;width:100%">
-              <el-input v-model="form.serper_api_key" placeholder="留空沿用 harness/沙箱配置里的值"
-                clearable show-password style="flex:1" />
-              <el-button :loading="validatingTool.serper" @click="validateTool('serper')">验证工具</el-button>
-            </div>
-            <ValidateModelResult :result="toolResults.serper" />
-          </el-form-item>
-
-          <el-form-item label="Image Reading">
-            <el-switch v-model="form.image_reading" active-text="开启" inactive-text="关闭" />
-            <div style="font-size:12px;color:#999;margin-top:4px">
-              开启注入 IMAGE_READING=on，并需填写 VL 三件套；关闭注入 IMAGE_READING=off。两者都会覆盖 harness 模板里的同名变量
-            </div>
-          </el-form-item>
-
-          <el-form-item v-if="form.image_reading" label="VL_API_URL">
-            <el-input v-model="form.vl_api_url" placeholder="必填，如 http://x.x.x.x:8082/v1" clearable />
-          </el-form-item>
-          <el-form-item v-if="form.image_reading" label="VL_API_KEY">
-            <el-input v-model="form.vl_api_key" placeholder="必填" clearable show-password />
-          </el-form-item>
-          <el-form-item v-if="form.image_reading" label="VL_MODEL_ID">
-            <el-input v-model="form.vl_model_id" placeholder="必填，如 gemini-3.7-flash" clearable />
-          </el-form-item>
-          <el-form-item v-if="form.image_reading">
-            <el-button :loading="validatingTool.vl" @click="validateTool('vl')">验证工具</el-button>
-            <ValidateModelResult :result="toolResults.vl" />
-          </el-form-item>
-
-          <el-form-item label="自定义环境变量">
-            <div style="width:100%">
-              <div v-for="(ev, idx) in form.extra_envs" :key="idx" class="env-row" style="margin-bottom:6px">
-                <el-input v-model="ev.name" placeholder="变量名（KEY）" style="width:260px" spellcheck="false" />
-                <el-input v-model="ev.value" placeholder="值（VALUE）" style="flex:1" spellcheck="false" />
-                <el-button text type="danger" @click="form.extra_envs.splice(idx, 1)">删除</el-button>
-              </div>
-              <el-button size="small" @click="addExtraEnv">+ 添加环境变量</el-button>
-              <span style="font-size:12px;color:#999;margin-left:8px">同名覆盖 config.yaml 里的 env，不存在则追加</span>
-            </div>
-          </el-form-item>
-        </el-tab-pane>
-
         <el-tab-pane label="高级配置" name="advanced">
           <el-form-item label="起始索引">
             <el-input-number v-model="form.start_index" :min="0" />

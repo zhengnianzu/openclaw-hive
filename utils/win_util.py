@@ -144,9 +144,9 @@ def decode_remote_b64(stdout: str) -> str:
 _WINDOWS_AUX_DIRS_BY_IMAGE: dict[str, list[tuple[str, str]]] = {
     # 老镜像: 缺 serper 技能、xiaoyi 设备侧环镜和图片读取工具
     "swr.cn-east-4.myhuaweicloud.com/rl_team/multiharness:windows-openclaw-2026.6.6-harness-20261010-2177eeb0-defaultpy-noagentd-v2": [
-        ("/root/sandbox-log/windows/skills/serper", ".openclaw/skills/serper"),
-        ("/root/sandbox-log/windows/xiaoyi-device-env", "xiaoyi-device-env"),
-        ("/root/sandbox-log/windows/claude_code_image_reading_tool", "claude_code_image_reading_tool"),
+        ("/root/zengxiang/镜像制作归档/基础材料/default_skills/serper", ".openclaw/skills/serper"),
+        ("/root/zengxiang/镜像制作归档/基础材料/xiaoyi-device-env", "xiaoyi-device-env"),
+        ("/root/zengxiang/镜像制作归档/基础材料/claude_code_image_reading_tool", "claude_code_image_reading_tool"),
     ]
 }
 

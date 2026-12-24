@@ -176,13 +176,13 @@
                     <label class="lbl">沙箱配置</label>
                     <el-select :model-value="curArm.sandbox_config_id == null ? -1 : curArm.sandbox_config_id"
                       style="width:100%"
-                      @update:model-value="v => curArm.sandbox_config_id = v === -1 ? null : v">
+                      @update:model-value="v => onSandboxChange(v, curArm)">
                       <el-option label="继承（用 Harness 模板原样）" :value="-1" />
                       <el-option label="不替换（同继承）" :value="0" />
                       <el-option v-for="sb in sandboxList" :key="sb.id"
                         :label="sb.name + (sb.is_default ? ' (默认)' : '')" :value="sb.id" />
                     </el-select>
-                    <div class="hint">决定该 Harness 的沙箱资源规格、超时与环境变量；不同 Harness 常需不同镜像/资源池</div>
+                    <div class="hint">决定该 Harness 的沙箱资源规格、超时与环境变量；选择后优先带出沙箱镜像，未注册时自动改为镜像库推荐</div>
                   </div>
                 </div>
               </template>
@@ -1791,24 +1791,68 @@ const defaultRepoId = computed(() => {
   return d ? d.id : null
 })
 
-function defaultImageAddressFor(harnessType) {
-  const list = (imageList.value || []).filter(i => i.enabled !== false)
-  if (!harnessType) {
-    const common = list.find(i => (i.defaults || []).includes('common'))
-    return common ? common.address : ''
+function sandboxConfigOf(sandboxConfigId) {
+  return (sandboxList.value || []).find(s => s.id === sandboxConfigId)
+}
+
+function recommendedImageFor(sandboxConfigId, harnessType) {
+  const sb = sandboxConfigOf(sandboxConfigId)
+  const enabled = (imageList.value || []).filter(i => i.enabled !== false)
+
+  // 沙箱配置里的 image 只有在镜像库注册、启用且 OS 匹配时才作为推荐；
+  // 否则退回镜像库按 sandbox_type / harness 默认推荐，避免带出未注册镜像。
+  const raw = (sb?.image || '').trim()
+  if (raw) {
+    const resolved = resolveImageAddr(raw)
+    const hit = enabled.find(i =>
+      i.address === resolved || i.address === raw || i.name === raw
+    )
+    if (hit && (!sb?.sandbox_type || hit.os === sb.sandbox_type)) {
+      return hit.address
+    }
   }
-  const hit = list.find(i => (i.defaults || []).includes(harnessType))
-  if (hit) return hit.address
-  const common = list.find(i => (i.defaults || []).includes('common'))
-  return common ? common.address : ''
+
+  const os = sb?.sandbox_type
+  const matching = os ? enabled.filter(i => i.os === os) : enabled
+  const byHarness = harnessType
+    ? matching.find(i => (i.defaults || []).includes(harnessType))
+    : null
+  if (byHarness) return byHarness.address
+  // 没有显式 default 时，退而选择映射到该 harness 的镜像。
+  const mappedHarness = harnessType
+    ? matching.find(i => (i.harness_types || []).includes(harnessType))
+    : null
+  if (mappedHarness) return mappedHarness.address
+  const common = matching.find(i => (i.defaults || []).includes('common'))
+  if (common) return common.address
+  if (matching.length === 1) return matching[0].address
+  return ''
+}
+
+function onSandboxChange(value, arm) {
+  if (!arm) return
+  arm.sandbox_config_id = value === -1 ? null : value
+  const image = recommendedImageFor(arm.sandbox_config_id, arm.harness_type)
+  if (image) {
+    arm.image_name = image
+  } else if (arm.image_name && !isValidImage(arm.image_name)) {
+    arm.image_name = ''
+  }
 }
 
 function applyArmDefaults(a) {
   if (!a) return
-  // 镜像：只在 arm 还没选过时带出，避免把用户手选的值冲掉
-  if (!a.image_name) {
-    const addr = defaultImageAddressFor(a.harness_type)
-    if (addr) a.image_name = addr
+  // 已有合法且 OS 匹配的镜像不覆盖；空值、未注册、已停用或 OS 不匹配时重新推荐。
+  const sb = sandboxConfigOf(a.sandbox_config_id)
+  const enabled = (imageList.value || []).filter(i => i.enabled !== false)
+  const current = (a.image_name || '').trim()
+  const resolved = resolveImageAddr(current)
+  const currentImage = enabled.find(i => i.address === resolved)
+  const wrongOs = !!(
+    sb?.sandbox_type && currentImage && currentImage.os !== sb.sandbox_type
+  )
+  if (!current || !isValidImage(current) || !currentImage || wrongOs) {
+    a.image_name = recommendedImageFor(a.sandbox_config_id, a.harness_type)
   }
   // 代码仓是批次级字段，同样只在空时带出
   if (form.value.common.code_repo_id == null) {
@@ -2228,13 +2272,15 @@ async function prefillFromCopy(batchId) {
 onMounted(async () => {
   harnessStore.load()
   loadArmOptions()
-  if (route.query.copy_from) prefillFromCopy(String(route.query.copy_from))
+  if (route.query.copy_from) await prefillFromCopy(String(route.query.copy_from))
   loadBaseUrls()
   try { regList.value = await api.get('/registrations') } catch { regList.value = [] }
   try { imageList.value = await api.get('/images') } catch { imageList.value = [] }
   try {
     sandboxList.value = await api.get('/sandbox-configs', { params: { enabled_only: true } })
   } catch { sandboxList.value = [] }
+  // 沙箱配置加载完后补一次镜像带出（复制实验/初始化时可能先于沙箱列表完成）。
+  for (const arm of form.value.harnesses) applyArmDefaults(arm)
   try { codeRepoList.value = await api.get('/code-repos') } catch { codeRepoList.value = [] }
 })
 </script>
