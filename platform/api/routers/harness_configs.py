@@ -353,7 +353,7 @@ def _file_type_for(filename: str, harness_type: str) -> str:
     harness_file = HARNESS_FILES.get(harness_type)
     if harness_file and filename == harness_file:
         return "harness"
-    # agent_config 之外的附加配置文件（如 pi 的 settings.json）同属 harness 配置。
+    # agent_config 之外的附加配置文件（如 pi 的 pi_settings.json）同属 harness 配置。
     if filename in harness_meta.extra_agent_configs(harness_type):
         return "harness"
     if filename == "config.yaml":
@@ -775,20 +775,10 @@ def init_file(config_id: int, req: InitFileRequest, user: dict = Depends(require
     with get_connection() as conn:
         row = _get_scheme_row(conn, config_id)
 
-    # 模板源：扁平 settings/<filename>，或按 harness 加前缀的
-    # settings/<harness_type>_<filename>（如 pi 的 settings.json → pi_settings.json）。
-    candidates = [
-        os.path.join(settings.SETTINGS_DIR, req.filename),
-        os.path.join(settings.SETTINGS_DIR,
-                     f"{row['harness_type']}_{req.filename}"),
-    ]
-    src = next((p for p in candidates if os.path.isfile(p)), None)
-    if not src:
-        raise HTTPException(
-            status_code=404,
-            detail=f"模板文件不存在: {req.filename}（已查找 "
-                   + " / ".join(os.path.relpath(p, settings.SETTINGS_DIR)
-                                for p in candidates) + "）")
+    # 模板直接按文件名取：settings/<filename>（如 pi_settings.json）。
+    src = os.path.join(settings.SETTINGS_DIR, req.filename)
+    if not os.path.isfile(src):
+        raise HTTPException(status_code=404, detail=f"模板文件不存在: {req.filename}")
 
     d = _ensure_scheme_dirs(row)
     shutil.copy2(src, os.path.join(d, req.filename))

@@ -138,8 +138,8 @@ class InstanceCreate(BaseModel):
     # serper 工具：两个凭据字段独立可选。
     serper_api_url: str = ""
     serper_api_key: str = ""
-    # image-reading 工具：始终显式注入 IMAGE_READING（on/off），覆盖 harness 模板值。
-    # 开启 = 注入 on 且 VL_* 三件套必填；关闭 = 注入 off，VL 字段不参与注入。
+    # image-reading 工具：默认关闭（不干预 harness 模板自己的 IMAGE_READING 值）；
+    # 开启 = 注入 IMAGE_READING=on 并覆盖 VL_* 三件套（三个字段必填）。
     image_reading: bool = False
     vl_api_url: str = ""
     vl_api_key: str = ""

@@ -1,6 +1,6 @@
 """Harness 元配置加载器 — 从 platform/settings/harness_config.json 派生所有机械映射。
 
-schema 字段: id / name / hive_config / user_config / agent_config / ui_color。
+schema 字段: id / name / hive_config / user_config / agent_config / extra_agent_configs / ui_color。
 新增 harness 只需在 JSON 加一条, 前后端自动获取:
   - 后端: EXPECTED_FILES / ALLOWED_CONFIG_FILES / traj_prefixes / agent_config 路径
   - 前端: 下拉选项 / 颜色 / 标签 / tagType / fileLabel
@@ -64,7 +64,7 @@ def agent_config(harness_type: str) -> str | None:
 
 
 def extra_agent_configs(harness_type: str) -> list[str]:
-    """agent_config 之外的附加配置文件（如 pi 的 settings.json）。
+    """agent_config 之外的附加配置文件（如 pi 的 pi_settings.json）。
 
     与 agent_config 同级（工作台的 Runtime 组），但默认不初始化；用户手动
     初始化后才存在于方案根目录，创建实例时按需复制/上传。

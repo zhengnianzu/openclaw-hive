@@ -684,7 +684,8 @@ class OpenClawDistillationTask:
         remote_path = self.config.sandbox_config.harness_sandbox_config_file
         await self._upload_file("agent config", self.local_config_file, remote_path)
         if self.config.sandbox_config.harness_type == "pi":
-            # pi 的 settings.json 与 models.json 同级（压缩策略在这里配）。
+            # 平台方案文件叫 pi_settings.json，实例创建时已规范化为 settings.json；
+            # Pi 运行时只读取与 models.json 同级的 settings.json（压缩策略在这里配）。
             source_settings = (Path(self.config.sandbox_config.harness_local_config_file)
                                .parent / "settings.json")
             if source_settings.is_file():

@@ -282,7 +282,9 @@ pi 需要两份文件，位于同一目录（沙箱内 `/home/ma-user/.pi/agent/
 }
 ```
 
-#### 9.2 `settings.json` —— 压缩策略（默认未初始化）
+#### 9.2 `pi_settings.json` —— 压缩策略（默认未初始化）
+
+平台方案里的文件名是 `pi_settings.json`；实例创建时会规范化为 Pi 运行时读取的 `settings.json`。
 
 ```jsonc
 {
@@ -298,8 +300,9 @@ pi 需要两份文件，位于同一目录（沙箱内 `/home/ma-user/.pi/agent/
 
 **平台行为**
 
-- `settings.json` 属于**可选配置文件**，在工作台的 **Runtime（配置）组**显示，默认「未初始化」。
+- `pi_settings.json` 属于**可选配置文件**，在工作台的 **Runtime（配置）组**显示，默认「未初始化」。
 - 需要时手动初始化（模板：`settings/pi_settings.json`），保存后随「创建版本」一起进入快照。
+- 创建实例时复制为 `settings.json`，上传到沙箱 `~/.pi/agent/settings.json`。
 
 ---
 

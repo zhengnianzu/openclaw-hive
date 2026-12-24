@@ -1,6 +1,6 @@
 {
     "_meta": {
-        "_comment": "Harness 元配置 — 新增 harness 只需在此文件加一条,前后端自动派生。字段: id(类型标识)/name(显示名)/hive_config(共用 config.yaml)/user_config(共用 user_proxy_model.json)/agent_config(各 harness 自己的配置文件名)/ui_color(标签颜色)。",
+        "_comment": "Harness 元配置 — 新增 harness 只需在此文件加一条,前后端自动派生。字段: id(类型标识)/name(显示名)/hive_config(共用 config.yaml)/user_config(共用 user_proxy_model.json)/agent_config(各 harness 自己的配置文件名)/extra_agent_configs(可选附加配置,如 pi_settings.json)/ui_color(标签颜色)。",
         "exclude_from_lists": ["common", "jiuwenswarm"]
     },
     "openclaw": {
@@ -81,7 +81,7 @@
         "hive_config": "config.yaml",
         "user_config": "user_proxy_model.json",
         "agent_config": "models.json",
-        "extra_agent_configs": ["settings.json"],
+        "extra_agent_configs": ["pi_settings.json"],
         "ui_color": "#17a2b8"
     },
     "grok": {

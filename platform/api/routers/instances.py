@@ -63,11 +63,11 @@ def _api_wait_env_override(enabled: bool) -> dict[str, str]:
 def _image_reading_env(req) -> list[dict[str, str]]:
     """Image Reading 开关的环境变量注入。
 
-    显式开关语义：on/off 都覆盖 harness 模板里的同名变量，不再有
-    「关闭=不干预」；开启时必须提供 VL 三件套。
+    默认关闭 = 不注入，沿用 harness 模板自己的 IMAGE_READING 值；
+    开启 = 注入 IMAGE_READING=on 并覆盖 VL 三件套，三者必填。
     """
     if not req.image_reading:
-        return [{"name": "IMAGE_READING", "value": "off"}]
+        return []
     vl_missing = [
         label for label, v in (
             ("VL_API_URL", req.vl_api_url),
@@ -1469,8 +1469,7 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     if (req.serper_api_key or "").strip():
         tool_env.append(
             {"name": "SERPER_API_KEY", "value": req.serper_api_key.strip()})
-    # Image Reading 是显式开关：on/off 都直接覆盖 harness 模板里的 IMAGE_READING，
-    # 不再使用「关闭=不干预」的语义，避免模板值与创建页开关不一致。
+    # Image Reading 默认不注入（沿用 harness 模板值）；开启时覆盖为 on 并注入 VL 三件套。
     tool_env.extend(_image_reading_env(req))
     for ev in (req.extra_envs or []):
         name = (ev.name or "").strip()
@@ -1774,10 +1773,19 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
         with open(pi_path, "w", encoding="utf-8") as f:
             json.dump(pi_cfg, f, indent=2, ensure_ascii=False)
 
-        # settings.json 是可选配置（Runtime 组）：默认不初始化，用户手动初始化后
-        # 才存在于方案根目录；这里按需复制到实例目录，供 hive 上传到沙箱。
-        pi_settings = os.path.join(harness_settings_dir, "settings.json")
-        if os.path.isfile(pi_settings):
+        # 方案侧可选配置名由 harness_config.json 的 extra_agent_configs 决定
+        # （Pi 为 pi_settings.json）；Pi 运行时只认 settings.json，实例目录统一落成它。
+        # 末尾的 settings.json 仅兼容改名前的旧版本快照。
+        extra_names = [
+            *harness_meta.extra_agent_configs(req.harness_type),
+            "settings.json",
+        ]
+        pi_settings = next(
+            (os.path.join(harness_settings_dir, name) for name in extra_names
+             if os.path.isfile(os.path.join(harness_settings_dir, name))),
+            None,
+        )
+        if pi_settings:
             shutil.copy2(pi_settings,
                          os.path.join(instance_dir, "settings.json"))
     elif req.harness_type == "taichu":
