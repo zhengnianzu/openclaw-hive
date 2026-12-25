@@ -79,6 +79,10 @@ run_config:
     user_config_download_path: "task_data/260520/web_configs"
     user_profile_download_path:
     agents_download_path: "task_data/260413_noenv/noenv_configs/agents"
+    # 沙箱内 LLM mock（可选）：mock_llm_dir 非空 = 启用；留空 = 不启用
+    mock_llm_dir: ""
+    mock_llm_script_dir: ""
+    mock_llm_port: 18555
     default_skills:
       - "find-skills"
       - "skill-scope"

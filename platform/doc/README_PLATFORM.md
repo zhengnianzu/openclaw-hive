@@ -116,7 +116,7 @@ INSTANCE_DIR=/mnt/sfs_turbo/s3-asset-b-hd-cce-aifm-nlp-exp/platform/platform/ins
 - **代码只有一处硬编码**：`instances.py` 的 `_get_instance_dir()` 用 `settings.INSTANCE_DIR` 拼路径；`logs.py`、`output_worker.py` 都从 DB `task_instances.config_path` 反推实例目录，会自动跟随。
 - **DB 必须同步**：`task_instances.config_path` 存的是绝对路径，历史实例的日志/输出/评分缓存（`_eval_score.json` / `_traj_score.json`）靠它定位。切换 `INSTANCE_DIR` 后需把这些行的前缀从旧位置批量替换到新位置，否则历史实例 404。`config_snapshot` 内嵌的旧路径只用于取 `s3.bucket_name`，是死数据，不用改。
 - **sfs_turbo（NFSv3）不支持 rename**：`rsync` 默认写临时文件再 rename 会报 `Operation not permitted`；`cp -a` 的逐文件 chmod（setattr）会卡在 D 状态。复制到 sfs_turbo 用 `cp -r`（不带 `-p`）或 `rsync --inplace --no-perms`。
-- **实例内 `configs` 是软链接**，指向本地盘 `downloads/configs/...`，不在实例目录内，删旧 instances 目录不影响它。
+- **实例内 `configs` 是软链接**。DSH 的目标快照随实例保存，迁移实例目录时需要保留其中的隐藏下载目录和快照链接。其他 harness 的链接指向共享数据集缓存。
 - 改 `.env` 后需**重启服务**（`config.py` 在 import 时读取），并在删旧目录前**备份 platform.db**。
 
 ## 核心功能

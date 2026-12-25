@@ -68,13 +68,13 @@ sandbox:
         - name: NODE_TLS_REJECT_UNAUTHORIZED
           value: "0"
         - name: SERPER_API_KEY
-          value: sk-nqfILuuG6NuN1zTiybPZKiWiXTB2gAV8lPe0M46licor7dD0
+          value: sk-REDACTED
         - name: SERPER_API_URL
           value: https://yibuapi.com/serper/
         - name: OPENCLAW_SDK_RETRY_MAX_WAIT_SECONDS
           value: "off"
         - name: SEARCH_API_KEY
-          value: sk-nqfILuuG6NuN1zTiybPZKiWiXTB2gAV8lPe0M46licor7dD0
+          value: sk-REDACTED
         - name: SEARCH_BACKEND_URL
           value: https://yibuapi.com
         - name: DSH_MAX_TOKENS

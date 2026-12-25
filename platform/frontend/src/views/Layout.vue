@@ -5,6 +5,14 @@
         <span class="logo-text">Hive Platform</span>
       </div>
       <el-menu :default-active="activeMenu" router class="sidebar-menu">
+        <template v-if="showFullPipelineGroup">
+          <div class="menu-group-label">全链路批跑</div>
+          <el-menu-item index="/qc-submit">
+            <el-icon><EditPen /></el-icon>
+            <span>批跑录入与审批</span>
+          </el-menu-item>
+        </template>
+        <div class="menu-group-label">HIVE 调度与资产</div>
         <el-menu-item index="/dashboard">
           <el-icon><Monitor /></el-icon>
           <span>任务管理</span>
@@ -53,6 +61,10 @@
           <el-icon><FolderOpened /></el-icon>
           <span>代码管理</span>
         </el-menu-item>
+        <el-menu-item index="/changelog">
+          <el-icon><Notebook /></el-icon>
+          <span>版本更新日志</span>
+        </el-menu-item>
         <el-menu-item index="/settings">
           <el-icon><Tools /></el-icon>
           <span>系统设置</span>
@@ -62,11 +74,41 @@
           <span>用户管理</span>
         </el-menu-item>
       </el-menu>
+      <div v-if="externalTools.length" class="external-tools">
+        <div class="menu-group-label">只读外围工具</div>
+        <a
+          v-for="tool in externalTools"
+          :key="tool.key"
+          class="external-tool-link"
+          :href="tool.url"
+          target="_blank"
+          rel="noopener noreferrer"
+          :title="tool.description"
+        >
+          <el-icon><Link /></el-icon>
+          <span>{{ tool.label }}</span>
+        </a>
+      </div>
     </el-aside>
     <el-container>
       <el-header class="topbar">
-        <div></div>
-        <div style="display:flex;align-items:center;gap:12px">
+        <div class="topbar-links">
+          <template v-for="tool in externalTools" :key="tool.key">
+            <a
+              class="topbar-tool-chip"
+              :href="tool.url"
+              target="_blank"
+              rel="noopener noreferrer"
+              :title="tool.description"
+            >
+              {{ tool.label }} ↗
+            </a>
+          </template>
+        </div>
+        <div class="topbar-actions">
+          <router-link v-if="appVersion" to="/changelog" class="version-chip" title="查看版本更新日志">
+            {{ appVersionTag }}
+          </router-link>
           <NotificationBell />
           <!-- 角色 / 用户名 / 改密码 / API Key / 退出统一收进头像下拉。
                原先五件东西平铺在 topbar 上，宽度一窄就挤成一排小字。 -->
@@ -96,7 +138,7 @@
           </el-dropdown>
         </div>
       </el-header>
-      <el-main class="main-content">
+      <el-main class="main-content" :class="{ 'main-content-flush': isFullBleed }">
         <router-view />
       </el-main>
     </el-container>
@@ -157,11 +199,12 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api'
 import { copyText } from '../utils/clipboard'
+import { resolveActiveMenu, resolveRouteGuard, shouldShowFullPipelineGroup } from '../utils/navigationHelpers'
 import { useAuthStore } from '../stores/auth'
 import { useHarnessStore } from '../stores/harness'
 import { useNotificationStore } from '../stores/notification'
@@ -184,29 +227,72 @@ const avatarText = computed(() => {
   return name ? name[0].toUpperCase() : '?'
 })
 
-// 侧栏高亮：详情页（/wiki/3、/instance/xxx）要让父菜单项亮起来。
-// 原先直接用 route.path，子路径时整条菜单都不高亮。
-const activeMenu = computed(() => {
-  const p = route.path
-  if (p.startsWith('/harness')) return '/harness-configs'
-  if (p.startsWith('/wiki')) return '/wiki'
-  if (p.startsWith('/instance') || p.startsWith('/logs') || p.startsWith('/outputs')) return '/dashboard'
-  if (p.startsWith('/task-register')) return '/registrations'
-  if (p.startsWith('/datasets')) return '/registrations'
-  return p
+// 侧栏「全链路批跑」分组（仅保留「批跑录入与审批」）：仅对管理员显示
+const showFullPipelineGroup = computed(() => shouldShowFullPipelineGroup(authStore.role))
+
+// 侧栏高亮：详情页与新建页（/wiki/3、/instance/xxx、/native-chains/xxx、/create）要让父菜单项亮起来。
+const activeMenu = computed(() => resolveActiveMenu(route.path))
+
+// 角色变更兜底：若 /auth/me 刷新后角色被降级（如 admin -> operator），立即撤离受限页
+watch(
+  () => [authStore.role, route.fullPath],
+  () => {
+    const redirect = resolveRouteGuard({
+      toName: route.name,
+      toMeta: route.meta,
+      token: authStore.token,
+      role: authStore.role,
+    })
+    if (redirect && redirect.name !== route.name) {
+      router.replace(redirect)
+    }
+  },
+)
+
+const isFullBleed = computed(() => !!route.meta?.fullBleed)
+const externalTools = ref([])
+// 当前平台版本号（来自 GET /api/changelog/version，失败静默隐藏，不阻塞页面）
+const appVersion = ref('')
+const appVersionTag = computed(() => {
+  const v = String(appVersion.value || '').trim()
+  if (!v) return ''
+  return /^[vV]/.test(v) ? `v${v.slice(1)}` : `v${v}`
 })
+
+async function loadUnifiedTools() {
+  try {
+    const cfg = await api.get('/unified/config', { silent: true })
+    externalTools.value = (cfg?.external_tools || []).filter(item => item && item.enabled && item.url)
+  } catch {
+    externalTools.value = []
+  }
+}
+
+async function loadAppVersion() {
+  try {
+    const info = await api.get('/changelog/version', { silent: true })
+    appVersion.value = info?.version || ''
+  } catch {
+    appVersion.value = ''
+  }
+}
 
 onMounted(() => {
   if (authStore.token) authStore.fetchMe()
   harnessStore.load()
   notificationStore.startPolling()
+  loadUnifiedTools()
+  loadAppVersion()
 })
 
 onUnmounted(() => {
   notificationStore.stopPolling()
 })
 
-function logout() {
+async function logout() {
+  try {
+    await api.post('/auth/logout', {}, { silent: true })
+  } catch { /* ignore */ }
   authStore.clearAuth()
   router.push('/login')
 }
@@ -368,6 +454,7 @@ async function submitPwd() {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   height: 60px;
   padding: 0 24px;
 }
@@ -447,5 +534,106 @@ async function submitPwd() {
   background: var(--bg-primary);
   padding: 24px;
   overflow-x: hidden;
+}
+
+.main-content-flush {
+  padding: 0;
+  overflow: hidden;
+}
+
+.menu-group-label {
+  padding: 10px 16px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.36);
+  text-transform: uppercase;
+}
+
+.external-tools {
+  margin-top: auto;
+  padding: 8px 8px 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.external-tool-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  color: rgba(255, 255, 255, 0.62);
+  font-size: 13px;
+  text-decoration: none;
+  transition: all 0.2s ease;
+}
+
+.external-tool-link:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.topbar-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.topbar-links::-webkit-scrollbar {
+  display: none;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.topbar-tool-chip {
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: #f3f4f6;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  padding: 3px 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  text-decoration: none;
+  transition: all 0.15s ease;
+}
+
+.topbar-tool-chip:hover {
+  color: var(--accent-purple);
+  border-color: var(--accent-purple);
+  background: #eef2ff;
+}
+
+.version-chip {
+  font-size: 12px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--accent-purple);
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  border-radius: 999px;
+  padding: 2px 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  text-decoration: none;
+  transition: all 0.15s ease;
+}
+
+.version-chip:hover {
+  color: #fff;
+  background: var(--accent-gradient);
+  border-color: transparent;
 }
 </style>

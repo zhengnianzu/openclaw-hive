@@ -290,5 +290,124 @@ class NormalizeTest(unittest.TestCase):
         self.assertEqual(public_api._normalize("a\r\nb"), public_api._normalize("a\nb"))
 
 
+class OpenApiCandidateRoutesTest(unittest.TestCase):
+    """回归守卫（TEAM-333）：覆盖 /openapi/v1/queues 与 /openapi/v1/code-repos 直调路由函数
+    时的显式关键字传参，防止 FastAPI Query 对象泄漏引发 enabled_only 误判或 AttributeError。
+    """
+
+    def setUp(self):
+        from api.core.database import get_connection, init_db
+        from api.services import openapi_key_auth
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_db = settings.DB_PATH
+        settings.DB_PATH = os.path.join(self._tmp.name, "openapi_candidates.db")
+        init_db()
+
+        plain, key_hash, prefix = openapi_key_auth.generate_key()
+        self.api_key = plain
+        with get_connection() as conn:
+            conn.execute(
+                "INSERT INTO users (username, hashed_password, role, is_active) VALUES (?, ?, ?, 1)",
+                ("alice", "hash", "operator"),
+            )
+            conn.execute(
+                "INSERT INTO openapi_keys (name, key_hash, key_prefix, owner_username, scopes, is_active, created_by) "
+                "VALUES (?, ?, ?, ?, ?, 1, ?)",
+                ("ci-test", key_hash, prefix, "alice", "task:create,task:read", "admin"),
+            )
+            conn.execute(
+                "INSERT INTO task_queues (id, name, max_concurrent, description, specialty, specialties_json, "
+                "max_concurrency, enabled, priority, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("q-fin", "金融专项队列", 4, "金融队列", "finance", '["finance"]', 128, 1, 10, "admin"),
+            )
+            conn.execute(
+                "INSERT INTO task_queues (id, name, max_concurrent, description, specialty, specialties_json, "
+                "max_concurrency, enabled, priority, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("q-disabled", "停用队列", 2, "已停用", "general", '["general"]', 64, 0, 1, "admin"),
+            )
+            cur = conn.execute(
+                "INSERT INTO code_repos (name, obs_path, version, description, main_python_file, tag, is_default, "
+                "source_type, repo_url, branch, subdir, created_by) VALUES (?, ?, ?, ?, ?, ?, 1, 'obs', '', '', '', ?)",
+                ("openclaw-task", "code/v1.tar", "v1.0", "demo", "harness_automation.py", "openclaw", "admin"),
+            )
+            self.repo_id = cur.lastrowid
+
+        app = FastAPI()
+        app.include_router(public_api.router)
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        settings.DB_PATH = self._old_db
+        self._tmp.cleanup()
+
+    def test_openapi_list_queues_default_and_filters(self):
+        headers = {"X-API-Key": self.api_key}
+        r = self.client.get("/openapi/v1/queues", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        ids = {q["id"] for q in r.json()}
+        # 默认 enabled_only=False，应同时包含启用与停用队列（若 Query 对象泄漏会误判 enabled_only 为真）
+        self.assertIn("q-fin", ids)
+        self.assertIn("q-disabled", ids)
+
+        r_enabled = self.client.get("/openapi/v1/queues", params={"enabled_only": "true"}, headers=headers)
+        self.assertEqual(r_enabled.status_code, 200, r_enabled.text)
+        enabled_ids = {q["id"] for q in r_enabled.json()}
+        self.assertIn("q-fin", enabled_ids)
+        self.assertNotIn("q-disabled", enabled_ids)
+
+        r_spec = self.client.get("/openapi/v1/queues", params={"specialty": "finance"}, headers=headers)
+        self.assertEqual(r_spec.status_code, 200, r_spec.text)
+        spec_ids = {q["id"] for q in r_spec.json()}
+        self.assertEqual(spec_ids, {"q-fin"})
+
+    def test_openapi_list_code_repos_default_and_id_filter(self):
+        headers = {"X-API-Key": self.api_key}
+        r = self.client.get("/openapi/v1/code-repos", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        items = r.json()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], self.repo_id)
+
+        r_id = self.client.get("/openapi/v1/code-repos", params={"id": str(self.repo_id)}, headers=headers)
+        self.assertEqual(r_id.status_code, 200, r_id.text)
+        self.assertEqual([i["id"] for i in r_id.json()], [self.repo_id])
+
+        r_bad = self.client.get("/openapi/v1/code-repos", params={"id": "abc"}, headers=headers)
+        self.assertEqual(r_bad.status_code, 400)
+
+
+class SyncPolicyGuardsTest(unittest.TestCase):
+    """锁定 TEAM-333 跨仓同步策略不变量：proxy_enable 默认关闭、prestart_gate 维持 warn 灰度、
+    create_instance_impl 保留共享技能回执与本地绝对 skill_dir 兼容。
+    """
+
+    def test_proxy_enable_defaults_to_false(self):
+        from api.models.batch_experiment import BatchCommonParams
+        from api.models.instance import InstanceCreate
+
+        req = InstanceCreate(name="demo", task_name="t01")
+        self.assertFalse(req.proxy_enable)
+        self.assertFalse(BatchCommonParams().proxy_enable)
+
+    def test_prestart_gate_default_is_warn(self):
+        gate_cfg_path = os.path.join(PLATFORM_DIR, "settings", "prestart_gate_checks.json")
+        with open(gate_cfg_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.assertEqual(data["GATE"]["type"], "warn")
+
+    def test_create_instance_impl_handles_batch_inputs_and_abs_skill_dir(self):
+        import inspect
+        from api.routers import instances
+        from api.services.obs_path import strip_bucket_keep_abs
+
+        src = inspect.getsource(instances.create_instance_impl)
+        self.assertIn("batch_inputs = await _batch_input_dirs(req.user_config_dir)", src)
+        self.assertIn("_strip_skill(req.skill_dir)", src)
+        self.assertIn("elif batch_inputs is not None:", src)
+        self.assertEqual(strip_bucket_keep_abs("/home/ma-user/skills"), "/home/ma-user/skills")
+        self.assertEqual(strip_bucket_keep_abs("obs://rl-agentdata/skills/v1"), "skills/v1")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -10,13 +10,18 @@ from ..models.code_repo import (
     CodeRepoTagCreate,
     CodeRepoTagInfo,
     CodeRepoUpdate,
+    ReleaseTagAdmissionRequest,
+    ReleaseTagAdmissionResponse,
 )
 from ..services.code_repo_sync import (
+    ReleaseTagAdmissionError,
+    check_release_tag_admission,
     ensure_repo_ready,
     is_git,
     is_syncing,
     repo_status,
-    resolve_remote_head,
+    resolve_remote_ref,
+    validate_release_tag_format,
 )
 
 router = APIRouter(prefix="/api/code-repos", tags=["code-repos"])
@@ -64,6 +69,11 @@ def list_code_repos(
 
 @router.post("", response_model=CodeRepoInfo)
 def create_code_repo(req: CodeRepoCreate, user: dict = Depends(require_operator)):
+    if req.source_type == "git" and req.require_release_tag:
+        try:
+            validate_release_tag_format(req)
+        except ReleaseTagAdmissionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     with get_connection() as conn:
         existing = conn.execute(
             "SELECT id FROM code_repos WHERE name = ? AND version = ?",
@@ -261,22 +271,37 @@ async def sync_code_repo(repo_id: int, user: dict = Depends(require_operator)):
     return {"message": msg, **result}
 
 
+@router.post("/validate-release-tag", response_model=ReleaseTagAdmissionResponse)
+async def validate_code_repo_release_tag(
+    req: ReleaseTagAdmissionRequest,
+    user: dict = Depends(get_current_user),
+):
+    """SIT 认证 release-tag 准入校验（不现场跑 SIT，仅校验 tag 规范与远端 refs/tags/ 存在性）。"""
+    result = await check_release_tag_admission(req)
+    return ReleaseTagAdmissionResponse(**result)
+
+
 @router.get("/{repo_id}/remote-head")
 async def code_repo_remote_head(repo_id: int, user: dict = Depends(get_current_user)):
-    """只读探测远端最新 commit，用于页面提示「远端有新 commit」。
+    """只读探测远端最新 commit（兼容 branch、tag 含 annotated ^{} 解引用与完整 SHA）。
 
     obs 仓没有远端版本可查，返回 supported=false 让前端不显示该提示。
     """
     repo = _fetch_repo(repo_id)
     if not is_git(repo):
         return {"supported": False, "remote_commit": "", "local_commit": "", "behind": False}
-    remote = await resolve_remote_head(repo)
+    info = await resolve_remote_ref(repo)
+    remote = info["commit"]
     local = (repo.get("resolved_commit") or "").strip()
     return {
         "supported": True,
         "remote_commit": remote,
         "local_commit": local,
         "behind": remote != local,
+        "ref": info["ref"],
+        "full_ref": info["full_ref"],
+        "ref_kind": info["ref_kind"],
+        "is_annotated_tag": info["is_annotated_tag"],
     }
 
 

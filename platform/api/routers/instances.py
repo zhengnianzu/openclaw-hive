@@ -7,6 +7,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from collections import OrderedDict
@@ -15,10 +16,12 @@ from pathlib import Path
 from typing import List, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from omegaconf import OmegaConf
 
 from ..core.config import settings
+from ..services import resume_locator as rl
+from ..services.instance_configs import prepare_configs
 from ..core.database import get_connection, async_execute, async_query, async_query_one
 from ..core.security import get_current_user, require_operator
 from ..models.instance import (
@@ -32,8 +35,25 @@ from ..services.queue_scheduler import (
 )
 from ..services.create_params import build_create_params
 from ..services.code_repo_sync import (
+    DEFAULT_BATCH_MOUNT_DIR,
+    DEFAULT_VERIFIER_MOUNT_DIR,
+    ReleaseTagAdmissionError,
+    build_virtual_git_repo,
+    ensure_dual_code_sources_ready,
     ensure_repo_ready,
     repo_tar_path,
+    validate_isolated_mount_dirs,
+    validate_release_tag_format,
+)
+from ..services.model_key_gen import (
+    KEY_NAME_MAX_BYTES as _KEY_NAME_MAX_BYTES,
+    UPSTREAM_MSG_FIELDS as _UPSTREAM_MSG_FIELDS,
+    UpstreamKeyError,
+    extract_upstream_message as _upstream_message,
+    load_key_gen_config as _load_key_gen_config,
+    request_api_key as _shared_request_api_key,
+    resolve_key_gen_rule as _resolve_key_gen_rule,
+    truncate_key_name as _truncate_key_name,
 )
 from ..services.secrets import instance_create_params, mask_create_params, redact_text
 from . import harness_meta
@@ -209,171 +229,14 @@ _analyze_changed = {}
 _bg_refresh_active = False
 
 
-class UpstreamKeyError(Exception):
-    """申请 key 时上游明确拒绝（HTTP 200 但 success:false / 无 key）。
-
-    与网络异常区分开：这类错误带着上游给的可读原因（名字太长、邀请码不存在…），
-    应该原样透给用户，让用户自己照提示改（比如把 key 名字改短），而不是包成
-    一句笼统的「申请失败」。
-    """
-
-
-# 上游返回体里承载失败原因的字段，按优先级取第一个非空的。
-# 不同网关叫法不一：tokenfly 用 message，也见过 msg / error / detail。
-_UPSTREAM_MSG_FIELDS = ("message", "msg", "error", "detail", "error_msg")
-
-
-def _upstream_message(data) -> str:
-    """从上游响应体里取可读的失败原因；取不到返回空串。"""
-    if not isinstance(data, dict):
-        return ""
-    for field in _UPSTREAM_MSG_FIELDS:
-        val = data.get(field)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-        # 有些网关把原因嵌在 error 对象里（{"error": {"message": "..."}}）
-        if isinstance(val, dict):
-            nested = _upstream_message(val)
-            if nested:
-                return nested
-    return ""
-
-
-def _load_key_gen_config() -> dict:
-    """加载 key 申请配置 settings/key_gen.yaml，文件不存在或解析失败时返回空配置。"""
-    cfg_path = os.path.join(settings.SETTINGS_DIR, "key_gen.yaml")
-    if not os.path.exists(cfg_path):
-        return {}
-    try:
-        return OmegaConf.to_container(OmegaConf.load(cfg_path), resolve=True) or {}
-    except Exception:
-        return {}
-
-
-def _resolve_key_gen_rule(base_url: str, cfg: dict) -> dict:
-    """
-    根据传入 base_url 解析出实际使用的申请规则。
-    返回 {base_url, method, endpoint, params, response_key_field}。
-
-    规则匹配：
-    - 传入 base_url 命中 endpoints 里某条 match 前缀 -> 用该条的 method/endpoint/params，base_url 用传入的
-    - 传入 base_url 但未命中任何 match          -> 用传入 base_url + default 的 method/endpoint/params
-    - 未传 base_url                             -> 用 default.base_url（若为 "*" 则视为未指定，由上层报错）
-    """
-    default = cfg.get("default") or {}
-    endpoints = cfg.get("endpoints") or []
-    incoming = (base_url or "").strip()
-
-    def _method(rule):
-        return str(rule.get("method") or default.get("method") or "GET").upper()
-
-    if incoming:
-        for rule in endpoints:
-            match = str(rule.get("match", "")).strip()
-            if match and match in incoming:
-                return {
-                    "base_url": incoming,
-                    "method": _method(rule),
-                    "endpoint": rule.get("endpoint") or default.get("endpoint") or "/api/invite",
-                    "params": rule.get("params") or {},
-                    "response_key_field": rule.get("response_key_field")
-                        or default.get("response_key_field") or "api_key",
-                }
-        # 未命中：用传入 base_url + default 的其余设置（default.base_url 为 "*" 即沿用传入）
-        return {
-            "base_url": incoming,
-            "method": str(default.get("method") or "GET").upper(),
-            "endpoint": default.get("endpoint") or "/api/invite",
-            "params": default.get("params") or {},
-            "response_key_field": default.get("response_key_field") or "api_key",
-        }
-
-    # 未传 base_url：走 default；若 default.base_url 是通配 "*" 则无从确定，返回空由上层报错
-    default_base = str(default.get("base_url", "")).strip()
-    if default_base == "*":
-        default_base = ""
-    return {
-        "base_url": default_base,
-        "method": str(default.get("method") or "GET").upper(),
-        "endpoint": default.get("endpoint") or "/api/invite",
-        "params": default.get("params") or {},
-        "response_key_field": default.get("response_key_field") or "api_key",
-    }
-
-
-# key 名字的字节上限。上游（tokenfly 网关）超长时返回
-# {"message":"Token name is too long"}，而且是 HTTP 200，raise_for_status 拦不住。
-# 实测 41 字节能过、56 字节被拒，取 40 这个保守值。
-# 批量实验里名字是「用户_时间戳_实验名-配置N_agent名」拼出来的，中文实验名
-# 一个字 3 字节，很容易顶破；截断发生在这里而不是各调用点，保证主 Agent、
-# user_proxy agent、手动「新建KEY」三条路径口径一致。
-_KEY_NAME_MAX_BYTES = 40
-
-
-def _truncate_key_name(name: str) -> str:
-    """把 key 名字截到上游能接受的字节长度，按字符边界切，不产生半个汉字。"""
-    s = str(name or "").strip()
-    if len(s.encode("utf-8")) <= _KEY_NAME_MAX_BYTES:
-        return s
-    out = []
-    used = 0
-    for ch in s:
-        n = len(ch.encode("utf-8"))
-        if used + n > _KEY_NAME_MAX_BYTES:
-            break
-        out.append(ch)
-        used += n
-    return "".join(out)
-
-
 async def _request_api_key(base_url: str, invite_code: str, name: str) -> str:
-    cfg = _load_key_gen_config()
-    rule = _resolve_key_gen_rule(base_url, cfg)
-
-    name = _truncate_key_name(name)
-
-    effective_base = rule["base_url"]
-    if not effective_base:
-        raise ValueError("未配置 key 申请的 base_url（key_gen.yaml.default.base_url 或传入 model_base_url）")
-
-    # 去掉尾部 /v1
-    effective_base = effective_base.rstrip("/")
-    if effective_base.endswith("/v1"):
-        effective_base = effective_base[:-3]
-
-    api_url = effective_base + "/" + str(rule["endpoint"]).lstrip("/")
-    method = rule["method"]
-
-    # invite_code + name + 规则里的额外固定参数（如 token）
-    payload = {"invite_code": invite_code, "name": name}
-    extra = rule["params"]
-    if isinstance(extra, dict):
-        for k, v in extra.items():
-            if v is not None and str(v) != "":
-                payload[str(k)] = v
-
-    key_field = str(rule["response_key_field"]) or "api_key"
-    timeout = cfg.get("timeout", 15)
-
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        if method == "POST":
-            # 部分服务要求带 X-Requested-With 才返回 JSON
-            resp = await client.post(
-                api_url, json=payload,
-                headers={"X-Requested-With": "XMLHttpRequest"},
-            )
-        else:
-            resp = await client.get(api_url, params=payload)
-        resp.raise_for_status()
-        data = resp.json()
-        api_key = data.get(key_field, "")
-        if not api_key:
-            # 上游用「HTTP 200 + success:false + message」表示失败（实测 tokenfly
-            # 网关就是这样：名字超长回 {"message":"Token name is too long"}），
-            # raise_for_status 拦不住，必须在这里把 message 透出来。否则用户只看到
-            # 一句笼统的「未返回 api_key」，不知道是名字太长还是邀请码不对。
-            raise UpstreamKeyError(_upstream_message(data) or "上游服务未返回 api_key")
-        return api_key
+    """与原生链式共享同一套 key_gen.yaml 规则与截断口径；透传当前模块的 httpx.AsyncClient 便于测试桩替换。"""
+    return await _shared_request_api_key(
+        base_url,
+        invite_code,
+        name,
+        http_client_factory=httpx.AsyncClient,
+    )
 
 
 @key_router.post("/generate-api-key")
@@ -1328,14 +1191,47 @@ async def _async_subprocess_run(cmd, *, cwd=None, timeout=600):
     return proc.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace")
 
 
+async def _batch_input_dirs(config_dir: str) -> tuple[str, str] | None:
+    """Read the skill library and environment root from a finished shared batch."""
+    from ..services.obs_path import strip_bucket
+    from .obs import CAT_MAX_BYTES, _object_size, run_obsutil
+
+    path = strip_bucket(config_dir)
+    if not re.search(r"(?:^|/)harness-inputs/[0-9a-f]{64}/task_configs$", path):
+        return None
+    bucket = settings.OBS_BUCKET.rstrip("/")
+    root = bucket + "/" + path.rsplit("/", 1)[0]
+    if config_dir.startswith("obs://") and config_dir.rstrip("/") != root + "/task_configs":
+        raise HTTPException(400, detail="任务输入桶与实例 OBS 桶不同")
+    receipt_uri = root + "/student_batch.json"
+    if not 0 < await _object_size(receipt_uri) <= CAT_MAX_BYTES:
+        raise HTTPException(400, detail="无法读取批次回执或批次回执过大")
+    raw = await run_obsutil(["cat", receipt_uri])
+    try:
+        receipt = json.loads(raw)
+        library = receipt["skill_dir"]
+        if (receipt["obs_uri"] != root or receipt["task_configs_uri"].rstrip("/") != root + "/task_configs"
+                or receipt["environments_uri"].rstrip("/") != root + "/environments"
+                or not isinstance(library, str) or (library and not library.startswith(bucket + "/"))):
+            raise ValueError
+        if library:
+            key = library[len(bucket) + 1:].rstrip("/")
+            if ("\\" in key or any(ord(c) < 32 or ord(c) == 127 for c in key)
+                    or any(part in ("", ".", "..") for part in key.split("/"))):
+                raise ValueError
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise HTTPException(400, detail="批次回执缺少有效的技能源绑定") from exc
+    return library, root
+
+
 @router.post("", response_model=InstanceInfo)
 async def create_instance(req: InstanceCreate, user: dict = Depends(require_operator)):
     """创建实例（前端入口，JWT + operator）。实现见 create_instance_impl。"""
-    return await create_instance_impl(req, created_by=user["username"])
+    return await create_instance_impl(req, created_by=(user or {}).get("username", ""))
 
 
 async def create_instance_impl(req: InstanceCreate, created_by: str) -> InstanceInfo:
-    """创建实例：只生成配置文件并入库，不做 OBS 下载，秒级返回。
+    """解析共享技能批次回执，生成实例配置并入库，不做 OBS 下载，秒级返回。
 
     两个入口共用：前端的 POST /api/instances（created_by = 登录用户名）与
     对外的 POST /openapi/v1/tasks（created_by = AK 绑定的 owner_username）。
@@ -1348,6 +1244,17 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     _request_api_key），搬走会制造 services → routers 的反向 import，
     那正是 services/create_params.py 与 secrets.py 的注释明确要避开的。
     """
+    batch_inputs = await _batch_input_dirs(req.user_config_dir)
+    if batch_inputs is not None:
+        from ..services.obs_path import strip_bucket
+
+        library, root = batch_inputs
+        profile = req.user_profile_dir.strip().rstrip("/")
+        expected = root if profile.startswith("obs://") else strip_bucket(root)
+        if profile and profile not in (expected, expected + "/environments"):
+            raise HTTPException(400, detail="用户环境目录与批次回执不一致")
+        req.skill_dir = library
+        req.user_profile_dir = root + "/"
     timestamp = datetime.now().strftime("%y%m%d%H%M")
     short_id = uuid.uuid4().hex[:4]
     instance_id = f"{timestamp}-{req.task_name}-{short_id}"
@@ -1386,8 +1293,8 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     # 模板里没有该键，这里显式写入；关闭时写 False，语义与缺失一致。
     base.run_config.task.suffix_api_keys = bool(req.suffix_api_keys)
     # 本地代理开关：hive 读 run_config.proxy_enable，控制沙箱内是否启动
-    # openclaw-task/llm_proxy_lite。默认开启（InstanceCreate.proxy_enable=True），
-    # 用户显式关闭才写 False；代码包不含该模块时 hive 侧会自行跳过并告警。
+    # openclaw-task/llm_proxy_lite。主仓默认关闭（InstanceCreate.proxy_enable=False），
+    # 用户显式开启才写 True；代码包不含该模块时 hive 侧会自行跳过并告警。
     # create_params 由 req.model_dump() 自动带上，详情页可直接展示。
     base.run_config.proxy_enable = bool(req.proxy_enable)
     # 与 suffix_api_keys 一样固化进实例快照，Hive 以表单原值作为主 harness
@@ -1488,8 +1395,14 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
                                       strip_bucket_keep_abs as _strip_skill)
     if req.skill_dir:
         base.run_config.obs.skill_download_path = _strip_skill(req.skill_dir)
+    elif batch_inputs is not None:
+        base.run_config.obs.skill_download_path = ""
     if req.default_skills:
         base.run_config.obs.default_skills = [s.strip() for s in req.default_skills.split(",") if s.strip()]
+    elif batch_inputs is not None and re.search(r"/skill-libraries/[a-f0-9]{64}$", req.skill_dir):
+        # The snapshot includes only declared skills. Template defaults may have
+        # come from a different library and are not part of this batch.
+        base.run_config.obs.default_skills = []
     if req.agent_dir:
         base.run_config.obs.agents_download_path = _strip_obs(req.agent_dir)
     if req.user_config_dir:
@@ -1501,6 +1414,12 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
         traj_prefix = harness_meta.traj_prefix(req.harness_type)
         effective_traj_save_path = f"{traj_prefix}/traj_{req.task_name}"
     base.run_config.obs.traj_save_path = effective_traj_save_path
+
+    # 沙箱内 LLM mock（可选）：非空 = 启用，hive.py 据此下载并启动 mock_llm_server.mjs
+    if req.mock_llm_dir:
+        base.run_config.obs.mock_llm_dir = _strip_obs(req.mock_llm_dir)
+        base.run_config.obs.mock_llm_script_dir = req.mock_llm_script_dir
+        base.run_config.obs.mock_llm_port = req.mock_llm_port
 
     # harness md：从版本目录 md/ 拷到实例 workspace/，config 写实例内绝对路径。
     # 没有 md 的旧版本也要写空列表——下游读不到键和读到空列表是两回事。
@@ -1541,8 +1460,88 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     base.run_config.task.task_output_path = os.path.join(instance_dir, "outputs")
     base.run_config.task.task_download_path = os.path.join(instance_dir, "downloads")
 
-    # 代码仓：只记录到配置，不做下载
-    if req.code_repo_id:
+    # 代码仓：只记录到配置，不做下载（支持旧单源 code_repo_id，以及 TEAM-246 双 Git 源隔离挂载）
+    has_dual_code_config = bool(
+        req.batch_code_source or req.verifier_code_source or req.verifier_code_repo_id
+    )
+    if has_dual_code_config:
+        # 1) 校验开启 release-tag 门禁的源命名合法性（本地快速失败，远端存在性在准备阶段校验）
+        for _src_spec in (req.batch_code_source, req.verifier_code_source):
+            if _src_spec and _src_spec.require_release_tag:
+                try:
+                    validate_release_tag_format(_src_spec)
+                except ReleaseTagAdmissionError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        # 2) 解析批跑代码源（优先 batch_code_source，其次 code_repo_id）
+        batch_db_row = None
+        batch_repo_id = (
+            req.batch_code_source.code_repo_id
+            if req.batch_code_source and req.batch_code_source.code_repo_id
+            else req.code_repo_id
+        )
+        if batch_repo_id:
+            with get_connection() as conn:
+                _row = conn.execute("SELECT * FROM code_repos WHERE id = ?", (batch_repo_id,)).fetchone()
+            if _row:
+                batch_db_row = dict(_row)
+        if req.batch_code_source:
+            virtual_batch = build_virtual_git_repo(req.batch_code_source, role="batch", db_repo=batch_db_row)
+            base.run_config.task.main_code_tar = repo_tar_path(virtual_batch)
+            base.run_config.task.main_code_dir = ""
+            if virtual_batch.get("main_python_file"):
+                base.run_config.task.main_python_file = virtual_batch["main_python_file"]
+            base.run_config.task.batch_code_source = req.batch_code_source.model_dump()
+        elif batch_db_row:
+            base.run_config.task.main_code_tar = repo_tar_path(batch_db_row)
+            base.run_config.task.main_code_dir = ""
+            if batch_db_row.get("main_python_file"):
+                base.run_config.task.main_python_file = batch_db_row["main_python_file"]
+
+        # 3) 解析 Verifier 代码源（可选）
+        verifier_db_row = None
+        verifier_repo_id = (
+            req.verifier_code_source.code_repo_id
+            if req.verifier_code_source and req.verifier_code_source.code_repo_id
+            else req.verifier_code_repo_id
+        )
+        if verifier_repo_id:
+            with get_connection() as conn:
+                _vrow = conn.execute("SELECT * FROM code_repos WHERE id = ?", (verifier_repo_id,)).fetchone()
+            if not _vrow:
+                raise HTTPException(status_code=400, detail=f"Verifier 代码仓 id={verifier_repo_id} 不存在")
+            verifier_db_row = dict(_vrow)
+        has_verifier = bool(req.verifier_code_source or verifier_db_row)
+        if req.verifier_code_source:
+            virtual_verifier = build_virtual_git_repo(
+                req.verifier_code_source, role="verifier", db_repo=verifier_db_row
+            )
+            base.run_config.task.verifier_code_tar = repo_tar_path(virtual_verifier)
+            base.run_config.task.verifier_code_dir = ""
+            base.run_config.task.verifier_code_source = req.verifier_code_source.model_dump()
+        elif verifier_db_row:
+            base.run_config.task.verifier_code_tar = repo_tar_path(verifier_db_row)
+            base.run_config.task.verifier_code_dir = ""
+
+        # 4) 写入并校验批跑与 Verifier 沙箱内隔离目录
+        batch_mount = (
+            req.batch_code_source.mount_dir
+            if req.batch_code_source and req.batch_code_source.mount_dir
+            else DEFAULT_BATCH_MOUNT_DIR
+        )
+        base.run_config.task.batch_code_mount_dir = batch_mount
+        if has_verifier:
+            verifier_mount = (
+                req.verifier_code_source.mount_dir
+                if req.verifier_code_source and req.verifier_code_source.mount_dir
+                else DEFAULT_VERIFIER_MOUNT_DIR
+            )
+            try:
+                validate_isolated_mount_dirs(batch_mount, verifier_mount)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            base.run_config.task.verifier_code_mount_dir = verifier_mount
+    elif req.code_repo_id:
         with get_connection() as conn:
             repo_row = conn.execute("SELECT * FROM code_repos WHERE id = ?", (req.code_repo_id,)).fetchone()
         if repo_row:
@@ -2320,6 +2319,50 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
 _instance_create_params = instance_create_params
 
 
+def _student_instance_config(instance_id, user):
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM task_instances WHERE id = ?", (instance_id,)).fetchone()
+    if row is None or (user["role"] != "admin" and row["created_by"] != user["username"]):
+        raise HTTPException(status_code=404, detail="Instance not found")
+    if _instance_harness_type(dict(row)) != "dsh":
+        raise HTTPException(status_code=400, detail="Student input requires a DSH instance")
+    return row["config_path"]
+
+
+@router.get("/{instance_id}/student-inputs/recipient")
+def student_recipient(instance_id: str, user: dict = Depends(require_operator)):
+    from utils import student_inbox
+    from utils.student_cms import recipient
+    import ssl
+
+    config = _student_instance_config(instance_id, user)
+    cert, _ = recipient(student_inbox.directory(config))
+    pem = cert.read_text("ascii")
+    return {"certificate": pem, "sha256": hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()}
+
+
+@router.put("/{instance_id}/student-inputs/{digest}")
+async def put_student_input(instance_id: str, digest: str, request: Request,
+                            user: dict = Depends(require_operator)):
+    from utils import student_inbox
+
+    config = _student_instance_config(instance_id, user)
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise HTTPException(status_code=400, detail="Invalid assistance digest")
+    if request.headers.get("content-type", "").split(";")[0] != "application/pkcs7-mime":
+        raise HTTPException(status_code=415, detail="Expected a DER CMS envelope")
+    blob = bytearray()
+    async for chunk in request.stream():
+        if len(blob) + len(chunk) > 16 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Student envelope exceeds 16 MiB")
+        blob.extend(chunk)
+    try:
+        await asyncio.to_thread(student_inbox.put, config, digest, bytes(blob))
+    except (ValueError, UnicodeError):
+        raise HTTPException(status_code=400, detail="Invalid Student envelope or digest") from None
+    return {"sha256": digest, "ready": True}
+
+
 @router.get("/{instance_id}/configs")
 def list_instance_configs(instance_id: str, user: dict = Depends(get_current_user)):
     instance_dir = _get_instance_dir(instance_id)
@@ -2460,74 +2503,81 @@ async def _prepare_instance(instance_id: str, inst: dict):
 
     create_params = json.loads(inst["create_params"]) if inst.get("create_params") else {}
 
-    # --- 下载用户配置（全局缓存，相同路径不重复下载） ---
+    # --- 准备 DSH 实例快照或复用共享的用户配置缓存 ---
     user_config_dir = create_params.get("user_config_dir", "")
     if user_config_dir:
         # 路径可能带 obs:// 前缀（路径统一改造后），这里归一成相对路径作为缓存 key
         from ..services.obs_path import strip_bucket as _strip_obs_path
         from ..services.sample_count import dataset_cache_dir
         user_config_dir_rel = _strip_obs_path(user_config_dir)
-        # 与「重新统计」共用同一份本地缓存：统计过的数据集直接命中，跳过 OBS 下载。
-        # 缓存根在 OUTPUT_CACHE/dataset/（与产物缓存 OUTPUT_CACHE/<batch>/<leaf> 同根）。
-        global_configs_cache = dataset_cache_dir(user_config_dir_rel)
-        configs_dir = os.path.join(instance_dir, "configs")
+        is_dsh = base.run_config.get("harness_type") in ("dsh", "lego")
+        obs_src = f"{base.s3.bucket_name.rstrip('/')}/{user_config_dir_rel}/"
+        if is_dsh and user_config_dir.startswith("obs://"):
+            obs_src = user_config_dir.rstrip("/") + "/"
 
-        if os.path.isdir(global_configs_cache) and os.listdir(global_configs_cache):
-            # 已有缓存，直接软链接到实例目录
-            if os.path.exists(configs_dir):
-                if os.path.islink(configs_dir):
-                    os.unlink(configs_dir)
-                else:
-                    shutil.rmtree(configs_dir)
-            os.symlink(global_configs_cache, configs_dir)
-        else:
-            # 首次下载到全局缓存目录
-            os.makedirs(global_configs_cache, exist_ok=True)
-            obs_src = f"{base.s3.bucket_name}/{user_config_dir_rel}"
-            if not obs_src.endswith("/"):
-                obs_src += "/"
-            returncode, stdout, stderr = await _async_subprocess_run(
-                [settings.OBSUTIL_PATH, "cp", obs_src, global_configs_cache, "-r", "-f"],
-                timeout=600,
+        async def download_configs(destination):
+            code, stdout, stderr = await _async_subprocess_run(
+                [settings.OBSUTIL_PATH, "cp", obs_src, str(destination), "-r", "-f"], timeout=600
             )
-            if returncode != 0:
-                shutil.rmtree(global_configs_cache, ignore_errors=True)
-                # obsutil 把「NoSuchBucket」这类诊断信息打在 stdout 上，stderr 往往为空。
-                # 只截 stderr 会让用户看到一句没有下文的「OBS下载用户配置失败: 」。
+            if code:
                 detail = (stderr or stdout or "").strip()[:500]
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"OBS下载用户配置失败（{obs_src}，exit={returncode}）: {detail}",
-                )
+                raise HTTPException(status_code=500, detail=f"OBS下载用户配置失败（{obs_src}，exit={code}）: {detail}")
 
-            # 软链接到实例目录
-            if os.path.exists(configs_dir):
-                if os.path.islink(configs_dir):
-                    os.unlink(configs_dir)
-                else:
-                    shutil.rmtree(configs_dir)
-            os.symlink(global_configs_cache, configs_dir)
-
-        # 找到实际目录（穿透单层嵌套）
-        actual_dir = configs_dir
-        while True:
-            entries = os.listdir(actual_dir)
-            if len(entries) == 1 and os.path.isdir(os.path.join(actual_dir, entries[0])):
-                actual_dir = os.path.join(actual_dir, entries[0])
-            else:
-                break
-
-        # 更新配置中的 task_input_path
-        base.run_config.task.task_input_path = actual_dir
+        actual_dir = await prepare_configs(
+            Path(instance_dir), obs_src, Path(dataset_cache_dir(user_config_dir_rel)), is_dsh, download_configs
+        )
+        base.run_config.task.task_input_path = str(actual_dir)
+        if is_dsh:
+            base.run_config.obs.user_config_source = obs_src
         base.run_config.obs.user_config_download_path = ""
         OmegaConf.save(base, config_path)
 
     # --- 下载代码仓并打包 ---
     # 实际拉取/打包在 services/code_repo_sync 里，与「代码仓管理」页的下载接口共用。
-    # 惰性：产物已在就直接返回。git 仓这里不强制同步到最新 —— 实例要跑的 commit
-    # 在创建时就定了（见 create_instance 的代码仓分支），准备阶段只负责把它备好。
+    # 惰性：产物已在就直接返回。若实例声明了双 Git 源（batch_code_source / verifier_code_source /
+    # verifier_code_repo_id），统一经 ensure_dual_code_sources_ready 完成拉取、release-tag 准入校验与打包。
     code_repo_id = create_params.get("code_repo_id")
-    if code_repo_id:
+    batch_code_source = create_params.get("batch_code_source")
+    verifier_code_source = create_params.get("verifier_code_source")
+    verifier_code_repo_id = create_params.get("verifier_code_repo_id")
+    if batch_code_source or verifier_code_source or verifier_code_repo_id:
+        batch_db_row = None
+        eff_batch_id = (
+            batch_code_source.get("code_repo_id")
+            if isinstance(batch_code_source, dict) and batch_code_source.get("code_repo_id")
+            else code_repo_id
+        )
+        if eff_batch_id:
+            with get_connection() as conn:
+                _row = conn.execute("SELECT * FROM code_repos WHERE id = ?", (eff_batch_id,)).fetchone()
+            if _row:
+                batch_db_row = dict(_row)
+        verifier_db_row = None
+        eff_verifier_id = (
+            verifier_code_source.get("code_repo_id")
+            if isinstance(verifier_code_source, dict) and verifier_code_source.get("code_repo_id")
+            else verifier_code_repo_id
+        )
+        if eff_verifier_id:
+            with get_connection() as conn:
+                _vrow = conn.execute("SELECT * FROM code_repos WHERE id = ?", (eff_verifier_id,)).fetchone()
+            if _vrow:
+                verifier_db_row = dict(_vrow)
+        dual_res = await ensure_dual_code_sources_ready(
+            batch_source=batch_code_source,
+            verifier_source=verifier_code_source,
+            batch_db_repo=batch_db_row,
+            verifier_db_repo=verifier_db_row,
+        )
+        base_cfg = OmegaConf.load(config_path)
+        if dual_res.get("batch") and dual_res["batch"].get("tar_path"):
+            base_cfg.run_config.task.main_code_tar = dual_res["batch"]["tar_path"]
+            base_cfg.run_config.task.main_code_dir = ""
+        if dual_res.get("verifier") and dual_res["verifier"].get("tar_path"):
+            base_cfg.run_config.task.verifier_code_tar = dual_res["verifier"]["tar_path"]
+            base_cfg.run_config.task.verifier_code_dir = ""
+        OmegaConf.save(base_cfg, config_path)
+    elif code_repo_id:
         with get_connection() as conn:
             repo_row = conn.execute("SELECT * FROM code_repos WHERE id = ?", (code_repo_id,)).fetchone()
         if repo_row:
@@ -2781,52 +2831,54 @@ async def _prepare_and_launch(instance_id: str, inst: dict):
     # 任一 gate fail 则实例置 failed、不拉起沙箱；校验点详情写入实例 main.log
     # （hive.py 启动后以追加方式继续写同一文件）。门禁自身异常同样按未通过
     # 处理——宁可停止启动，不在配置错误时浪费沙箱与排队资源。
+    # MOCK_TASK_RUN 离线空跑模式下不触发真实 OBS/模型连通性探活。
     config_path = inst["config_path"]  # 门禁与启动共用；须先于门禁赋值
-    try:
-        from ..services.prestart_gate import run_prestart_gate
-        gate = await run_prestart_gate(inst, config_path)
-    except Exception as e:
-        # 接线层异常兜底：门禁详情同样落实例 main.log，保证主日志可追溯
+    if not settings.MOCK_TASK_RUN:
         try:
-            from ..services.prestart_gate import append_main_log
-            append_main_log(
-                config_path,
-                f"{'=' * 24} 启动前门禁 "
-                f"{datetime.now():%Y-%m-%d %H:%M:%S} "
-                f"实例 {instance_id} {'=' * 24}\n"
-                f"{datetime.now():%Y-%m-%d %H:%M:%S}|GATE|✗ fail| "
-                f"门禁未能执行，接线层内部错误: {e}\n"
-                f"状态: ✗ fail=阻断启动 / ⚠ warn=提示 / ✓ pass=通过 / – skip=不适用\n"
-                f"门禁汇总: 1 fail / 0 warn / 0 skip / 0 pass / 1 项\n"
-                f"门禁结论: ✗ 未通过，停止启动（门禁接线层异常，请检查平台日志）")
-        except Exception:
-            pass
-        with get_connection() as conn:
-            conn.execute(
-                "UPDATE task_instances SET status='failed', error_summary=? "
-                "WHERE id=? AND status='preparing'",
-                (f"启动前门禁内部错误: {e}", instance_id),
-            )
-        _status_cache.pop(instance_id, None)
-        print(f"[start] 实例 {instance_id} 启动前门禁内部错误: {e}")
-        queue_id = inst.get("queue_id")
-        if queue_id:
-            asyncio.create_task(schedule_queue(queue_id))
-        return
-    if not gate["passed"]:
-        with get_connection() as conn:
-            conn.execute(
-                "UPDATE task_instances SET status='failed', error_summary=? "
-                "WHERE id=? AND status='preparing'",
-                (gate["error_summary"], instance_id),
-            )
-        _status_cache.pop(instance_id, None)
-        print(f"[start] 实例 {instance_id} 启动前门禁未通过，停止启动: "
-              f"{gate['error_summary']}")
-        queue_id = inst.get("queue_id")
-        if queue_id:
-            asyncio.create_task(schedule_queue(queue_id))
-        return
+            from ..services.prestart_gate import run_prestart_gate
+            gate = await run_prestart_gate(inst, config_path)
+        except Exception as e:
+            # 接线层异常兜底：门禁详情同样落实例 main.log，保证主日志可追溯
+            try:
+                from ..services.prestart_gate import append_main_log
+                append_main_log(
+                    config_path,
+                    f"{'=' * 24} 启动前门禁 "
+                    f"{datetime.now():%Y-%m-%d %H:%M:%S} "
+                    f"实例 {instance_id} {'=' * 24}\n"
+                    f"{datetime.now():%Y-%m-%d %H:%M:%S}|GATE|✗ fail| "
+                    f"门禁未能执行，接线层内部错误: {e}\n"
+                    f"状态: ✗ fail=阻断启动 / ⚠ warn=提示 / ✓ pass=通过 / – skip=不适用\n"
+                    f"门禁汇总: 1 fail / 0 warn / 0 skip / 0 pass / 1 项\n"
+                    f"门禁结论: ✗ 未通过，停止启动（门禁接线层异常，请检查平台日志）")
+            except Exception:
+                pass
+            with get_connection() as conn:
+                conn.execute(
+                    "UPDATE task_instances SET status='failed', error_summary=? "
+                    "WHERE id=? AND status='preparing'",
+                    (f"启动前门禁内部错误: {e}", instance_id),
+                )
+            _status_cache.pop(instance_id, None)
+            print(f"[start] 实例 {instance_id} 启动前门禁内部错误: {e}")
+            queue_id = inst.get("queue_id")
+            if queue_id:
+                asyncio.create_task(schedule_queue(queue_id))
+            return
+        if not gate["passed"]:
+            with get_connection() as conn:
+                conn.execute(
+                    "UPDATE task_instances SET status='failed', error_summary=? "
+                    "WHERE id=? AND status='preparing'",
+                    (gate["error_summary"], instance_id),
+                )
+            _status_cache.pop(instance_id, None)
+            print(f"[start] 实例 {instance_id} 启动前门禁未通过，停止启动: "
+                  f"{gate['error_summary']}")
+            queue_id = inst.get("queue_id")
+            if queue_id:
+                asyncio.create_task(schedule_queue(queue_id))
+            return
 
     # 启动 hive
     try:
@@ -2963,6 +3015,473 @@ async def stop_instance(instance_id: str, user: dict = Depends(require_operator)
     if not stopped:
         return {"message": "实例已结束，无需停止"}
     return {"message": "实例已停止，已退出队列排队"}
+@router.post("/{instance_id}/retry-failed")
+async def retry_failed(instance_id: str, user: dict = Depends(require_operator)):
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM task_instances WHERE id=?", (instance_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="实例不存在")
+
+    inst = dict(row)
+    if inst["status"] == "running" and _is_pid_running(inst.get("pid")):
+        raise HTTPException(status_code=400, detail="实例正在运行中，请先停止")
+
+    config_path = inst["config_path"]
+    output_dir = _get_output_dir(config_path)
+    os.makedirs(output_dir, exist_ok=True)
+
+    failed_file = os.path.join(output_dir, "failed.jsonl")
+    retry_file = os.path.join(output_dir, "retry.jsonl")
+    if os.path.exists(failed_file):
+        if os.path.exists(retry_file):
+            os.remove(retry_file)
+        # 只**复制**一份存证给 UI 看，绝不能把 failed.jsonl 挪走：
+        # hive.py --failed 读的就是 failed.jsonl（读完自己删），挪走会让它
+        # "No failed record file found" 直接退出 —— 表现为点了重跑但什么都没跑。
+        shutil.copyfile(failed_file, retry_file)
+    elif os.path.exists(retry_file):
+        # failed.jsonl 被一次"普通启动"顺手删了（hive.py 在非 --failed 分支里会
+        # os.remove 它，见 hive.py:2013），而 --failed 只认 failed.jsonl —— 于是
+        # 点重跑会静默什么都不跑（只在 nohup.log 里留一句 "No failed record file
+        # found ... exiting"）。retry.jsonl 就是同一批任务名的存证，用它还原。
+        shutil.copyfile(retry_file, failed_file)
+    else:
+        raise HTTPException(status_code=400, detail="没有失败任务可重跑")
+
+    log_file = os.path.join(output_dir, "nohup.log")
+    clean_log_file = os.path.join(output_dir, "nohup_clean.log")
+
+    hive_py = os.path.join(settings.HIVE_ROOT, "hive.py")
+    env = os.environ.copy()
+    env["RLXF_CLEAN_LOG_PATH"] = clean_log_file
+    env.setdefault("OMNI_ENV_WAIT_UNTIL_READY_TIMEOUT_SECONDS", "900")
+
+    with open(log_file, "a") as lf:
+        proc = subprocess.Popen(
+            [sys.executable, hive_py, "--config", config_path, "--failed"],
+            stdout=lf, stderr=lf,
+            cwd=settings.HIVE_ROOT,
+            env=env,
+            start_new_session=True,
+        )
+
+    _status_cache.pop(instance_id, None)
+
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE task_instances SET status='running', pid=?, started_at=? WHERE id=?",
+            (proc.pid, datetime.now().isoformat(), instance_id),
+        )
+
+    return {"message": "重跑失败任务已启动", "pid": proc.pid}
+
+
+# ============================================================================
+# 断点续跑（TKT-0227）: 失败轮离线定位 + hive --resume 拉起
+# ============================================================================
+
+_HARNESS_ALIASES = {
+    "oc": "openclaw", "cc": "claude-code", "lego": "dsh",
+    "ds": "dsh", "deepseek": "dsh", "jiuwen": "openjiuwen",
+}
+
+
+def _instance_harness_type(inst: dict) -> str:
+    """读 create_params 归一 harness_type（别名归一同 _inject_harness_type）。"""
+    harness_type = "openclaw"
+    try:
+        if inst.get("create_params"):
+            harness_type = json.loads(inst["create_params"]).get("harness_type", "openclaw")
+    except Exception:
+        pass
+    key = (harness_type or "").strip().lower()
+    return _HARNESS_ALIASES.get(key, key)
+
+
+def _read_record_names(output_dir: str, filename: str) -> list[str]:
+    """读 complete/failed/retry.jsonl 的任务 config 文件名列表（每行一个 basename）。"""
+    path = os.path.join(output_dir, filename)
+    if not os.path.isfile(path):
+        return []
+    names = []
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            name = line.strip()
+            if name:
+                names.append(name)
+    return names
+
+
+def _failed_task_names(instance_id: str, output_dir: str) -> list[str]:
+    """汇总待续跑任务清单：failed.jsonl 优先、retry.jsonl 兜底、再兜底 task_records 失败行；
+    与 complete.jsonl / task_records 成功行去重 —— 已成功的不进清单。"""
+    candidates: list[str] = []
+    seen: set = set()
+    for source in ("failed.jsonl", "retry.jsonl"):
+        for name in _read_record_names(output_dir, source):
+            if name not in seen:
+                seen.add(name)
+                candidates.append(name)
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT config_name FROM task_records "
+            "WHERE instance_id=? AND status IN ('任务失败','任务异常')",
+            (instance_id,),
+        ).fetchall()
+    for r in rows:
+        name = r["config_name"]
+        if name and name not in seen:
+            seen.add(name)
+            candidates.append(name)
+
+    completed = set(_read_record_names(output_dir, "complete.jsonl"))
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT config_name FROM task_records "
+            "WHERE instance_id=? AND status='任务成功'",
+            (instance_id,),
+        ).fetchall()
+    completed |= {r["config_name"] for r in rows if r["config_name"]}
+    return [name for name in candidates if name not in completed]
+
+
+async def _pull_resume_staging(
+    bucket_name: str, traj_save_path: str, config_stem: str, staging: str,
+    harness_type: str = "openclaw",
+) -> bool:
+    """离线 obsutil 拉取单任务的断点定位素材到 staging（先清后用）。
+
+    拉取布局（与上传侧 _upload_traj_to_obs 写入布局对应）：
+      openclaw：<traj>/<config_stem>/agents             → <staging>/agents
+                <traj>/<config_stem>/logs/trajectories  → <staging>/trajectories
+      dsh：     <traj>/<config_stem>/logs/trajectories  → <staging>/trajectories
+                <traj>/<config_stem>/logs/dsh_harness/home/sessions → <staging>/sessions
+                （DSH 不产出 agents/，拉它会 404 导致整次落选）
+    只拉定位必需的小件（不拉 run.log / result_workdir 等大件）。DSH 的 sessions 只用于
+    native/turn 模式判定：缺失或拉取失败仅降级 turn，不算落选（最佳努力）。
+    """
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging, exist_ok=True)
+    base = f"{bucket_name}/{traj_save_path}/{config_stem}"
+    pulls = [(f"{base}/logs/trajectories", "logs/trajectories")]
+    if harness_type != "dsh":
+        pulls.insert(0, (f"{base}/agents", "agents"))
+    for src, _label in pulls:
+        returncode, _out, stderr = await _async_subprocess_run(
+            [settings.OBSUTIL_PATH, "cp", src, staging, "-r", "-f"],
+            timeout=600,
+        )
+        if returncode != 0:
+            print(f"[resume-failed] staging 拉取失败 src={src}: {stderr[:300]}")
+            return False
+
+    if harness_type == "dsh":
+        sessions_src = f"{base}/logs/dsh_harness/home/sessions"
+        returncode, _out, stderr = await _async_subprocess_run(
+            [settings.OBSUTIL_PATH, "cp", sessions_src, staging, "-r", "-f"],
+            timeout=600,
+        )
+        if returncode != 0:
+            print(f"[resume-failed] sessions 拉取失败(降级 turn) src={sessions_src}: {stderr[:300]}")
+    return True
+
+
+def _task_last_error_code(instance_id: str, config_name: str) -> str:
+    """该任务在 task_records 里最近一次的 error_code（无记录返回空串）。"""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT error_code FROM task_records WHERE instance_id=? AND config_name=?",
+            (instance_id, config_name),
+        ).fetchone()
+    return str(row["error_code"] or "") if row else ""
+
+
+def _upsert_task_last_turn(instance_id: str, config_name: str, last_turn: int) -> None:
+    """task_records.last_turn 断点列 UPSERT（幂等；§4.5 —— 写入方只有本定位 worker）。"""
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO task_records (instance_id, config_name, last_turn, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(instance_id, config_name) DO UPDATE SET
+                last_turn = excluded.last_turn,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (instance_id, config_name, last_turn),
+        )
+
+
+@router.post("/{instance_id}/resume-failed")
+async def resume_failed(instance_id: str, user: dict = Depends(require_operator)):
+    """断点续跑受理端点：校验后置 preparing，后台定位失败轮 → 写 resume.json → 拉起 hive --resume。
+
+    幂等语义（§5.4）：重复调用 = 重新定位 + 重写 manifest（UPSERT 幂等）后再次拉起，
+    等价 retry-failed 的重跑语义；completed + manifest 已存在 → 400 防重复拉起。
+    """
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM task_instances WHERE id=?", (instance_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="实例不存在")
+
+    inst = dict(row)
+    if _instance_harness_type(inst) not in ("openclaw", "dsh"):
+        raise HTTPException(status_code=400, detail="暂不支持自动定位: 仅 openclaw / dsh 任务支持断点续跑")
+    if inst["status"] == "running" and _is_pid_running(inst.get("pid")):
+        raise HTTPException(status_code=400, detail="实例正在运行中")
+    if inst["status"] == "preparing":
+        raise HTTPException(status_code=400, detail="实例正在准备中，请稍候")
+
+    config_path = inst["config_path"]
+    output_dir = _get_output_dir(config_path)
+    manifest_path = os.path.join(output_dir, "resume.json")
+    if inst["status"] == "completed" and os.path.isfile(manifest_path):
+        raise HTTPException(status_code=400, detail="该实例已全部续跑过 (resume.json 已存在)")
+
+    failed_names = _failed_task_names(instance_id, output_dir)
+    if not failed_names:
+        raise HTTPException(status_code=400, detail="没有失败任务可续跑")
+
+    prev_status = inst["status"]
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE task_instances SET status='preparing', error_summary=NULL WHERE id=?",
+            (instance_id,),
+        )
+    _status_cache.pop(instance_id, None)
+
+    # 定位（obsutil 离线拉取 + 轮解析）耗时不可控，放后台任务防阻塞请求 —— AC4
+    asyncio.create_task(
+        _resume_failed_worker(instance_id, inst, prev_status, failed_names)
+    )
+    return {
+        "message": "断点续跑已受理: 后台定位失败轮并拉起 hive --resume",
+        "status": "preparing",
+    }
+
+
+
+def _build_turn_fallback_manifest(manifest: dict, failed_names: set) -> dict:
+    """从现有 manifest 里挑出「native 模式且本轮仍失败」的任务，改写为 turn 条目。
+
+    回退只做一层：改写后的条目 mode=turn，再次失败不再触发回退（防循环）。
+    """
+    if not isinstance(manifest, dict):
+        return {}
+    out: dict = {}
+    for name, entry in manifest.items():
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("mode") or "").strip().lower() != "native":
+            continue
+        if name not in failed_names:
+            continue
+        out[name] = {**entry, "mode": "turn"}
+    return out
+
+
+def _retry_native_failures_as_turn(instance_id: str, config_path: str) -> bool:
+    """native 续跑仍失败时，自动用 turn 模式再拉起一次 hive --resume。
+
+    返回 True 表示已重写 manifest 并重新拉起；False 表示无需/无法回退。
+    """
+    try:
+        output_dir = _get_output_dir(config_path)
+        manifest_path = os.path.join(output_dir, "resume.json")
+        if not os.path.isfile(manifest_path):
+            return False
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        failed_names = set(_read_record_names(output_dir, "failed.jsonl"))
+        fallback = _build_turn_fallback_manifest(manifest, failed_names)
+        if not fallback:
+            return False
+        rl.write_manifest_atomic(manifest_path, fallback)
+        print(
+            f"[resume-failed] native 续跑仍失败 {len(fallback)} 个, 自动回退 turn: "
+            + ", ".join(sorted(fallback))
+        )
+        pid = _launch_hive_resume(instance_id, config_path)
+        asyncio.create_task(
+            _watch_resume_completion(
+                instance_id, config_path, pid,
+                harness_type="dsh", allow_turn_fallback=False,
+            )
+        )
+        print(f"[resume-failed] turn 回退已拉起 pid={pid}")
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[resume-failed] turn 回退失败: {e}")
+        return False
+
+
+async def _watch_resume_completion(
+    instance_id: str, config_path: str, pid: int,
+    harness_type: str = "", allow_turn_fallback: bool = True,
+) -> None:
+    """续跑 hive 子进程退出后刷新一次计数与 task_records。
+
+    _sync_instance_status 只刷新 running/preparing；续跑进程结束后若不补一次，
+    实例会一直显示续跑前的 failed 数(旧 failed.jsonl 行虽已在 hive 侧清除)。
+    dsh 的 native 续跑若仍失败，在这里自动改 turn 模式再拉起一次（只回退一层）。
+    """
+    try:
+        while True:
+            # 先等一拍再查：避免调用方(如单测/极短进程)在拉起瞬间被收尾逻辑改状态。
+            await asyncio.sleep(15)
+            if not _is_pid_running(pid):
+                break
+        output_dir = _get_output_dir(config_path)
+        completed = _count_lines(os.path.join(output_dir, "complete.jsonl"))
+        failed = _count_lines(os.path.join(output_dir, "failed.jsonl"))
+        status = "completed" if failed == 0 else "finished"
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE task_instances SET status=?, completed_tasks=?, failed_tasks=?, stopped_at=? WHERE id=?",
+                (status, completed, failed, datetime.now().isoformat(), instance_id),
+            )
+        # 先刷新增量扫描缓存，再 UPSERT：_compute_task_rows 只读 _analyze_file_state。
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT total_tasks FROM task_instances WHERE id=?", (instance_id,)
+            ).fetchone()
+        _compute_analyze(config_path, int((row["total_tasks"] if row else 0) or 0))
+        _sync_task_records(instance_id, config_path, full=True)
+        _status_cache.pop(instance_id, None)
+        print(f"[resume-failed] 续跑收尾刷新: status={status} completed={completed} failed={failed}")
+        if allow_turn_fallback and harness_type == "dsh":
+            _retry_native_failures_as_turn(instance_id, config_path)
+    except Exception as e:  # noqa: BLE001
+        print(f"[resume-failed] 续跑收尾刷新失败: {e}")
+
+
+def _popen_hive(argv: list, env: dict, log_file: str) -> int:
+    """拉起 hive 子进程并返回 pid（nohup.log 追加写、start_new_session、注入沙箱后端 env）。
+
+    _prepare_and_launch / retry-failed / _resume_failed_worker 共用的子进程模板。
+    独立成函数既消除重复，也给测试一个不污染全局 subprocess 模块的桩点。
+    """
+    with open(log_file, "a") as lf:
+        proc = subprocess.Popen(
+            argv,
+            stdout=lf, stderr=lf,
+            cwd=settings.HIVE_ROOT,
+            env=env,
+            start_new_session=True,
+        )
+    return proc.pid
+
+
+def _launch_hive_resume(instance_id: str, config_path: str) -> int:
+    """拉起 ``hive --resume`` 并把实例置 running（worker 与 turn 回退共用）。"""
+    output_dir = _get_output_dir(config_path)
+    log_file = os.path.join(output_dir, "nohup.log")
+    clean_log_file = os.path.join(output_dir, "nohup_clean.log")
+    hive_py = os.path.join(settings.HIVE_ROOT, "hive.py")
+    env = os.environ.copy()
+    env["RLXF_CLEAN_LOG_PATH"] = clean_log_file
+    env.setdefault("OMNI_ENV_WAIT_UNTIL_READY_TIMEOUT_SECONDS", "900")
+
+    pid = _popen_hive(
+        [sys.executable, hive_py, "--config", config_path, "--resume"],
+        env, log_file,
+    )
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE task_instances SET status='running', pid=?, started_at=? WHERE id=?",
+            (pid, datetime.now().isoformat(), instance_id),
+        )
+    _status_cache.pop(instance_id, None)
+    return pid
+
+
+async def _resume_failed_worker(
+    instance_id: str, inst: dict, prev_status: str, failed_names: list[str],
+) -> None:
+    """后台定位 worker（AC4）: 拉取 → 定位 → 写快照/manifest/last_turn → 拉起 hive --resume。
+
+    启动失败回退 prev_status + error_summary；staging 目录保留作排障证据（可手工清理）。
+    """
+    try:
+        config_path = inst["config_path"]
+        instance_dir = str(Path(config_path).parent)
+        output_dir = _get_output_dir(config_path)
+        manifest_path = os.path.join(output_dir, "resume.json")
+        base = OmegaConf.load(config_path)
+        bucket_name = str(base.s3.bucket_name)
+        traj_save_path = str(base.run_config.obs.traj_save_path)
+
+        manifest: dict = {}
+        skipped: list[str] = []
+        resume_dir = os.path.join(output_dir, "resume")
+        os.makedirs(resume_dir, exist_ok=True)
+        harness_type = _instance_harness_type(inst)
+
+        for config_name in failed_names:
+            # T002=达到最大轮次：最后一轮已顶到 max_turn，resume_from_turn 必然越界，
+            # executor 会直接拒绝 —— 定位前就跳过，别浪费 OBS 拉取。
+            if _task_last_error_code(instance_id, config_name) == "T002":
+                skipped.append(f"{config_name}: T002 达到最大轮次, 不可断点续跑")
+                continue
+            config_stem = Path(config_name).stem
+            staging = os.path.join(instance_dir, "resume_locate", config_stem)
+            if not await _pull_resume_staging(
+                bucket_name, traj_save_path, config_stem, staging,
+                harness_type=harness_type,
+            ):
+                skipped.append(f"{config_name}: OBS 拉取失败")
+                continue
+            loc = (
+                rl.locate_resume_dsh(staging, config_name)
+                if harness_type == "dsh"
+                else rl.locate_resume(staging, config_name, traj_save_path)
+            )
+            if not loc.ok:
+                skipped.append(f"{config_name}: {loc.reason}")
+                continue
+            snap_src = os.path.join(staging, loc.snapshot_rel)
+            snap_dst = os.path.join(resume_dir, config_name)
+            shutil.copyfile(snap_src, snap_dst)   # 快照正文原样拷贝（T1 快照唯一消费物）
+            entry = rl.build_manifest_entry(snap_dst, loc.run_id, mode=loc.mode)
+            if not entry:
+                skipped.append(f"{config_name}: manifest 条目组装失败(快照/运行id 非法)")
+                continue
+            manifest[config_name] = entry
+            _upsert_task_last_turn(instance_id, config_name, int(entry["resume_from_turn"]) - 1)
+            print(
+                f"[resume-failed] 定位成功 {config_name}: run_id={loc.run_id} "
+                f"k={loc.k} resume_from_turn={entry['resume_from_turn']}"
+                + (f" mode={loc.mode}({loc.mode_reason})" if loc.mode else "")
+                + (f" warnings={loc.warnings}" if loc.warnings else "")
+            )
+
+        if skipped:
+            print(f"[resume-failed] 落选清单 ({len(skipped)}): " + "; ".join(skipped))
+
+        if not manifest:
+            raise RuntimeError(
+                "无任务定位成功, 不拉起续跑; 落选原因: " + ("; ".join(skipped) or "无失败任务")
+            )
+
+        rl.write_manifest_atomic(manifest_path, manifest)
+        print(f"[resume-failed] manifest 写入 {manifest_path} ({len(manifest)} 任务)")
+
+        pid = _launch_hive_resume(instance_id, config_path)
+        print(f"[resume-failed] hive --resume 已拉起 pid={pid}")
+        asyncio.create_task(
+            _watch_resume_completion(
+                instance_id, config_path, pid,
+                harness_type=harness_type,
+            )
+        )
+    except Exception as e:
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE task_instances SET status=?, error_summary=? WHERE id=?",
+                (prev_status, str(e)[:500], instance_id),
+            )
+        _status_cache.pop(instance_id, None)
+        print(f"[resume-failed] 实例 {instance_id} 续跑定位/拉起失败, 回退 {prev_status}: {e}")
+
 
 
 @router.get("/{instance_id}/overview", response_model=InstanceOverview)

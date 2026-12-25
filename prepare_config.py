@@ -393,6 +393,313 @@ def _main_model_limits(providers, default_ctx: int, default_max: int) -> tuple:
     return main_model.get("contextWindow", default_ctx), main_model.get("maxTokens", default_max)
 
 
+_DSH_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+_DSH_THINKING_BUDGET_KEYS = ("minimal", "low", "medium", "high")
+_DSH_THINKING_FORMATS = (
+    "openai",
+    "deepseek",
+    "openrouter",
+    "together",
+    "zai",
+    "qwen",
+    "string-thinking",
+    "ant-ling",
+)
+
+
+def _plain_copy(value):
+    """把 OmegaConf 节点（DictConfig / ListConfig）深拷贝成原生 Python 容器，避免写回时共享引用。"""
+    if OmegaConf.is_config(value):
+        return OmegaConf.to_container(value, resolve=False)
+    if hasattr(value, "items"):
+        return {k: _plain_copy(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_copy(item) for item in value]
+    return copy.deepcopy(value)
+
+
+def _pick(mapping, *keys):
+    if not hasattr(mapping, "get"):
+        return None
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
+def _positive_int(value) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def _dsh_reasoning(value) -> Optional[str]:
+    """规范化路由级 reasoning 档位，兼容 PyYAML 1.1 将未加引号的 ``off`` 解析成 ``False``。"""
+    if value is False:
+        return "off"
+    if not isinstance(value, str):
+        return None
+    level = value.strip().lower()
+    return level if level in _DSH_THINKING_LEVELS else None
+
+
+def _dsh_reasoning_efforts(value):
+    """规范化模型级 reasoningEfforts（``False`` 或至少含一个非 off 档位的映射）。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return False if value is False else None
+    if not hasattr(value, "items"):
+        return None
+    normalized = {}
+    for k, v in value.items():
+        if k is False:
+            normalized.setdefault("off", v)
+        elif isinstance(k, str):
+            normalized[k.strip().lower()] = v
+    efforts = {}
+    for level in _DSH_THINKING_LEVELS:
+        if level not in normalized:
+            continue
+        wire = normalized[level]
+        if wire is None:
+            if level == "off":
+                efforts[level] = None
+        elif wire is False and level == "off":
+            efforts[level] = "off"
+        elif isinstance(wire, str) and wire.strip():
+            efforts[level] = wire.strip()
+    return efforts if any(level != "off" for level in efforts) else None
+
+
+def _dsh_default_efforts(level: str) -> dict:
+    efforts = {
+        "off": None,
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max",
+    }
+    if level and level not in efforts:
+        efforts[level] = level
+    return efforts
+
+
+def _dsh_compat(value):
+    if not hasattr(value, "items"):
+        return None
+    out = {}
+    fmt = value.get("thinkingFormat")
+    if isinstance(fmt, str) and fmt.strip() in _DSH_THINKING_FORMATS:
+        out["thinkingFormat"] = fmt.strip()
+    supports = value.get("supportsReasoningEffort")
+    if isinstance(supports, bool):
+        out["supportsReasoningEffort"] = supports
+    return out or None
+
+
+def _merge_dsh_compat(*candidates):
+    merged = {}
+    for candidate in candidates:
+        norm = _dsh_compat(candidate)
+        if norm:
+            merged.update(norm)
+    return merged or None
+
+
+def _dsh_thinking_budgets(value):
+    if not hasattr(value, "items"):
+        return None
+    out = {}
+    for key in _DSH_THINKING_BUDGET_KEYS:
+        budget = _positive_int(value.get(key))
+        if budget is not None:
+            out[key] = budget
+    return out or None
+
+
+def _sanitize_yaml11_dsh_off_keys(data) -> None:
+    """修复 OmegaConf/PyYAML 1.1 读取未加引号 ``off`` 导致的布尔键 ``False``，防止 save 写出 ``false: null``。"""
+    default_model = data.get("agent-default-model") if hasattr(data, "get") else None
+    if hasattr(default_model, "get") and default_model.get("reasoningEffort") is False:
+        default_model["reasoningEffort"] = "off"
+
+    providers = (data.get("llm-pi-ai") or {}).get("providers") if hasattr(data, "get") else None
+    if not hasattr(providers, "values"):
+        return
+    for profile in providers.values():
+        if not hasattr(profile, "get"):
+            continue
+        if profile.get("reasoning") is False:
+            profile["reasoning"] = "off"
+        models = profile.get("models")
+        if not models:
+            continue
+        for entry in models:
+            if not hasattr(entry, "get"):
+                continue
+            if entry.get("reasoning") is False:
+                entry["reasoning"] = "off"
+            efforts = entry.get("reasoningEfforts")
+            if hasattr(efforts, "items") and False in efforts:
+                plain_efforts = _plain_copy(efforts)
+                val = plain_efforts.pop(False)
+                if val is False:
+                    val = "off"
+                fixed = {"off": val}
+                for k, v in plain_efforts.items():
+                    if k != "off":
+                        fixed[k] = v
+                entry["reasoningEfforts"] = fixed
+
+
+def _dsh_template_defaults(data, template_providers) -> dict:
+    """从模板 ``dsh_settings.yaml`` 提取默认 provider 与模型级容量/思考预设。"""
+    plain_providers = _plain_copy(template_providers or {})
+    default_model = _plain_copy(data.get("agent-default-model") or {}) if hasattr(data, "get") else {}
+    default_effort = _dsh_reasoning(default_model.get("reasoningEffort"))
+    default_provider_name = default_model.get("provider")
+
+    ordered_profiles = []
+    if isinstance(default_provider_name, str) and default_provider_name in plain_providers:
+        ordered_profiles.append(plain_providers[default_provider_name])
+    for name, profile in plain_providers.items():
+        if name != default_provider_name:
+            ordered_profiles.append(profile)
+
+    template_api = None
+    provider_defaults = {}
+    model_defaults = {}
+    context_window = None
+    max_tokens = None
+
+    for profile in ordered_profiles:
+        if not isinstance(profile, dict):
+            continue
+        if template_api is None and isinstance(profile.get("api"), str) and profile["api"].strip():
+            template_api = profile["api"].strip()
+        route_reasoning = _dsh_reasoning(profile.get("reasoning"))
+        route_compat = _dsh_compat(profile.get("compat"))
+        route_budgets = _dsh_thinking_budgets(profile.get("thinkingBudgets"))
+        if route_reasoning is not None and provider_defaults.get("reasoning") is None:
+            provider_defaults["reasoning"] = route_reasoning
+        if route_compat and provider_defaults.get("compat") is None:
+            provider_defaults["compat"] = route_compat
+        if route_budgets and provider_defaults.get("thinking_budgets") is None:
+            provider_defaults["thinking_budgets"] = route_budgets
+        models = profile.get("models")
+        if not isinstance(models, list):
+            continue
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
+            if context_window is None:
+                context_window = _positive_int(entry.get("contextWindow"))
+            if max_tokens is None:
+                max_tokens = _positive_int(entry.get("maxTokens"))
+            if not model_defaults:
+                spec = {}
+                efforts = _dsh_reasoning_efforts(entry.get("reasoningEfforts"))
+                if efforts is not None:
+                    spec["reasoning_efforts"] = efforts
+                m_reasoning = _dsh_reasoning(entry.get("reasoning"))
+                if m_reasoning is not None:
+                    spec["reasoning"] = m_reasoning
+                m_compat = _dsh_compat(entry.get("compat"))
+                if m_compat:
+                    spec["compat"] = m_compat
+                if spec:
+                    model_defaults = spec
+
+    if default_effort is not None:
+        provider_defaults["reasoning"] = default_effort
+
+    return {
+        "api": template_api,
+        "provider": provider_defaults,
+        "model": model_defaults,
+        "context_window": context_window,
+        "max_tokens": max_tokens,
+    }
+
+
+def _build_dsh_model_and_provider_thinking(
+    *,
+    model_name: str,
+    cfg: dict,
+    defaults: dict,
+    api_kind: str,
+    fallback_context_window: int,
+    fallback_max_tokens: int,
+) -> tuple:
+    """按「单 agent cfg 覆盖 > 模板默认」构建完整 DSH model 条目与路由级思考字段。"""
+    template_api = defaults.get("api")
+    same_api = (not template_api) or (template_api == api_kind)
+    provider_defaults = defaults.get("provider") or {}
+    model_defaults = defaults.get("model") or {}
+
+    context_window = (
+        _positive_int(_pick(cfg, "context_window", "contextWindow"))
+        or defaults.get("context_window")
+        or fallback_context_window
+    )
+    max_tokens = (
+        _positive_int(_pick(cfg, "max_tokens", "maxTokens"))
+        or defaults.get("max_tokens")
+        or fallback_max_tokens
+    )
+    entry = {
+        "id": model_name,
+        "contextWindow": int(context_window),
+        "maxTokens": int(max_tokens),
+    }
+
+    raw_efforts = _pick(cfg, "reasoning_efforts", "reasoningEfforts")
+    if raw_efforts is not None:
+        efforts = _dsh_reasoning_efforts(raw_efforts)
+    else:
+        efforts = model_defaults.get("reasoning_efforts")
+
+    raw_reasoning = _pick(cfg, "reasoning")
+    reasoning = _dsh_reasoning(raw_reasoning)
+    if reasoning is None:
+        reasoning = provider_defaults.get("reasoning")
+    if reasoning is None:
+        reasoning = model_defaults.get("reasoning")
+
+    resolved_reasoning = None
+    if efforts is False:
+        entry["reasoningEfforts"] = False
+        if reasoning == "off":
+            resolved_reasoning = "off"
+    elif efforts is not None:
+        entry["reasoningEfforts"] = dict(efforts)
+        if reasoning is not None and reasoning in efforts:
+            resolved_reasoning = reasoning
+    elif reasoning is not None:
+        resolved_reasoning = reasoning
+        if reasoning != "off":
+            entry["reasoningEfforts"] = _dsh_default_efforts(reasoning)
+
+    if api_kind == "openai-completions":
+        compat = _merge_dsh_compat(
+            provider_defaults.get("compat") if same_api else None,
+            model_defaults.get("compat") if same_api else None,
+            _pick(cfg, "compat"),
+        )
+        if compat:
+            entry["compat"] = compat
+
+    explicit_budgets = _dsh_thinking_budgets(_pick(cfg, "thinking_budgets", "thinkingBudgets"))
+    resolved_budgets = explicit_budgets or (
+        provider_defaults.get("thinking_budgets") if same_api else None
+    )
+
+    return entry, resolved_reasoning, resolved_budgets
+
+
 def _prepare_pi(ctx: "_PrepareContext") -> None:
     """models.json：注入 provider，base_url 按协议规范化。"""
     data = json.loads(Path(ctx.local_path).read_text(encoding="utf-8"))
@@ -492,10 +799,17 @@ def _prepare_grok(ctx: "_PrepareContext") -> None:
 
 
 def _prepare_dsh(ctx: "_PrepareContext") -> None:
-    """settings.yaml：llm-pi-ai.providers 追加 provider，key 放进 credentials。"""
+    """settings.yaml：llm-pi-ai.providers 追加 provider，key 放进 credentials。
+
+    按「单 agent ``cfg`` 覆盖 > 模板默认」完整保留/继承容量与思考字段（``contextWindow``、
+    ``maxTokens``、``reasoning``、``reasoningEfforts``、``compat``、``thinkingBudgets``），
+    新增 provider 与已有 provider 追加新模型两条路径一致，不再写入裸 ``{"id": model_name}``。
+    """
     data = load_yaml_config(ctx.local_path)
+    _sanitize_yaml11_dsh_off_keys(data)
     template_providers = (data.get("llm-pi-ai") or {}).get("providers") or {}
     dsh_context_window, dsh_max_tokens = _main_model_limits(template_providers, 200000, 326800)
+    defaults = _dsh_template_defaults(data, template_providers)
 
     for agent_name, cfg in _usable_agents(ctx.model_cfg):
         provider_key = cfg["provider"]
@@ -505,29 +819,47 @@ def _prepare_dsh(ctx: "_PrepareContext") -> None:
         model_name = cfg["model"]
         credentials = data.get("credentials") or {}
 
+        effective_api = (
+            str(providers[provider_key].get("api") or api_kind)
+            if provider_key in providers and hasattr(providers[provider_key], "get")
+            else api_kind
+        )
+        entry, resolved_reasoning, resolved_budgets = _build_dsh_model_and_provider_thinking(
+            model_name=model_name,
+            cfg=cfg,
+            defaults=defaults,
+            api_kind=effective_api,
+            fallback_context_window=dsh_context_window,
+            fallback_max_tokens=dsh_max_tokens,
+        )
+
         if provider_key not in providers:
             api_key_env = provider_key.replace("-", "_").upper() + "_API_KEY"
-            providers[provider_key] = {
+            provider_block = {
                 "displayName": provider_key,
                 "apiKeyEnv": api_key_env,
                 "api": api_kind,
                 "baseURL": base_url,
-                "models": [
-                    {
-                        "id": model_name,
-                        "contextWindow": dsh_context_window,
-                        "maxTokens": dsh_max_tokens,
-                    }
-                ],
+                "models": [entry],
             }
+            if resolved_reasoning is not None:
+                provider_block["reasoning"] = resolved_reasoning
+            if resolved_budgets:
+                provider_block["thinkingBudgets"] = dict(resolved_budgets)
+            providers[provider_key] = provider_block
             credentials[api_key_env] = cfg["api_key"]
             logging.info(f"Added dsh provider: {provider_key} ({model_name})")
         else:
-            existing_models = providers[provider_key].setdefault("models", [])
+            existing_provider = providers[provider_key]
+            existing_models = existing_provider.setdefault("models", [])
             existing_ids = {m.get("id") for m in existing_models if hasattr(m, "get")}
             if model_name not in existing_ids:
-                existing_models.append({"id": model_name})
+                existing_models.append(entry)
                 logging.info(f"Added model {model_name} to existing dsh provider {provider_key}")
+            if resolved_reasoning is not None and existing_provider.get("reasoning") is None:
+                existing_provider["reasoning"] = resolved_reasoning
+            if resolved_budgets and existing_provider.get("thinkingBudgets") is None:
+                existing_provider["thinkingBudgets"] = dict(resolved_budgets)
     OmegaConf.save(data, ctx.local_path)
     logging.info(f"Updated settings.yaml with provider from {ctx.model_path}")
 

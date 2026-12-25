@@ -459,22 +459,36 @@ def openapi_list_images(
 def openapi_list_code_repos(
     tag: str | None = Query(default=None),
     version: str | None = Query(default=None),
+    id: str | None = Query(default=None),
     key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_READ)),
 ):
     """代码仓列表（等价 GET /api/code-repos）。scope: task:read"""
     from .code_repos import list_code_repos
 
-    return list_code_repos(tag=tag, version=version, user=_owner_user(key_row["owner_username"]))
+    return list_code_repos(
+        tag=tag,
+        version=version,
+        id=id,
+        user=_owner_user(key_row["owner_username"]),
+    )
 
 
 @router.get("/queues")
 async def openapi_list_queues(
+    specialty: str | None = Query(default=None),
+    domain: str | None = Query(default=None),
+    enabled_only: bool = Query(default=False),
     key_row: dict = Depends(openapi_key_auth.require_scope(openapi_key_auth.SCOPE_TASK_READ)),
 ):
     """队列列表（等价 GET /api/queues）。scope: task:read"""
     from .queues import list_queues
 
-    return await list_queues(current_user=_owner_user(key_row["owner_username"]))
+    return await list_queues(
+        specialty=specialty,
+        domain=domain,
+        enabled_only=enabled_only,
+        current_user=_owner_user(key_row["owner_username"]),
+    )
 
 
 # ============ 自己的任务列表（scope: task:read）============

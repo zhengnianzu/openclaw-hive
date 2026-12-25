@@ -756,6 +756,28 @@ def ensure_shallow_extra_columns() -> None:
         print(f"[db] shallow_queue 补列失败（worker 可能仍能用已有列）: {str(e)[:150]}")
 
 
+# task_queues 的「新增可选列」。建表与老库迁移共用一份，保证全新库与历史库同构。
+# specialty / specialties_json: 专项归属标签（金融/前端/搜索/通用等）；
+# max_concurrency: 软隔离逻辑并发配额上限（NULL/0=不限，沿用 max_concurrent 槽位模式；
+#                  正整数=按队列累计活跃 concurrent_num 总和软隔离限流）；
+# enabled: 启停开关（0=停用，不可新调度放行，已跑任务不受影响）；
+# priority: 推荐优先级（越大越优先）；
+# is_default_for_specialty: 是否为该主专项默认队列。
+QUEUE_EXTRA_COLUMNS = (
+    "max_concurrent INTEGER NOT NULL DEFAULT 1",
+    "description TEXT DEFAULT ''",
+    "tail_skip_enabled INTEGER NOT NULL DEFAULT 0",
+    "tail_skip_percent INTEGER NOT NULL DEFAULT 10",
+    "paused INTEGER NOT NULL DEFAULT 0",
+    "specialty TEXT NOT NULL DEFAULT ''",
+    "specialties_json TEXT NOT NULL DEFAULT '[]'",
+    "max_concurrency INTEGER DEFAULT NULL",
+    "enabled INTEGER NOT NULL DEFAULT 1",
+    "priority INTEGER NOT NULL DEFAULT 0",
+    "is_default_for_specialty INTEGER NOT NULL DEFAULT 0",
+)
+
+
 def ensure_traj_extra_columns() -> None:
     """幂等补列，不建表、不重建、不做重迁移。
 
@@ -770,6 +792,7 @@ def ensure_traj_extra_columns() -> None:
     for table, columns in (("task_traj_records", TRAJ_EXTRA_COLUMNS),
                            ("task_instances", INSTANCE_EXTRA_COLUMNS),
                            ("task_records", TASK_EXTRA_COLUMNS),
+                           ("task_queues", QUEUE_EXTRA_COLUMNS),
                            ("images", ("enabled INTEGER NOT NULL DEFAULT 1",)),
                            ("code_repos", ("is_default INTEGER NOT NULL DEFAULT 0",
                                            "enabled INTEGER NOT NULL DEFAULT 1") + CODE_REPO_GIT_COLUMNS)):
@@ -1113,27 +1136,37 @@ def init_db_unlocked():
                 name TEXT NOT NULL,
                 max_concurrent INTEGER NOT NULL DEFAULT 1,
                 description TEXT DEFAULT '',
+                tail_skip_enabled INTEGER NOT NULL DEFAULT 0,
+                tail_skip_percent INTEGER NOT NULL DEFAULT 10,
+                paused INTEGER NOT NULL DEFAULT 0,
+                specialty TEXT NOT NULL DEFAULT '',
+                specialties_json TEXT NOT NULL DEFAULT '[]',
+                max_concurrency INTEGER DEFAULT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL DEFAULT 0,
+                is_default_for_specialty INTEGER NOT NULL DEFAULT 0,
                 created_by TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
 
-        # migrate: 队列表补列（IF NOT EXISTS 不会给已存在的表加列）
-        # max_concurrent: 队列并发量，仅作展示/记录（当前调度仍是严格串行）
-        # tail_skip_enabled / tail_skip_percent: 长尾跳过。前者打开后，当 running
-        #   任务的剩余任务数 < concurrent_num * tail_skip_percent / 100 时，允许
-        #   队列在基础并发之上额外放行一个任务。
-        for col in [
-            "max_concurrent INTEGER NOT NULL DEFAULT 1",
-            "description TEXT DEFAULT ''",
-            "tail_skip_enabled INTEGER NOT NULL DEFAULT 0",
-            "tail_skip_percent INTEGER NOT NULL DEFAULT 10",
-        ]:
+        # migrate: 队列表幂等补列（IF NOT EXISTS 不会给已存在的历史表加列）
+        # 兼容既有 SQLite/DB 平滑升级：保留原有 max_concurrent / tail_skip_* / paused，
+        # 扩展 specialty / specialties_json / max_concurrency / enabled / priority / is_default_for_specialty。
+        for col in QUEUE_EXTRA_COLUMNS:
             try:
                 conn.execute(f"ALTER TABLE task_queues ADD COLUMN {col}")
             except Exception:
                 pass
+
+        try:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_task_queues_specialty "
+                "ON task_queues(specialty, enabled, is_default_for_specialty DESC, priority DESC)"
+            )
+        except Exception:
+            pass
 
         # 扩展 task_instances 表以支持队列
         try:
@@ -1371,6 +1404,12 @@ def init_db_unlocked():
                 agents_json TEXT DEFAULT '[]',
                 image_name TEXT DEFAULT '',
                 code_repo_id INTEGER,
+                description TEXT DEFAULT '',
+                pipeline_config_json TEXT DEFAULT '{}',
+                qc_config_json TEXT DEFAULT '{}',
+                tags_json TEXT DEFAULT '[]',
+                model_config_json TEXT DEFAULT '{}',
+                harness_config_json TEXT DEFAULT '{}',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
@@ -1417,6 +1456,20 @@ def init_db_unlocked():
                 UNIQUE(config_id, version)
             );
         """)
+
+        for col in [
+            "description TEXT DEFAULT ''",
+            "pipeline_config_json TEXT DEFAULT '{}'",
+            "qc_config_json TEXT DEFAULT '{}'",
+            "tags_json TEXT DEFAULT '[]'",
+            "model_config_json TEXT DEFAULT '{}'",
+            "harness_config_json TEXT DEFAULT '{}'",
+            "archive_config_json TEXT DEFAULT '{}'",
+        ]:
+            try:
+                conn.execute(f"ALTER TABLE config_templates ADD COLUMN {col}")
+            except Exception:
+                pass
 
         for col in [
             "obs_harness_path TEXT DEFAULT ''",
@@ -1482,6 +1535,7 @@ def init_db_unlocked():
                 eval_completion REAL,                -- completion，可空
                 gate INTEGER,                        -- gate 乘积，可空
                 traj_level TEXT,                     -- 预留：未来 L0/L1/L1.5/L2/L3，本次不填充
+                last_turn INTEGER,                   -- 断点续跑(TKT-0227)：resume-failed 定位到的失败轮 k；非续跑恒 NULL
                 -- 任务完成时刻：task-N.log 里「任务执行状态=」那行行首的时间戳
                 -- （logger datefmt '%Y-%m-%d %H:%M:%S'，**本地时间、无时区**，
                 -- 解析不到时回退日志文件 mtime）。详情页成功率趋势图按它分桶。
@@ -1505,6 +1559,7 @@ def init_db_unlocked():
             "eval_completion REAL",
             "gate INTEGER",
             "traj_level TEXT",
+            "last_turn INTEGER",
             "finished_at TIMESTAMP",
             "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
         ]:
@@ -2014,6 +2069,217 @@ def init_db_unlocked():
             conn.execute("ALTER TABLE task_queues ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
         except Exception:
             pass
+
+        # ===== TEAM-273：HIVE 原生单题流式多阶段链式编排专用表（幂等增量迁移，零侵入存量表） =====
+        # 独立建模（不向 task_instances 刷屏建多个顶层实例），支持单批次内按单题流式推进：
+        # 起沙箱 1 -> 原沙箱 verifier1 -> 落盘并立即释放沙箱 1 -> 新起沙箱 2 -> verifier2 -> ...
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS chain_batches (
+                id               TEXT PRIMARY KEY,
+                seq              INTEGER,
+                name             TEXT NOT NULL,
+                description      TEXT NOT NULL DEFAULT '',
+                specialty        TEXT NOT NULL DEFAULT 'general',
+                topology         TEXT NOT NULL DEFAULT 'linear',
+                obs_root         TEXT NOT NULL,
+                registration_id  INTEGER,
+                dataset_obs_path TEXT NOT NULL DEFAULT '',
+                runner_mode      TEXT NOT NULL DEFAULT 'auto',
+                cases_json       TEXT NOT NULL DEFAULT '[]',
+                total_cases      INTEGER NOT NULL DEFAULT 0,
+                status           TEXT NOT NULL DEFAULT 'created',
+                config_json      TEXT NOT NULL DEFAULT '{}',
+                error_summary    TEXT NOT NULL DEFAULT '',
+                created_by       TEXT NOT NULL DEFAULT '',
+                created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                started_at       TIMESTAMP,
+                finished_at      TIMESTAMP,
+                updated_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_chain_batches_status ON chain_batches(status);
+            CREATE INDEX IF NOT EXISTS idx_chain_batches_created ON chain_batches(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_chain_batches_specialty ON chain_batches(specialty);
+
+            CREATE TABLE IF NOT EXISTS chain_stages (
+                id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id                  TEXT NOT NULL,
+                stage_index               INTEGER NOT NULL,
+                node_id                   TEXT NOT NULL,
+                name                      TEXT NOT NULL,
+                execution_mode            TEXT NOT NULL DEFAULT 'produce_and_verify',
+                harness_type              TEXT NOT NULL DEFAULT 'dsh',
+                image_id                  INTEGER,
+                image_name                TEXT NOT NULL DEFAULT '',
+                sandbox_config_id         INTEGER,
+                sandbox_type              TEXT NOT NULL DEFAULT 'linux',
+                code_repo_id              INTEGER,
+                batch_code_source_json    TEXT NOT NULL DEFAULT '{}',
+                verifier_code_source_json TEXT NOT NULL DEFAULT '{}',
+                model_slots_json          TEXT NOT NULL DEFAULT '{}',
+                queue_id                  TEXT NOT NULL DEFAULT '',
+                max_concurrency           INTEGER NOT NULL DEFAULT 4,
+                verifier_config_json      TEXT NOT NULL DEFAULT '{}',
+                stage_params_json         TEXT NOT NULL DEFAULT '{}',
+                created_at                TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(batch_id, stage_index),
+                UNIQUE(batch_id, node_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_chain_stages_batch ON chain_stages(batch_id, stage_index);
+
+            CREATE TABLE IF NOT EXISTS chain_cases (
+                id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id                  TEXT NOT NULL,
+                case_id                   TEXT NOT NULL,
+                case_index                INTEGER NOT NULL DEFAULT 0,
+                input_spec_json           TEXT NOT NULL DEFAULT '{}',
+                current_stage_index       INTEGER NOT NULL DEFAULT 0,
+                status                    TEXT NOT NULL DEFAULT 'pending',
+                final_verdict             TEXT NOT NULL DEFAULT '',
+                short_circuit_stage_index INTEGER,
+                short_circuit_reason      TEXT NOT NULL DEFAULT '',
+                case_obs_root             TEXT NOT NULL DEFAULT '',
+                case_index_obs_uri        TEXT NOT NULL DEFAULT '',
+                started_at                TIMESTAMP,
+                finished_at               TIMESTAMP,
+                updated_at                TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(batch_id, case_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_chain_cases_batch_status ON chain_cases(batch_id, status);
+            CREATE INDEX IF NOT EXISTS idx_chain_cases_batch_idx ON chain_cases(batch_id, case_index);
+
+            CREATE TABLE IF NOT EXISTS chain_case_stage_runs (
+                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id            TEXT NOT NULL,
+                case_id             TEXT NOT NULL,
+                stage_index         INTEGER NOT NULL,
+                node_id             TEXT NOT NULL,
+                attempt             INTEGER NOT NULL DEFAULT 1,
+                execution_mode      TEXT NOT NULL DEFAULT 'produce_and_verify',
+                status              TEXT NOT NULL DEFAULT 'pending',
+                verdict             TEXT NOT NULL DEFAULT '',
+                sandbox_id          TEXT NOT NULL DEFAULT '',
+                sandbox_released    INTEGER NOT NULL DEFAULT 0,
+                sandbox_released_at TIMESTAMP,
+                queue_id            TEXT NOT NULL DEFAULT '',
+                traj_uuid           TEXT NOT NULL DEFAULT '',
+                obs_uri             TEXT NOT NULL DEFAULT '',
+                upstream_obs_uri    TEXT NOT NULL DEFAULT '',
+                receipt_json        TEXT NOT NULL DEFAULT '{}',
+                logs_text           TEXT NOT NULL DEFAULT '',
+                log_file_path       TEXT NOT NULL DEFAULT '',
+                error_code          TEXT NOT NULL DEFAULT '',
+                error_message       TEXT NOT NULL DEFAULT '',
+                continue_downstream INTEGER NOT NULL DEFAULT 1,
+                started_at          TIMESTAMP,
+                finished_at         TIMESTAMP,
+                updated_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(batch_id, case_id, stage_index, attempt)
+            );
+            CREATE INDEX IF NOT EXISTS idx_chain_runs_batch_stage ON chain_case_stage_runs(batch_id, stage_index, status);
+            CREATE INDEX IF NOT EXISTS idx_chain_runs_batch_case ON chain_case_stage_runs(batch_id, case_id, stage_index, attempt);
+            CREATE INDEX IF NOT EXISTS idx_chain_runs_queue_status ON chain_case_stage_runs(queue_id, status);
+
+            -- TEAM-255 增量波次：HIVE 原生链式编排命名模板库（对齐 8090 qc_pipeline_profiles）
+            CREATE TABLE IF NOT EXISTS chain_profiles (
+                id                                TEXT PRIMARY KEY,
+                name                              TEXT NOT NULL UNIQUE,
+                description                       TEXT NOT NULL DEFAULT '',
+                specialty                         TEXT NOT NULL DEFAULT 'general',
+                topology                          TEXT NOT NULL DEFAULT 'linear',
+                obs_root                          TEXT NOT NULL DEFAULT '',
+                runner_mode                       TEXT NOT NULL DEFAULT 'auto',
+                stages_json                       TEXT NOT NULL DEFAULT '[]',
+                default_batch_code_source_json    TEXT NOT NULL DEFAULT '{}',
+                default_verifier_code_source_json TEXT NOT NULL DEFAULT '{}',
+                run_config_json                   TEXT NOT NULL DEFAULT '{}',
+                is_default                        INTEGER NOT NULL DEFAULT 0,
+                created_by                        TEXT NOT NULL DEFAULT '',
+                updated_by                        TEXT NOT NULL DEFAULT '',
+                created_at                        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at                        TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_chain_profiles_specialty ON chain_profiles(specialty, is_default);
+            CREATE INDEX IF NOT EXISTS idx_chain_profiles_updated ON chain_profiles(updated_at DESC);
+
+            -- TEAM-280：原生链式编排最终归档幂等条目表与归档执行审计表（幂等增量迁移）
+            CREATE TABLE IF NOT EXISTS chain_archive_entries (
+                id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id              TEXT NOT NULL,
+                target_obs_path       TEXT NOT NULL,
+                normalized_target_key TEXT NOT NULL,
+                case_id               TEXT NOT NULL,
+                traj_uuid             TEXT NOT NULL,
+                terminal_node_id      TEXT NOT NULL,
+                terminal_attempt      INTEGER NOT NULL DEFAULT 1,
+                workspace_obs         TEXT NOT NULL DEFAULT '',
+                entry_json            TEXT NOT NULL DEFAULT '{}',
+                archive_run_id        TEXT NOT NULL DEFAULT '',
+                archived_at           TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(batch_id, normalized_target_key, case_id, terminal_node_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_chain_arch_entries_batch ON chain_archive_entries(batch_id, normalized_target_key);
+            CREATE INDEX IF NOT EXISTS idx_chain_arch_entries_uuid ON chain_archive_entries(batch_id, traj_uuid);
+
+            CREATE TABLE IF NOT EXISTS chain_archive_runs (
+                id                    TEXT PRIMARY KEY,
+                batch_id              TEXT NOT NULL,
+                trigger_source        TEXT NOT NULL DEFAULT 'manual',
+                mode                  TEXT NOT NULL DEFAULT 'incremental',
+                target_obs_path       TEXT NOT NULL,
+                normalized_target_key TEXT NOT NULL,
+                target_source         TEXT NOT NULL DEFAULT 'batch_config',
+                status                TEXT NOT NULL DEFAULT 'running',
+                eligible_count        INTEGER NOT NULL DEFAULT 0,
+                candidate_count       INTEGER NOT NULL DEFAULT 0,
+                added_count           INTEGER NOT NULL DEFAULT 0,
+                updated_count         INTEGER NOT NULL DEFAULT 0,
+                skipped_duplicates    INTEGER NOT NULL DEFAULT 0,
+                excluded_count        INTEGER NOT NULL DEFAULT 0,
+                failed_count          INTEGER NOT NULL DEFAULT 0,
+                obs_uploaded          INTEGER NOT NULL DEFAULT 0,
+                obs_upload_status     TEXT NOT NULL DEFAULT '',
+                local_dir             TEXT NOT NULL DEFAULT '',
+                uuid_map_jsonl_path   TEXT NOT NULL DEFAULT '',
+                uuid_map_json_path    TEXT NOT NULL DEFAULT '',
+                archive_index_path    TEXT NOT NULL DEFAULT '',
+                archive_jsonl_path    TEXT NOT NULL DEFAULT '',
+                run_jsonl_path        TEXT NOT NULL DEFAULT '',
+                archive_jsonl_obs_uri TEXT NOT NULL DEFAULT '',
+                run_jsonl_obs_uri     TEXT NOT NULL DEFAULT '',
+                run_jsonl_lines       INTEGER NOT NULL DEFAULT 0,
+                run_jsonl_bytes       INTEGER NOT NULL DEFAULT 0,
+                archive_jsonl_lines   INTEGER NOT NULL DEFAULT 0,
+                archive_jsonl_bytes   INTEGER NOT NULL DEFAULT 0,
+                error_message         TEXT NOT NULL DEFAULT '',
+                details_json          TEXT NOT NULL DEFAULT '{}',
+                triggered_by          TEXT NOT NULL DEFAULT '',
+                started_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                finished_at           TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_chain_arch_runs_batch ON chain_archive_runs(batch_id, started_at DESC);
+        """)
+
+        # TEAM-280 / TEAM-286 / TEAM-295：为既有 chain_batches / chain_profiles / chain_archive_runs 幂等补齐归档配置、配置模板来源与成品 .jsonl 审计列
+        for alter_sql in (
+            "ALTER TABLE chain_batches ADD COLUMN archive_config_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE chain_batches ADD COLUMN archive_state_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE chain_batches ADD COLUMN config_template_id INTEGER",
+            "ALTER TABLE chain_batches ADD COLUMN config_template_name TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE chain_profiles ADD COLUMN archive_config_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE chain_archive_runs ADD COLUMN archive_jsonl_path TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE chain_archive_runs ADD COLUMN run_jsonl_path TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE chain_archive_runs ADD COLUMN archive_jsonl_obs_uri TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE chain_archive_runs ADD COLUMN run_jsonl_obs_uri TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE chain_archive_runs ADD COLUMN run_jsonl_lines INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE chain_archive_runs ADD COLUMN run_jsonl_bytes INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE chain_archive_runs ADD COLUMN archive_jsonl_lines INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE chain_archive_runs ADD COLUMN archive_jsonl_bytes INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                conn.execute(alter_sql)
+            except Exception:
+                pass
 
         # 补统计信息 + 回收 WAL。
         #

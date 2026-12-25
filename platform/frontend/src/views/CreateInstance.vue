@@ -1,8 +1,8 @@
 <template>
   <div>
-    <h2 class="page-title">新建任务实例</h2>
+    <h2 v-if="!embedded" class="page-title">新建任务实例</h2>
 
-    <div class="glass-card" style="max-width:800px">
+    <div class="glass-card" :style="embedded ? { maxWidth: '100%' } : { maxWidth: '800px' }">
     <el-form :model="form" label-width="160px">
       <el-form-item label="实例名称" required>
         <el-input v-model="form.name" placeholder="例如：web_skill_test_0608" />
@@ -295,8 +295,8 @@
           <el-form-item label="启动本地代理">
             <el-switch v-model="form.proxy_enable" active-text="开启" inactive-text="关闭" />
             <div style="font-size:12px;color:#999;margin-top:4px">
-              开启后沙箱内启动本地代理：模型流量经本地端口转发，并在交付物里记录完整请求日志（logs_proxy）。默认开启；
-              代码包不含 llm_proxy_lite 时会自动跳过
+              开启后沙箱内启动本地代理：模型流量经本地端口转发，并在交付物里记录完整请求日志（logs_proxy）。默认关闭；
+              开启后若代码包不含 llm_proxy_lite 会自动跳过
             </div>
           </el-form-item>
 
@@ -427,6 +427,10 @@ import { obsBucket, stripBucket, stripBucketKeepAbs, joinBucket } from '../api/o
 import { toCores as cores } from '../utils/quantity'
 import { sandboxTypeLabel } from '../utils/sandboxTypes'
 
+defineProps({
+  embedded: { type: Boolean, default: false },
+})
+
 const router = useRouter()
 const route = useRoute()
 const authStore = useAuthStore()
@@ -534,10 +538,9 @@ const form = ref({
   max_ttl_second: 36000,
   model_api_key: '', model_base_url: '', model_api_type: '', model_id: '',
   suffix_api_keys: true,
-  // 本地网关默认开启：网关日志（logs_proxy）是「交付物 → 本地网关」与
-  // 代理用量统计的唯一来源，默认关掉会让大多数实例没有这份数据。
-  // 需要关掉时用户显式切到「关闭」。
-  proxy_enable: true,
+  // 本地网关维持主仓默认关闭（TEAM-333），避免高并发批跑或回归场景意外开启本地代理；
+  // 需要记录 logs_proxy 网关日志时用户可显式切到「开启」。
+  proxy_enable: false,
   api_wait_enabled: true,
   // 环境变量配置：留空/关闭 = 不干预；填写 = 覆盖最终 config.yaml env 里的同名变量
   serper_api_url: '', serper_api_key: '',
@@ -1109,9 +1112,8 @@ onMounted(async () => {
       // 历史实例的 suffix_api_keys 统一是 false（迁移默认值），直接继承会让
       // 「复制」出来的新任务默认关闭后缀。复制时回到当前默认值，用户仍可手动改。
       form.value.suffix_api_keys = true
-      // 本地网关同理：proxy_enable 过去默认 false，历史实例直接继承会让复制出的
-      // 新任务丢掉网关日志。复制一律回到「默认开启」，用户要关再自己切。
-      form.value.proxy_enable = true
+      // 本地网关维持主仓策略：复制时保留源实例配置（历史缺失时回落默认关闭）。
+      form.value.proxy_enable = Boolean(params.proxy_enable)
       // 新增开关对历史实例没有记录值：复制时回到默认开启，而非 undefined 关闭。
       form.value.api_wait_enabled = true
       form.value.name = params.name + '-copy'

@@ -112,12 +112,23 @@ def _former_flat_dir(row) -> str:
     return os.path.join(settings.SETTINGS_DIR, f"{row['harness_type']}_{slug}")
 
 
+def _resolve_template_source(src_dir: str, fname: str) -> str:
+    """Resolve ``fname`` inside ``src_dir``, falling back to ``<fname>.example`` for ``SETTINGS_DIR``."""
+    direct = os.path.join(src_dir, fname)
+    if os.path.isfile(direct):
+        return direct
+    if os.path.abspath(src_dir) == os.path.abspath(settings.SETTINGS_DIR):
+        example = os.path.join(src_dir, f"{fname}.example")
+        if os.path.isfile(example):
+            return example
+    return ""
+
+
 def _scan_files_dir(d: str, harness_type: str) -> list[str]:
     if not os.path.isdir(d):
         return []
-    expected = set(expected_files_for(harness_type))
-    return sorted(f for f in os.listdir(d)
-                  if os.path.isfile(os.path.join(d, f)) and f in expected)
+    expected = expected_files_for(harness_type)
+    return sorted(f for f in expected if _resolve_template_source(d, f))
 
 
 MD_DIRNAME = "md"
@@ -158,12 +169,14 @@ def _snapshot_dir(src: str, dst: str, harness_type: str) -> list[str]:
     「创建版本」「回滚」「迁移」三处共用；不递归，避免历史上那种
     把 settings/ 下的子目录一起卷进去、产生无限嵌套目录的事故。
     md/ 下的文件是唯一被允许的子目录，且只拷一层。
+    当 ``src == settings.SETTINGS_DIR`` 时，支持回退到 ``<filename>.example``，
+    确保所有 8087 新增 Harness（如 taichu / hermes / jiuwenswarm-*）首次初始化不缺文件。
     """
     os.makedirs(dst, exist_ok=True)
     copied = []
     for fname in expected_files_for(harness_type):
-        src_file = os.path.join(src, fname)
-        if os.path.isfile(src_file):
+        src_file = _resolve_template_source(src, fname)
+        if src_file:
             shutil.copy2(src_file, os.path.join(dst, fname))
             copied.append(fname)
     _copy_md(src, dst)
@@ -732,9 +745,9 @@ def init_file(config_id: int, req: InitFileRequest, user: dict = Depends(require
     with get_connection() as conn:
         row = _get_scheme_row(conn, config_id)
 
-    # 模板直接按文件名取：settings/<filename>（如 pi_settings.json）。
-    src = os.path.join(settings.SETTINGS_DIR, req.filename)
-    if not os.path.isfile(src):
+    # 模板源按文件名取 settings/<filename>（如 pi_settings.json），缺失时兜底 <filename>.example
+    src = _resolve_template_source(settings.SETTINGS_DIR, req.filename)
+    if not src:
         raise HTTPException(status_code=404, detail=f"模板文件不存在: {req.filename}")
 
     d = _ensure_scheme_dirs(row)
@@ -1155,10 +1168,17 @@ def ensure_defaults():
             slug = scheme_slug(row)
 
             # 3a) 草稿目录：settings/harness/<type>/harness-<id>/draft/
-            #     不存在则依次从旧布局目录、扁平 settings/ 复制
+            #     不存在则依次从旧布局目录、扁平 settings/ 复制；
+            #     默认方案若已有草稿但缺核心 agent_config，则从 settings/（含 .example）增量补齐不覆盖已有文件。
             d = draft_dir(row)
             if _scan_files_dir(d, htype):
-                pass  # 已有草稿
+                if scheme_slug(row) == DEFAULT_VERSION:
+                    for fname in expected_files_for(htype):
+                        dst_file = os.path.join(d, fname)
+                        if not os.path.isfile(dst_file):
+                            tpl_src = _resolve_template_source(settings.SETTINGS_DIR, fname)
+                            if tpl_src:
+                                shutil.copy2(tpl_src, dst_file)
             else:
                 src_candidates = [
                     _former_flat_dir(row),          # settings/<type>_<slug>/draft（上一版布局）

@@ -12,6 +12,7 @@ in remote sandboxed environments (k8s/docker).
 from __future__ import annotations
 
 import argparse
+import base64
 import asyncio
 import contextvars
 import copy
@@ -21,7 +22,9 @@ import os
 import re
 import random
 import shutil
+import shlex
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -60,6 +63,7 @@ from utils.harmony_pc_x86_util import (
     adapt_layout_for_harmony
 )
 from utils.throttle import ThrottleController, build_from_config
+from utils import skill_snapshot
 from utils.llm_proxy import (
     PROXY_CONFIG_NAME,
     PROXY_DIR_NAME,
@@ -183,22 +187,6 @@ def set_agent_framework(name: str, sandbox_type: str = "x86_cpu", home: str = "/
     return name
 
 
-def get_obsutil_downloader_command(
-    s3_config, objects_storage_path, bucket_path, *, incremental=False, jobs=None
-):
-    command = f"{s3_config.s3_download_script} cp {s3_config.bucket_name}/{bucket_path} {objects_storage_path} -r -f"
-    if incremental:
-        command += " -u"
-    if jobs is not None:
-        command += f" -j={jobs}"
-    return command
-
-
-def get_obsutil_uploader_command(s3_config, local_folder_absolute_path, bucket_path):
-    command = f"{s3_config.s3_download_script} cp {local_folder_absolute_path} {s3_config.bucket_name}/{bucket_path} -r -f"
-    return command
-
-
 # obsutil 把进度条和摘要写进 stderr（成功时也写）, 直接判定「stderr 非空即告警」
 # 会在每次成功上传时刷一串 WARNING。这里只剔除这些已知噪音行。
 _OBSUTIL_STDERR_NOISE = re.compile(
@@ -217,6 +205,118 @@ def _meaningful_stderr(stderr: str) -> str:
         line for line in (stderr or "").splitlines()
         if line.strip() and not _OBSUTIL_STDERR_NOISE.search(line)
     )
+
+
+def _obsutil_endpoint_arg(s3_config) -> str:
+    """从 s3 配置取 endpoint，拼成 obsutil 的 -e 参数（沙箱内 obsutil 需显式指到桶所在 region）。"""
+    ep = (s3_config.get("endpoint") if hasattr(s3_config, "get") else None) or ""
+    return f" -e={ep}" if str(ep).strip() else ""
+
+
+def get_obsutil_downloader_command(
+    s3_config, objects_storage_path, bucket_path, *, incremental=False, jobs=None
+):
+    """拼 ``obsutil cp`` 下载命令。
+
+    ``incremental`` 追加 ``-u``（断点增量）；``jobs`` 追加 ``-j``（并发分片）。
+    endpoint 由 ``_obsutil_endpoint_arg`` 在非空时才拼（沙箱内 obsutil 需显式 region）。
+
+    注意：DTS #226 升级 znz/main 时把上游带 ``incremental/jobs`` 的实现与本仓带
+    ``-e`` endpoint 的实现各留了一份，同名后一份覆盖前一份，导致技能下载调用
+    ``incremental=True`` 时报 ``TypeError`` —— 这里合并成唯一定义。
+    """
+    command = (f"{s3_config.s3_download_script} cp {s3_config.bucket_name}/{bucket_path} "
+               f"{objects_storage_path} -r -f{_obsutil_endpoint_arg(s3_config)}")
+    if incremental:
+        command += " -u"
+    if jobs is not None:
+        command += f" -j={jobs}"
+    return command
+
+
+def get_obsutil_uploader_command(s3_config, local_folder_absolute_path, bucket_path):
+    command = (f"{s3_config.s3_download_script} cp {local_folder_absolute_path} "
+               f"{s3_config.bucket_name}/{bucket_path} -r -f{_obsutil_endpoint_arg(s3_config)}")
+    return command
+
+
+# 断点续跑（TKT-0227）: OBS 回灌 cp 的 Singleton 排除项，与上传侧 _upload_traj_to_obs
+# 的 -exclude 三件套一致（浏览器单例文件是指向已消失目标的符号链接/unix socket，
+# 沙箱内 obsutil 读不了它们 → 命令本身带 exclude 兜底）。
+_RESTORE_SINGLETON_EXCLUDE = (
+    " -exclude=SingletonCookie -exclude=SingletonLock -exclude=SingletonSocket"
+)
+
+
+def build_restore_commands(
+    s3_config,
+    traj_save_path: str,
+    config_stem: str,
+    framework: str,
+    upload_paths: list,
+    per_agent_workspaces: list,
+    code_stem: str = "",
+    sandbox_workspace: str = "",
+) -> list:
+    """生成把上次运行的 session 状态 + per-agent workspace 回灌到新沙箱的 obsutil 命令串。
+
+    OBS 源 = ``obs://<bucket>/<traj_save_path>/<config_stem>/``（_upload_traj_to_obs
+    写入侧布局的逆映射）。obsutil cp 追加源 basename 到 dest，所以 dest 一律写
+    **父目录**：命令 ``cp <src>/agents <harness_dir> -r -f`` 落地 ``<harness_dir>/agents/**``。
+
+    布局映射（设计 §5.3）：
+      - openclaw / 通用框架：upload_paths 逐条（如 ``.../.openclaw/agents``）→
+        key=basename(p)、dest=dirname(p)；hermes 的 upload_paths 含 ``*``，上传侧按
+        agent 收到 ``<bp>/profiles/<n>``，回灌一条 ``profiles`` 即恢复全部 agent 的
+        sessions/logs/workspace。
+      - per-agent workspace（workspace_base 非 None 的框架）：上传侧落在
+        ``<bp>/workspace``、``<bp>/workspace-<n>``，dest = workspace_base 的父目录。
+      - 不回灌 skills：上传侧已 purge skill_subdir，OBS 无快照；任务 skills 由既有
+        _download_s3_skills 恢复。
+
+    纯函数（stdlib-only），便于单测逐字断言 OBS 源 → 沙箱目标映射。
+    """
+    bucket_name = getattr(s3_config, "bucket_name", "")
+    script = getattr(s3_config, "s3_download_script", "") or "obsutil"
+    endpoint = _obsutil_endpoint_arg(s3_config)
+    base = f"{bucket_name}/{traj_save_path}/{config_stem}"
+    cmds: list = []
+    seen: set = set()
+
+    # 排序去重：_derive_per_agent_workspaces 派生自 set(_derive_agent_names)，
+    # 顺序不稳定 —— 固定字典序让命令串确定（单测可逐字断言、日志可复现）
+    workspaces = sorted({str(ws) for ws in per_agent_workspaces})
+
+    def _add(src: str, dest: str) -> None:
+        cmd = f"{script} cp {src} {dest} -r -f{endpoint}{_RESTORE_SINGLETON_EXCLUDE}"
+        if cmd not in seen:
+            seen.add(cmd)
+            cmds.append(cmd)
+
+    if framework == "hermes" or any("*" in str(p) for p in upload_paths):
+        # hermes: 每个 profile(<agent-name>) 下同名 sessions/logs/workspace，
+        # 上传侧保留 profiles/<name>/ 层 → 一条命令恢复全部 agent
+        harness_dir = str(upload_paths[0]).split("/profiles/")[0] if upload_paths else ""
+        if harness_dir:
+            _add(f"{base}/profiles", harness_dir)
+    else:
+        for p in upload_paths:
+            p = str(p)
+            if not p or "*" in p:
+                continue
+            _add(f"{base}/{os.path.basename(p)}", os.path.dirname(p))
+
+    if framework == "dsh" and code_stem and sandbox_workspace:
+        # DSH 的 session JSONL 在 <workspace>/<code_stem>/logs/dsh_harness/home/sessions，
+        # 而整棵 logs 已随轨迹上传（_upload_traj_to_obs）→ 回灌 logs 才能让续跑后的
+        # agent 记住前 r-1 轮；快照随后由 _upload_resume_snapshot 覆盖同路径，幂等。
+        _add(f"{base}/logs", os.path.join(sandbox_workspace, code_stem))
+
+    if framework != "hermes" and workspaces:
+        dest = str(Path(workspaces[0]).parent)
+        for ws in workspaces:
+            _add(f"{base}/{os.path.basename(ws)}", dest)
+    return cmds
 
 
 class TaskFileHandler(logging.Handler):
@@ -275,6 +375,12 @@ class ObsBucketConfig:
     user_config_download_path: str = ""
     agents_download_path: str = ""
     default_skills: list = field(default_factory=list)
+    # 沙箱内 LLM mock（可选）：mock_llm_dir 非空 = 启用，hive.py 据此下载并启动
+    # mock_llm_server.mjs；空 = 不启用，命令串与改造前逐字节一致。
+    mock_llm_dir: str = ""
+    mock_llm_script_dir: str = ""       # 沙箱内 --script-dir；留空 = <下载目录>/scripts
+    mock_llm_port: int = 18555
+    user_config_source: str = ""  # Original OBS URI retained after platform staging.
 
     def __post_init__(self):
         for field_name, field_value in self.__dataclass_fields__.items():
@@ -301,6 +407,8 @@ class SandboxConfig:
     image: str = ""
     # openclaw用于启动gateway
     openclaw_bash: str = "/usr/local/node24/bin/openclaw"
+    # 通用 node 可执行文件（mock LLM server 等非 gateway 的 node 进程用）
+    node_bash: str = "/usr/local/node24/bin/node"
     gateway_log: str = "gateway.log"
     proxy_log: str = "proxy.log"
     openclaw_gateway_port: int = 18789  # 固定端口(task config 模板 gateway_ws_url 的默认值)
@@ -347,6 +455,17 @@ class TaskConfig:
     task_download_path: str = "downloads"
     main_code_tar: str = "uploads/openclaw-task.tar"
     main_code_dir: str = ""
+    # 双 Git 源隔离挂载配置（TEAM-246）：
+    # - 全部留空时保持旧单源 <workspace>/<code_stem> 行为与命令串逐字节一致；
+    # - 配置 verifier_code_tar 或显式挂载目录时，批跑与 Verifier 分别解压至独立目录
+    #   （默认 <workspace>/code/batch 与 <workspace>/code/verifier），并注入
+    #   BATCH_CODE_DIR / VERIFIER_CODE_DIR 环境变量。
+    verifier_code_tar: str = ""
+    verifier_code_dir: str = ""
+    batch_code_mount_dir: str = ""
+    verifier_code_mount_dir: str = ""
+    batch_code_source: dict = field(default_factory=dict)
+    verifier_code_source: dict = field(default_factory=dict)
     main_python_file: str = "harness_automation.py"
     main_python_timeout: int = 36000
     # 单 query 超时(秒)。>0 时由 _upload_data_config 在上传副本里覆盖
@@ -374,10 +493,21 @@ class TaskConfig:
     run_round_failed: set = field(default_factory=set)
 
 
+    # ── 断点续跑（TKT-0227）──
+    # 批级默认值（config.yaml run_config.task 可覆盖）；per-task 精确值由 resume.json
+    # 条目经 OpenClawDistillationTask.__init__(resume_entry=...) 覆盖到实例属性，
+    # 不在共享 TaskConfig 上逐任务 mutate（多 worker 并发共享同一对象，就地改有竞态）。
+    resume_turn: int = 0        # 批级默认续跑起点；>1 时透传 --resume-from-turn
+    resume_traj: str = ""       # 批级默认快照路径；空 = 非续跑（命令串与现状逐字节一致的保证）
+    resume_run_id: str = ""     # 批级默认复用 run_id；空 = harness 自取时间戳
+    resume_manifest: dict = field(default_factory=dict)  # resume.json 内容，仅 run_tasks 写入一次
+
+
 @dataclass
 class DataConfig:
     """Data configuration parsed from JSON config files."""
     system: dict = field(default_factory=dict)
+    student_assistance: Optional[dict] = None
     input_dir: dict = field(default_factory=dict)
     agents: list[dict] = field(default_factory=list)
     queries: list[dict] = field(default_factory=list)
@@ -391,6 +521,157 @@ class DataConfig:
 # ============================================================================
 # Utility Functions
 # ============================================================================
+
+DEFAULT_BATCH_MOUNT_DIR = "code/batch"
+DEFAULT_VERIFIER_MOUNT_DIR = "code/verifier"
+
+
+def _paths_overlap(path_a: str, path_b: str, sandbox_type: str = "linux") -> bool:
+    """判断两个沙箱路径是否相同或存在父子包含关系。"""
+    PathCls = PureWindowsPath if sandbox_type == "windows" else PurePosixPath
+    pa = PathCls(path_a).parts
+    pb = PathCls(path_b).parts
+    if sandbox_type == "windows":
+        pa = tuple(p.lower() for p in pa)
+        pb = tuple(p.lower() for p in pb)
+    if pa == pb:
+        return True
+    if len(pa) < len(pb) and pb[:len(pa)] == pa:
+        return True
+    if len(pb) < len(pa) and pa[:len(pb)] == pb:
+        return True
+    return False
+
+
+def _resolve_mount_target(workspace: str, mount_dir: str, sandbox_type: str = "linux") -> str:
+    raw = (mount_dir or "").strip()
+    if any(part == ".." for part in raw.replace("\\", "/").split("/") if part):
+        raise ValueError(f"代码挂载目录不允许包含 '..': {raw!r}")
+    PathCls = PureWindowsPath if sandbox_type == "windows" else PurePosixPath
+    p = PathCls(raw)
+    if not p.is_absolute():
+        p = PathCls(workspace, raw)
+    return str(p)
+
+
+def resolve_sandbox_code_dirs(
+    workspace: str,
+    main_code_tar: str,
+    *,
+    verifier_code_tar: str = "",
+    verifier_code_dir: str = "",
+    batch_code_mount_dir: str = "",
+    verifier_code_mount_dir: str = "",
+    batch_code_source: Optional[dict] = None,
+    verifier_code_source: Optional[dict] = None,
+    sandbox_type: str = "linux",
+) -> dict:
+    """解析沙箱内批跑与 Verifier 代码挂载目录及暴露环境变量（TEAM-246）。
+
+    向后兼容规则：
+      - 未配置 verifier 且未配置 batch_code_mount_dir / batch_code_source 时，
+        返回 isolated=False，批跑目录恒为 <workspace>/<code_stem>，env 为空字典，
+        保证旧单源路径与命令串完全不变。
+      - 配置双源或显式挂载目录时，返回 isolated=True，默认挂载至
+        <workspace>/code/batch 与 <workspace>/code/verifier（或用户自定义路径），
+        强校验两目录互不重叠，并返回 BATCH_CODE_DIR / VERIFIER_CODE_DIR。
+    """
+    PathCls = PureWindowsPath if sandbox_type == "windows" else PurePosixPath
+    code_stem = Path(main_code_tar).stem
+    legacy_batch_dir = str(PathCls(workspace, code_stem))
+
+    has_verifier = bool(
+        (verifier_code_tar or "").strip()
+        or (verifier_code_dir or "").strip()
+        or (verifier_code_mount_dir or "").strip()
+        or verifier_code_source
+    )
+    isolated = bool(
+        has_verifier
+        or (batch_code_mount_dir or "").strip()
+        or batch_code_source
+    )
+
+    if not isolated:
+        return {
+            "isolated": False,
+            "batch_dir": legacy_batch_dir,
+            "verifier_dir": "",
+            "legacy_batch_dir": legacy_batch_dir,
+            "env": {},
+        }
+
+    batch_mount = (batch_code_mount_dir or "").strip() or DEFAULT_BATCH_MOUNT_DIR
+    batch_dir = _resolve_mount_target(workspace, batch_mount, sandbox_type=sandbox_type)
+
+    verifier_dir = ""
+    if has_verifier:
+        verifier_mount = (verifier_code_mount_dir or "").strip() or DEFAULT_VERIFIER_MOUNT_DIR
+        verifier_dir = _resolve_mount_target(workspace, verifier_mount, sandbox_type=sandbox_type)
+        if _paths_overlap(batch_dir, verifier_dir, sandbox_type=sandbox_type):
+            raise ValueError(
+                f"批跑目录与 Verifier 目录发生重叠或包含冲突: "
+                f"batch={batch_dir!r}, verifier={verifier_dir!r}"
+            )
+
+    env: dict[str, str] = {"BATCH_CODE_DIR": batch_dir}
+    if verifier_dir:
+        env["VERIFIER_CODE_DIR"] = verifier_dir
+
+    return {
+        "isolated": True,
+        "batch_dir": batch_dir,
+        "verifier_dir": verifier_dir,
+        "legacy_batch_dir": legacy_batch_dir,
+        "env": env,
+    }
+
+
+def build_isolated_extract_bash(
+    remote_tar_path: str,
+    target_dir: str,
+    *,
+    compat_symlink: str = "",
+) -> str:
+    """构造将代码 tar 安全解压到独立目标目录的 bash 脚本。
+
+    自动解包单层顶层目录（与 git archive --prefix=<dir>/ 产物匹配），同时保留
+    隐藏文件（dotglob），并在解压后清理临时目录与远端 tar。
+    """
+    q_tar = shlex.quote(remote_tar_path)
+    q_target = shlex.quote(target_dir)
+    lines = [
+        "set -euo pipefail",
+        f"target={q_target}",
+        'parent=$(dirname "$target")',
+        'mkdir -p "$parent"',
+        'stage=$(mktemp -d "$parent/.hive_extract.XXXXXX")',
+        'trap \'rm -rf "$stage"\' EXIT',
+        f'tar -xf {q_tar} -C "$stage"',
+        "shopt -s dotglob nullglob",
+        'entries=("$stage"/*)',
+        'rm -rf "$target" && mkdir -p "$target"',
+        'if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then',
+        '  cp -a "${entries[0]}/." "$target/"',
+        'elif [ "${#entries[@]}" -gt 0 ]; then',
+        '  cp -a "$stage/." "$target/"',
+        "fi",
+        f"rm -f {q_tar}",
+    ]
+    if compat_symlink:
+        q_link = shlex.quote(compat_symlink)
+        lines.append(
+            f'if [ ! -e {q_link} ] || [ -L {q_link} ]; then ln -sfn "$target" {q_link}; fi'
+        )
+    return "\n".join(lines)
+
+
+def build_code_dir_env_export(env_map: dict[str, str]) -> str:
+    """将 BATCH_CODE_DIR / VERIFIER_CODE_DIR 等拼为 bash export 前缀（空映射返回空串）。"""
+    if not env_map:
+        return ""
+    assigns = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env_map.items() if v)
+    return f"export {assigns} && " if assigns else ""
 
 def run_cmd_stream(cmd: List[str], timeout: Optional[int] = None) -> int:
     """
@@ -442,6 +723,14 @@ def parse_data_config(data_config_file: str) -> DataConfig:
     return DataConfig(**{k: v for k, v in data.items() if k in known})
 
 
+def valid_skill_path(value: str) -> bool:
+    return isinstance(value, str) and all(
+        part not in ("", ".", "..") and "\\" not in part
+        and all(ord(char) >= 32 and ord(char) != 127 for char in part)
+        for part in value.split("/")
+    )
+
+
 def check_bucket_path(bucket_path: str) -> str:
     if bucket_path and not bucket_path.endswith("/"):
         bucket_path += "/"
@@ -471,8 +760,7 @@ class OpenClawDistillationTask:
     def _proxy_active(self) -> bool:
         """本地网关是否真正生效：开关打开 **且** 代码包自带 llm_proxy_lite。
 
-        proxy_enable 现在默认开启（新建/复制实例都默认带上网关日志），但历史
-        openclaw-task 版本和 DSH 分支的 tar 里没有 llm_proxy_lite。那种情况必须
+        历史 openclaw-task 版本和 DSH 分支的 tar 里没有 llm_proxy_lite。那种情况必须
         整体跳过：_prepare_local_configs 会先把 base_url 改写到 127.0.0.1:5001，
         再在沙箱里 python llm_proxy_lite/app.py —— 模块不存在时每个任务都会 C005，
         模型流量也会指向不存在的本地端口，等于把整个实例跑挂。
@@ -490,13 +778,34 @@ class OpenClawDistillationTask:
             )
         return False
 
-    def __init__(self, config: TaskConfig):
+    def __init__(self, config: TaskConfig, resume_entry: Optional[dict] = None):
         self.logger = logger
         self.config = config
         self.complete_record_file: str = ""
         self.failed_record_file: str = ""
         self._proxy_warned = False
 
+        # ── 断点续跑（TKT-0227）──：实例属性初值取批级默认，resume_entry 非 None 时
+        # 以条目值覆盖（不 mutate 共享 TaskConfig，避免多 worker 竞态）。
+        # resume_traj 语义随生命周期变化：先指向本地快照文件（_upload_resume_snapshot
+        # 的上传源），上传成功后被置为沙箱内绝对路径（_run_main_script 的拼接值）。
+        self.resume_turn: int = config.resume_turn
+        self.resume_traj: str = config.resume_traj
+        self.resume_run_id: str = config.resume_run_id
+        self.resume_mode: str = ""   # DSH 专用：native/turn；空 = 交给 harness auto
+        if resume_entry:
+            run_id = str(resume_entry.get("run_id") or "")
+            if run_id:
+                self.resume_run_id = run_id
+            rft = resume_entry.get("resume_from_turn")
+            if isinstance(rft, int) and not isinstance(rft, bool) and rft > 1:
+                self.resume_turn = rft
+            snap = str(resume_entry.get("snapshot_path") or "")
+            if snap:
+                self.resume_traj = snap
+            mode = str(resume_entry.get("mode") or "").strip().lower()
+            if mode in ("native", "turn", "auto"):
+                self.resume_mode = mode
         yaml_config = load_yaml_config(self.config.run_config_file)
         self.global_config = yaml_config
         self.client_config = self._init_config(yaml_config)
@@ -558,6 +867,41 @@ class OpenClawDistillationTask:
         async with _file_lock:
             async with aiofiles.open(file_path, "a", encoding="utf-8") as f:
                 await f.write(config_basename + "\n")
+
+    async def _remove_record(self, file_path: str, config: str) -> None:
+        """把某任务从记录文件里摘掉（断点续跑成功时清 failed.jsonl 旧行）。"""
+        if not config or not os.path.isfile(file_path):
+            return
+        config_basename = os.path.basename(config)
+        async with _file_lock:
+            try:
+                with open(file_path, encoding="utf-8") as f:
+                    kept = [
+                        line for line in f
+                        if line.strip() and line.strip() != config_basename
+                    ]
+                tmp = file_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.writelines(kept)
+                os.replace(tmp, file_path)
+            except OSError as e:  # noqa: BLE001
+                self.logger.warning(f"remove_record failed: {e}")
+
+    async def _student_recipient(self, controller_cert: bytes) -> bytes:
+        """Get a public certificate directly from the assigned sandbox, before model/tool execution."""
+        if not 0 < len(controller_cert) <= 8192:
+            raise ValueError("Invalid controller certificate")
+        frame = b"LSA1BIND" + len(controller_cert).to_bytes(4, "big") + controller_cert
+        encoded = base64.b64encode(frame).decode("ascii")
+        command = f"printf %s {encoded} | base64 -d | sudo -n -- /opt/lego-student/student_supervisor.py"
+        request = ExtendExecCommand(command=["/bin/sh", "-c", command], timeout=60)
+        result = await self.execution_client.extend(args=request.to_dict())
+        if result.code != ErrorCode.SUCCESS[0] or (result.data or {}).get("exit_code") != 0:
+            raise RuntimeError("Cannot initialize the assigned Student sandbox recipient")
+        pem = result.data["stdout"].strip()
+        if len(pem) > 8192 or not pem.startswith("-----BEGIN CERTIFICATE-----") or not pem.endswith("-----END CERTIFICATE-----"):
+            raise ValueError("Invalid sandbox recipient response")
+        return (pem + "\n").encode("ascii")
 
     async def _upload_file(self, file_info: str, local_path: str, remote_path: str) -> None:
         """Upload a file to the sandbox."""
@@ -646,19 +990,34 @@ class OpenClawDistillationTask:
             f"local config copies: agent={self.local_config_file}\nmodel={self.local_model_config_file}"
         )
 
+    def _code_dirs(self, sandbox_type: str = "") -> dict:
+        st = sandbox_type or self.config.sandbox_config.sandbox_type
+        return resolve_sandbox_code_dirs(
+            self.config.sandbox_config.workspace,
+            self.config.main_code_tar,
+            verifier_code_tar=self.config.verifier_code_tar,
+            verifier_code_dir=self.config.verifier_code_dir,
+            batch_code_mount_dir=self.config.batch_code_mount_dir,
+            verifier_code_mount_dir=self.config.verifier_code_mount_dir,
+            batch_code_source=self.config.batch_code_source,
+            verifier_code_source=self.config.verifier_code_source,
+            sandbox_type=st,
+        )
+
+    def _batch_project_dir(self, sandbox_type: str = "") -> str:
+        return self._code_dirs(sandbox_type)["batch_dir"]
+
+    def _verifier_project_dir(self, sandbox_type: str = "") -> str:
+        return self._code_dirs(sandbox_type)["verifier_dir"]
+
     async def _upload_proxy_config(self) -> None:
         """Upload per-sandbox proxy_config.json into the extracted main code."""
         if not self._proxy_active():
             return
-        PathCls = (
-            PureWindowsPath
-            if self.config.sandbox_config.sandbox_type == "windows"
-            else PurePosixPath
-        )
-        code_stem = Path(self.config.main_code_tar).stem
+        sandbox_type = self.config.sandbox_config.sandbox_type
+        PathCls = PureWindowsPath if sandbox_type == "windows" else PurePosixPath
         remote_config = str(PathCls(
-            self.config.sandbox_config.workspace,
-            code_stem,
+            self._batch_project_dir(sandbox_type),
             PROXY_DIR_NAME,
             PROXY_CONFIG_NAME,
         ))
@@ -789,34 +1148,129 @@ class OpenClawDistillationTask:
         finally:
             os.unlink(tar_local)
 
-    async def _upload_and_extract_code(self, sandbox_type) -> None:
-        """Upload and extract the main code tarball in sandbox."""
-        tar_basename = os.path.basename(self.config.main_code_tar)
+    async def _extract_isolated_tar(
+        self,
+        *,
+        label: str,
+        local_tar: str,
+        remote_tar_name: str,
+        target_dir: str,
+        sandbox_type: str,
+        compat_symlink: str = "",
+    ) -> None:
+        """上传单个代码包并解压到隔离目标目录（不与其它代码源共享文件名或目录）。"""
         workspace = self.config.sandbox_config.workspace
         if sandbox_type == "windows":
-            remote_path = str(PureWindowsPath(workspace, tar_basename))
+            remote_path = str(PureWindowsPath(workspace, remote_tar_name))
         else:
-            remote_path = os.path.join(workspace, tar_basename)
-        await self._upload_file("code tarball", self.config.main_code_tar, remote_path)
+            remote_path = os.path.join(workspace, remote_tar_name)
+        await self._upload_file(label, local_tar, remote_path)
 
-        # Extract code in sandbox
-        command = f"cd {self.config.sandbox_config.workspace} && tar -xf {tar_basename}"
         if sandbox_type == "windows":
-            command = ["cmd.exe", "/c", f"cd /d {workspace} && tar -xf {tar_basename}"]
+            # Windows 沙箱解压到独立目录，单层顶层目录自动展开
+            tar_win = remote_path.replace("'", "''")
+            target_win = target_dir.replace("'", "''")
+            stage_win = (target_dir.rstrip("\\/") + ".stage").replace("'", "''")
+            ps = (
+                f"$ErrorActionPreference='Stop'; "
+                f"if(Test-Path '{stage_win}'){{Remove-Item -Recurse -Force '{stage_win}'}}; "
+                f"New-Item -ItemType Directory -Force '{stage_win}' | Out-Null; "
+                f"tar -xf '{tar_win}' -C '{stage_win}'; "
+                f"if($LASTEXITCODE -ne 0){{throw 'tar extract failed'}}; "
+                f"if(Test-Path '{target_win}'){{Remove-Item -Recurse -Force '{target_win}'}}; "
+                f"New-Item -ItemType Directory -Force '{target_win}' | Out-Null; "
+                f"$items=@(Get-ChildItem -Force '{stage_win}'); "
+                f"if($items.Count -eq 1 -and $items[0].PSIsContainer){{"
+                f"Copy-Item -Recurse -Force (Join-Path $items[0].FullName '*') '{target_win}'"
+                f"}}elseif($items.Count -gt 0){{"
+                f"Copy-Item -Recurse -Force (Join-Path '{stage_win}' '*') '{target_win}'"
+                f"}}; "
+                f"Remove-Item -Recurse -Force '{stage_win}'; "
+                f"Remove-Item -Force '{tar_win}'"
+            )
+            command = ["powershell.exe", "-NoProfile", "-Command", ps]
         else:
-            command = ["/bin/bash", "-c", f"cd {workspace} && tar -xf {tar_basename}"]
+            script = build_isolated_extract_bash(
+                remote_path, target_dir, compat_symlink=compat_symlink
+            )
+            command = ["/bin/bash", "-c", script]
+
         exec_request = ExtendExecCommand(
             command=command,
-            timeout=self.config.simple_bash_timeout,
+            timeout=max(self.config.simple_bash_timeout, 60),
         )
         result = await self.execution_client.extend(args=exec_request.to_dict())
         if result.code != ErrorCode.SUCCESS[0] or result.data["exit_code"] != 0:
-            self.logger.error("[C001] extract code failed")
-            _log_sandbox_detail(self.logger, "extract code failed",
-                                result, level=logging.ERROR)
-            raise HiveError("C001", detail=os.path.basename(tar_basename),
-                            sandbox_result=result)
-        self.logger.info("Code extracted successfully")
+            self.logger.error(f"[C001] extract {label} failed -> {target_dir}")
+            _log_sandbox_detail(self.logger, f"extract {label} failed", result, level=logging.ERROR)
+            raise HiveError("C001", detail=f"{label}:{os.path.basename(local_tar)}", sandbox_result=result)
+        self.logger.info(f"{label} extracted cleanly -> {target_dir}")
+
+    async def _upload_and_extract_code(self, sandbox_type) -> None:
+        """Upload and extract batch code (and optional isolated verifier code) in sandbox."""
+        try:
+            dirs = self._code_dirs(sandbox_type)
+        except ValueError as exc:
+            raise HiveError("C001", detail=str(exc)) from exc
+
+        if not dirs["isolated"]:
+            tar_basename = os.path.basename(self.config.main_code_tar)
+            workspace = self.config.sandbox_config.workspace
+            if sandbox_type == "windows":
+                remote_path = str(PureWindowsPath(workspace, tar_basename))
+            else:
+                remote_path = os.path.join(workspace, tar_basename)
+            await self._upload_file("code tarball", self.config.main_code_tar, remote_path)
+
+            # Extract code in sandbox
+            if sandbox_type == "windows":
+                command = ["cmd.exe", "/c", f"cd /d {workspace} && tar -xf {tar_basename}"]
+            else:
+                command = ["/bin/bash", "-c", f"cd {workspace} && tar -xf {tar_basename}"]
+            exec_request = ExtendExecCommand(
+                command=command,
+                timeout=self.config.simple_bash_timeout,
+            )
+            result = await self.execution_client.extend(args=exec_request.to_dict())
+            if result.code != ErrorCode.SUCCESS[0] or result.data["exit_code"] != 0:
+                self.logger.error("[C001] extract code failed")
+                _log_sandbox_detail(self.logger, "extract code failed",
+                                    result, level=logging.ERROR)
+                raise HiveError("C001", detail=os.path.basename(tar_basename),
+                                sandbox_result=result)
+            self.logger.info("Code extracted successfully")
+            return
+
+        # 双源/隔离模式：批跑代码与 Verifier 代码使用独立远端包名与互不冲突目录解压
+        compat_link = ""
+        legacy_dir = dirs["legacy_batch_dir"]
+        if (
+            sandbox_type != "windows"
+            and not _paths_overlap(legacy_dir, dirs["batch_dir"], sandbox_type)
+            and (
+                not dirs["verifier_dir"]
+                or not _paths_overlap(legacy_dir, dirs["verifier_dir"], sandbox_type)
+            )
+        ):
+            compat_link = legacy_dir
+
+        await self._extract_isolated_tar(
+            label="batch code tarball",
+            local_tar=self.config.main_code_tar,
+            remote_tar_name="batch_code.tar",
+            target_dir=dirs["batch_dir"],
+            sandbox_type=sandbox_type,
+            compat_symlink=compat_link,
+        )
+
+        if self.config.verifier_code_tar and dirs["verifier_dir"]:
+            await self._extract_isolated_tar(
+                label="verifier code tarball",
+                local_tar=self.config.verifier_code_tar,
+                remote_tar_name="verifier_code.tar",
+                target_dir=dirs["verifier_dir"],
+                sandbox_type=sandbox_type,
+            )
 
     async def _start_llm_proxy(self, sandbox_type: str) -> None:
         """Start openclaw-task's bundled llm_proxy_lite module in the sandbox."""
@@ -825,10 +1279,7 @@ class OpenClawDistillationTask:
         if not self.proxy_ports:
             raise HiveError("C005", detail="llm proxy config has no listener ports")
 
-        workspace = self.config.sandbox_config.workspace
-        PathCls = PureWindowsPath if sandbox_type == "windows" else PurePosixPath
-        code_stem = Path(self.config.main_code_tar).stem
-        project_dir = str(PathCls(workspace, code_stem))
+        project_dir = self._batch_project_dir(sandbox_type)
 
         if sandbox_type == "windows":
             await self._start_llm_proxy_windows(project_dir)
@@ -938,6 +1389,16 @@ class OpenClawDistillationTask:
         data.setdefault("gateway_ws_url", "ws://127.0.0.1:18789/gateway")
         data.setdefault("gateway_timeout", 7200)
 
+        harness = data.get("dsh_harness")
+        self.student_assistance_enabled = isinstance(harness, dict) and harness.get("student_assistance") is not None
+        if self.student_assistance_enabled:
+            if data["harness_type"] != "dsh":
+                raise ValueError("Student assistance requires a DSH template")
+            if self.config.enable_pip_install:
+                raise ValueError("Student images require preinstalled dependencies and enable_pip_install=false")
+            from utils.student_assistance import stage
+            self.student_assistance_input, self.student_assistance_digest = await stage(self, config_file, data)
+
         harness_configs = [
             f"__default__/{os.path.basename(md_path)}"
             for md_path in (self.config.harness_md or [])
@@ -1010,18 +1471,16 @@ class OpenClawDistillationTask:
     async def _upload_user_proxy_model_config(self) -> None:
         # 本地文件此时已被 _copy_agent_config 还原, 这里只负责上传(顺序上跟在它后面)
         local_path = self.local_model_config_file
-        code_stem = Path(self.config.main_code_tar).stem
         sandbox_type = self.config.sandbox_config.sandbox_type
+        project_dir = self._batch_project_dir(sandbox_type)
         if sandbox_type == "windows":
             remote_path = str(PureWindowsPath(
-                self.config.sandbox_config.workspace,
-                code_stem,
+                project_dir,
                 self.config.sandbox_config.user_proxy_model_remote_file
             ))
         else:
             remote_path = os.path.join(
-                self.config.sandbox_config.workspace,
-                code_stem,
+                project_dir,
                 self.config.sandbox_config.user_proxy_model_remote_file
             )
         await self._upload_file("user_proxy_model config", local_path, remote_path)
@@ -1277,17 +1736,72 @@ class OpenClawDistillationTask:
             self.config.sandbox_config.data_config_path, os.path.basename(config_file)
         )
         code_stem = Path(self.config.main_code_tar).stem
+        dirs = self._code_dirs("linux")
+        env_prefix = build_code_dir_env_export(dirs["env"])
         log_path = self.config.sandbox_config.result_workdir
 
         # enable_pip_install=false 时跳过依赖安装(镜像里已预装, 可省 ~几十秒/任务)。
         pip_step = "pip install -r requirements.txt && " if self.config.enable_pip_install else ""
-        command = (
-            f"cd {self.config.sandbox_config.workspace} && "
-            f"mkdir -p {log_path} && cd {code_stem} && "
-            f"{pip_step}"
-            f"python {python_file} --config {config_path} --harness {self.config.sandbox_config.harness_type} 2>&1 | "
-            f"tee {log_path}/{self.config.sandbox_config.result_log}"
-        )
+        # 断点续跑（TKT-0227）: 三参数按固定顺序追加在 harness 命令行尾部，
+        # 映射 TKT-0121 §3.1 —— resume_traj → --resume-traj、resume_run_id → --run-id、
+        # resume_turn → --resume-from-turn。非续跑任务三值为默认空 ⇒ resume_args 为空串，
+        # 命令串与改造前逐字节一致（AC7 红线的结构性保证）。
+        resume_args = ""
+        if self.resume_traj:
+            resume_args = f" --resume-traj {self.resume_traj} --run-id {self.resume_run_id}"
+            if isinstance(self.resume_turn, int) and self.resume_turn > 1:
+                resume_args += f" --resume-from-turn {self.resume_turn}"
+            # Phase 2：平台定位时已判定 native/turn，显式下发给 dsh harness；
+            # 非 dsh 的 manifest 不带 mode，命令串与改造前逐字节一致。
+            if self.resume_mode in ("native", "turn") and self.config.sandbox_config.harness_type == "dsh":
+                resume_args += f" --recover-mode {self.resume_mode}"
+        student_memory_entry = python_file == "student_task.py"
+        if not student_memory_entry and python_file == "harness_automation.py" and config_file and config_file.lower().endswith(".json"):
+            try:
+                with open(config_file, "rb") as _cfg_fp:
+                    _cfg_data = json.load(_cfg_fp)
+                student_memory_entry = isinstance(_cfg_data, dict) and (
+                    _cfg_data.get("student_assistance") is not None or "student_private_input" in _cfg_data
+                )
+            except (OSError, ValueError):
+                student_memory_entry = False
+        if not self.resume_traj and student_memory_entry and self.config.sandbox_config.harness_type == "dsh":
+            # Pass the native harness timestamp to Student memory receivers.
+            resume_args = " --run-id " + time.strftime("%Y%m%dT%H%M%S")
+        pipefail = "set -o pipefail && " if student_memory_entry else ""
+        if dirs["isolated"]:
+            command = (
+                f"{pipefail}{env_prefix}"
+                f"mkdir -p {shlex.quote(log_path)} && cd {shlex.quote(dirs['batch_dir'])} && "
+                f"{pip_step}"
+                f"python {python_file} --config {config_path} --harness {self.config.sandbox_config.harness_type}{resume_args} 2>&1 | "
+                f"tee {log_path}/{self.config.sandbox_config.result_log}"
+            )
+        else:
+            command = (
+                f"{pipefail}cd {self.config.sandbox_config.workspace} && "
+                f"mkdir -p {log_path} && cd {code_stem} && "
+                f"{pip_step}"
+                f"python {python_file} --config {config_path} --harness {self.config.sandbox_config.harness_type}{resume_args} 2>&1 | "
+                f"tee {log_path}/{self.config.sandbox_config.result_log}"
+            )
+
+        if getattr(self, "student_assistance_enabled", False):
+            # The public process keeps its original environment. Only the private
+            # worker crosses the uid boundary through the fixed image entry point.
+            argv = ["python", "-I", "src/student_assistance.py", "start",
+                    self.student_assistance_input, self.student_assistance_digest,
+                    "python", python_file, "--config", config_path, "--harness", "dsh"]
+            if self.resume_traj:
+                argv.extend(["--resume-traj", self.resume_traj])
+                if isinstance(self.resume_turn, int) and self.resume_turn > 1:
+                    argv.extend(["--resume-from-turn", str(self.resume_turn)])
+                if self.resume_mode in ("native", "turn"):
+                    argv.extend(["--recover-mode", self.resume_mode])
+            project = dirs["batch_dir"]
+            output = os.path.join(log_path, self.config.sandbox_config.result_log)
+            command = (f"set -o pipefail && {env_prefix}mkdir -p {shlex.quote(log_path)} && cd {shlex.quote(project)} && "
+                       f"{shlex.join(argv)} 2>&1 | tee {shlex.quote(output)}")
 
         exec_request = ExtendExecCommand(
             command=["/bin/bash", "-c", command],
@@ -1329,11 +1843,7 @@ class OpenClawDistillationTask:
         """
         data_cfg = parse_data_config(data_config_file)
 
-        code_stem = Path(self.config.main_code_tar).stem
-        if sandbox_type == "windows":
-            project_dir = str(PureWindowsPath(self.config.sandbox_config.workspace, code_stem))
-        else:
-            project_dir = os.path.join(self.config.sandbox_config.workspace, code_stem)
+        project_dir = self._batch_project_dir(sandbox_type)
         skill_src = self.config.obs_config.skill_download_path
         skill_dir = (data_cfg.input_dir or {}).get("skill_dir", "skills")
         if not isinstance(skill_dir, str):
@@ -1343,6 +1853,20 @@ class OpenClawDistillationTask:
             task_target_path = str(PureWindowsPath(project_dir, skill_dir))
         else:
             task_target_path = os.path.join(project_dir, skill_dir)
+        shared = (sandbox_type == "linux" and data_cfg.harness_type == "dsh"
+                  and isinstance(data_cfg.student_assistance, dict)
+                  and data_cfg.student_assistance.get("delivery") == "memory"
+                  and skill_dir == "inputs/skills")
+        if shared:
+            user_dir = data_cfg.input_dir.get("user_dir")
+            folder = user_dir["path"] if isinstance(user_dir, dict) else user_dir
+            if not valid_skill_path(folder) or not re.fullmatch(r"[\w./-]+", folder):
+                raise ValueError("Expected a task-relative user environment")
+            task_target_path = os.path.join(project_dir, folder, "skills")
+        pin = skill_snapshot.pinned_digest(skill_src) if shared else None
+        index_prefix = skill_src.rstrip("/") if pin else None
+        if pin:
+            skill_src = index_prefix + "/files"
         default_target_path = self.config.sandbox_config.default_skill_path
 
         # 按需选取: task config 指定的 task_skills + 配置的 default_skills
@@ -1353,6 +1877,10 @@ class OpenClawDistillationTask:
             return
 
         # skill_src 以 "/" 开头 → 沙箱本地路径, 逐个 cp; 否则 → OBS 前缀, 逐个 obsutil
+        selected = task_skills + default_skills if pin else task_skills
+        if shared and selected and (not valid_skill_path((skill_src or "").rstrip("/"))
+                                    or not all(valid_skill_path(name) for name in selected)):
+            raise ValueError("Expected a relative OBS library and relative skill names")
         if not skill_src:
             self.logger.warning("skill_download_path is empty, skipping skill download")
             return
@@ -1360,7 +1888,7 @@ class OpenClawDistillationTask:
             sandbox_type == "windows" and PureWindowsPath(skill_src).is_absolute()
         )
 
-        async def download_skill(skill_path: str, target_path: str) -> None:
+        async def download_skill(skill_path: str, target_path: str, *, check_entry: bool = False) -> None:
             if is_local:
                 # 只 cp 需要的单个 skill。目标目录本身已是新沙箱, 且 openclaw-task
                 # 里一般没有 skills 目录, 不需要先删 —— 两个 workspace 并发复制同一个
@@ -1373,6 +1901,11 @@ class OpenClawDistillationTask:
                     inner = (f"mkdir -p {target_path} && cp -r {src} {target_path}/")
             else:
                 bucket_path = os.path.join(skill_src, skill_path) + "/"
+                if check_entry:
+                    entry = shlex.quote(os.path.join(target_path, os.path.basename(skill_path), "SKILL.md"))
+                if shared:
+                    target_path = shlex.quote(target_path)
+                    bucket_path = shlex.quote(bucket_path)
                 obs_cmd = get_obsutil_downloader_command(
                     self.client_config.s3,
                     objects_storage_path=target_path,
@@ -1384,6 +1917,8 @@ class OpenClawDistillationTask:
                     inner = ["cmd.exe", "/c", f'mkdir "{target_path}" & {obs_cmd}']
                 else:
                     inner = f"mkdir -p {target_path} && {obs_cmd}"
+                    if check_entry:
+                        inner += f" && test -f {entry}"
             await self._run_skill_cmd(inner, detail=skill_path)
 
         start_time = time.time()
@@ -1399,7 +1934,25 @@ class OpenClawDistillationTask:
                 f"Downloading skill sequentially ({index}/{len(downloads)}): "
                 f"kind={kind} skill={skill}"
             )
-            await download_skill(skill, target_path)
+            check_entry = shared and kind == "task"
+            if check_entry or pin:
+                target_path = os.path.join(target_path, os.path.dirname(skill))
+            await download_skill(skill, target_path, check_entry=check_entry)
+        if pin:
+            s3 = self.client_config.s3
+            index_uri = shlex.quote(f"{s3.bucket_name}/{index_prefix}/index.json")
+            verifier = ["python3", "-c", Path(skill_snapshot.__file__).read_text()]
+            args = []
+            for target, names, scope in ((task_target_path, unique_task_skills, "exact"),
+                                         (default_target_path, unique_default_skills, "subset")):
+                if names:
+                    args.append(f'{shlex.join([*verifier, target])} "$tmp/index.json" {shlex.join([pin, scope, *names])}')
+            command = (
+                'tmp=$(mktemp -d) && trap \'rm -f "$tmp/index.json"; rmdir "$tmp"\' EXIT && '
+                f'{s3.s3_download_script} cp {index_uri} "$tmp/index.json" -f{_obsutil_endpoint_arg(s3)} && '
+                + " && ".join(args)
+            )
+            await self._run_skill_cmd(command, detail="pinned skill snapshot")
         mode = "local-cp" if is_local else "obsutil"
         self.logger.info(
             f"Downloaded skills ({mode}: task={len(unique_task_skills)}, "
@@ -1468,14 +2021,7 @@ class OpenClawDistillationTask:
             self.logger.warning("No user profile path found in task config, skipping")
             return
 
-        code_stem = Path(self.config.main_code_tar).stem
-        if sandbox_type == "windows":
-            objects_storage_path = str(PureWindowsPath(self.config.sandbox_config.workspace, code_stem))
-        else:
-            objects_storage_path = os.path.join(
-                self.config.sandbox_config.workspace,
-                code_stem
-            )
+        objects_storage_path = self._batch_project_dir(sandbox_type)
         user_dir = os.path.dirname(user_profile_path)
         if user_dir:
             if sandbox_type == "windows":
@@ -1523,11 +2069,7 @@ class OpenClawDistillationTask:
 
         bucket_path = check_bucket_path(bucket_path)
 
-        code_stem = Path(self.config.main_code_tar).stem
-        if sandbox_type == "windows":
-            objects_storage_path = str(PureWindowsPath(self.config.sandbox_config.workspace, code_stem))
-        else:
-            objects_storage_path = os.path.join(self.config.sandbox_config.workspace, code_stem)
+        objects_storage_path = self._batch_project_dir(sandbox_type)
 
         command = get_obsutil_downloader_command(
             self.client_config.s3,
@@ -1573,14 +2115,14 @@ class OpenClawDistillationTask:
             )
             return
 
-        code_stem = Path(self.config.main_code_tar).stem
+        project_dir = self._batch_project_dir(sandbox_type)
         if sandbox_type == "windows":
             target_dir = str(PureWindowsPath(
-                self.config.sandbox_config.workspace, code_stem, agent_dir, "__default__"
+                project_dir, agent_dir, "__default__"
             ))
         else:
             target_dir = os.path.join(
-                self.config.sandbox_config.workspace, code_stem, agent_dir, "__default__"
+                project_dir, agent_dir, "__default__"
             )
 
         uploaded = 0
@@ -1803,8 +2345,8 @@ class OpenClawDistillationTask:
         bucket_path = os.path.join(
             self.config.obs_config.traj_save_path, Path(config_file).stem,
         )
-        code_stem = Path(self.config.main_code_tar).stem
-        task_logs = str(PathCls(sandbox_cfg.workspace, code_stem, "logs"))
+        batch_project_dir = self._batch_project_dir(sandbox_type)
+        task_logs = str(PathCls(batch_project_dir, "logs"))
         per_agent_workspaces = self._derive_per_agent_workspaces(config_file)
         # 按 _FRAMEWORK_LAYOUTS 中定义的 skill_subdir 清理旧 skills（各 harness 的 skills 目录不同）。
         # 必须在上传前整个删掉：skill 目录里常带 node_modules（image-search 就有 415 个文件），
@@ -1846,9 +2388,9 @@ class OpenClawDistillationTask:
         if self._proxy_active():
             # 用量统计: 时机/路径/尽力而为语义见 _gen_proxy_summary 注释
             await self._gen_proxy_summary(
-                sandbox_type, str(PathCls(sandbox_cfg.workspace, code_stem))
+                sandbox_type, batch_project_dir
             )
-            proxy_logs = str(PathCls(sandbox_cfg.workspace, code_stem, "logs_proxy"))
+            proxy_logs = str(PathCls(batch_project_dir, "logs_proxy"))
             uploads.append((proxy_logs, bucket_path))
         uploads += [(ws, bucket_path) for ws in per_agent_workspaces]
 
@@ -1974,6 +2516,208 @@ class OpenClawDistillationTask:
         return True
 
 
+    # ---- 沙箱内 LLM mock (mock_llm_server.mjs) ----
+
+    def _mock_llm_download_dir(self) -> str:
+        """mock server 的 obsutil 下载落点（**父目录**，不含源目录名）。"""
+        return os.path.join(self.config.sandbox_config.workspace, "llm-mock-server")
+
+    def _mock_llm_root(self) -> str:
+        """mock server 下载后在沙箱内的根目录（固定含 mock_llm_server.mjs）。
+
+        obsutil 会把**源目录名**追加到落点后：`cp <bucket>/a/b/0916 <dest> -r`
+        实际落成 `<dest>/0916/...`。下载步已把这层提升掉（见 _download_s3_mock），
+        所以这里就是 _mock_llm_download_dir() —— 版本目录名怎么变都不影响。
+        """
+        return self._mock_llm_download_dir()
+
+    async def _download_s3_mock(self, sandbox_type: str = "") -> None:
+        """把 mock server 从 OBS 下载到沙箱。未配置 mock_llm_dir 时直接跳过。"""
+        bucket_path = self.config.obs_config.mock_llm_dir
+        if not bucket_path:
+            return
+
+        bucket_path = check_bucket_path(bucket_path)
+        objects_storage_path = self._mock_llm_download_dir()
+        command = get_obsutil_downloader_command(
+            self.client_config.s3,
+            objects_storage_path=objects_storage_path,
+            bucket_path=bucket_path,
+        )
+        # obsutil 追加的那层（<落点>/<源目录名>）在同一条命令里提升掉，得到固定布局
+        # <落点>/{mock_llm_server.mjs,package.json,src/,scripts/}。
+        # 末尾 ls 入口文件：内容没落对就当场以 S010 失败，而不是拖到 _start_llm_mock
+        # 变成一个难懂的 S011（node 报 MODULE_NOT_FOUND）。
+        version_dir = os.path.join(objects_storage_path,
+                                   os.path.basename(bucket_path.rstrip("/")))
+        inner = (
+            f"mkdir -p {objects_storage_path} && {command} && "
+            f"if [ -d {version_dir} ]; then "
+            f"cp -a {version_dir}/. {objects_storage_path}/ && rm -rf {version_dir}; fi && "
+            f"ls -l {objects_storage_path}/mock_llm_server.mjs"
+        )
+        exec_request = ExtendExecCommand(
+            command=["/bin/bash", "-c", inner],
+            timeout=self.config.obs_config.download_timeout,
+            mode="stream",
+        )
+        start_time = time.time()
+        result = await self.execution_client.extend(args=exec_request.to_dict())
+        if result.code != ErrorCode.SUCCESS[0] or result.data["exit_code"] != 0:
+            self.logger.error(f"[S010] llm mock download failed: {bucket_path}")
+            _log_sandbox_detail(self.logger, "llm mock download failed",
+                                result, level=logging.ERROR)
+            raise HiveError("S010", detail=bucket_path, sandbox_result=result)
+        self.logger.info(f"Downloaded llm mock in {time.time() - start_time:.1f}s")
+
+    async def _start_llm_mock(self) -> None:
+        """在沙箱内后台启动 mock LLM server。未配置 mock_llm_dir 时直接跳过。
+
+        mock 监听**沙箱自己的** 127.0.0.1:<port>，所以模型 base_url 是静态的
+        http://127.0.0.1:<port>/{agent,sim,eval}/v1 —— 不依赖沙箱能否回连开发机。
+        mock 与 harness 无关，所以在各 harness 分支之外调用。
+        """
+        bucket_path = self.config.obs_config.mock_llm_dir
+        if not bucket_path:
+            return
+
+        root = self._mock_llm_root()
+        entry = os.path.join(root, "mock_llm_server.mjs")
+        script_dir = self.config.obs_config.mock_llm_script_dir or os.path.join(root, "scripts")
+        port = self.config.obs_config.mock_llm_port
+        log_path = os.path.join(self.config.sandbox_config.result_workdir, "llm_mock.log")
+
+        # 1) node 不在沙箱默认 PATH（与 gateway 一样在 /usr/local/node24/bin），必须写全路径。
+        # 2) mkdir 用 `;` 而非 `&&`：`&&` 会让整条后台命令变成持有 exec stdout 管道的
+        #    subshell，后端上 exec 可能永不返回。
+        # 3) 轮询等就绪行而不是死等固定秒数；mock 就绪时必定打一行 {"type":"ready",...}。
+        ready_wait = 15
+        mock_cmd = [
+            "/bin/bash", "-c",
+            f"mkdir -p {self.config.sandbox_config.result_workdir}; "
+            f"nohup {self.config.sandbox_config.node_bash} {entry} "
+            f"--host 127.0.0.1 --port {port} --script-dir {script_dir} "
+            f"> {log_path} 2>&1 < /dev/null & "
+            f"""for i in $(seq 1 30); do grep -q '"type":"ready"' {log_path} && break; sleep 0.5; done; """
+            f"cat {log_path}"
+        ]
+        exec_request = ExtendExecCommand(command=mock_cmd, timeout=ready_wait + 40)
+        result = await self.execution_client.extend(args=exec_request.to_dict())
+
+        if result.code != ErrorCode.SUCCESS[0] or result.data["exit_code"] != 0:
+            self.logger.error(f"[S011] llm mock start failed on port {port}")
+            _log_sandbox_detail(self.logger, f"llm mock start failed — port {port}",
+                                result, level=logging.ERROR)
+            raise HiveError("S011", detail=f"port={port} entry={entry}", sandbox_result=result)
+
+        stdout = result.data.get("stdout", "")
+        if '"type":"ready"' not in stdout:
+            self.logger.error(f"[S011] llm mock not ready on port {port}")
+            _log_sandbox_detail(self.logger, f"llm mock not ready — port {port}",
+                                result, level=logging.ERROR)
+            raise HiveError("S011", detail=f"port={port} not ready", sandbox_result=result)
+
+        _log_sandbox_detail(self.logger, f"llm mock startup OK — port {port}", result)
+        self.logger.info(f"LLM mock started on port {port} (script-dir={script_dir})")
+
+    # ---- 断点续跑（TKT-0227）: OBS 状态回灌 + 快照上传 ----
+
+    async def _restore_state_from_obs(self, config_file: str) -> None:
+        """续跑前把上次运行的 sessions + per-agent workspace 从 OBS 回灌到新沙箱同绝对路径。
+
+        职责边界（设计 §5.3）：
+        - 只回灌 harness 状态树（agents/profiles）与 per-agent workspace；skills 不回灌
+          （上传侧已 purge，由既有 _download_s3_skills 恢复）；
+        - 与下载/配置步产物集（<workspace>/<code_stem>/、harness_sandbox_config_file、
+          data_config_path、<workspace>/llm-mock-server）无路径交集（openclaw 的
+          sandbox.workspace 与 workspace_base 不同树），不存在覆盖式解压顺序问题；
+        - 逐条命令 best-effort：单条失败 warning 继续不中止（该敞口 = T1 已登记的
+          「跨沙箱被测 agent 无前情」，快照注入仍保证轨迹结构正确）。
+        """
+        dirs = self._code_dirs("linux")
+        s3_cfg = self.client_config.s3
+        cmds = build_restore_commands(
+            s3_cfg,
+            traj_save_path=self.config.obs_config.traj_save_path,
+            config_stem=Path(config_file).stem,
+            framework=self.config.sandbox_config.harness_type,
+            upload_paths=_FW.get("upload_paths", []),
+            per_agent_workspaces=self._derive_per_agent_workspaces(config_file),
+            code_stem=dirs["batch_dir"] if dirs["isolated"] else Path(self.config.main_code_tar).stem,
+            sandbox_workspace=self.config.sandbox_config.workspace,
+        )
+        if not cmds:
+            self.logger.warning("RESUME_RESTORE_SKIP: 无可回灌路径(布局未配置)")
+            return
+        failures = 0
+        for cmd in cmds:
+            exec_request = ExtendExecCommand(
+                command=["/bin/bash", "-c", cmd],
+                timeout=self.config.obs_config.download_timeout,
+            )
+            try:
+                result = await self.execution_client.extend(args=exec_request.to_dict())
+            except Exception as e:  # noqa: BLE001
+                failures += 1
+                self.logger.warning(f"RESUME_RESTORE_FAILED: {cmd} ({type(e).__name__}: {e})")
+                continue
+            if result.code != ErrorCode.SUCCESS[0] or result.data["exit_code"] != 0:
+                failures += 1
+                tail = str((result.data or {}).get("stderr") or "")[-300:]
+                self.logger.warning(f"RESUME_RESTORE_FAILED: {cmd} ({tail})")
+            else:
+                self.logger.info(f"RESUME_RESTORE_OK: {cmd}")
+        self.logger.info(
+            f"RESUME_RESTORE_SUMMARY: total={len(cmds)} failed={failures} "
+            f"(best-effort, 失败不中止任务)"
+        )
+
+    async def _upload_resume_snapshot(self, config_file: str) -> None:
+        """把平台侧留存的 T1 快照上传到沙箱 harness 逐轮覆盖写的同一路径。
+
+        目标 = ``<workspace>/<code_stem>/logs/trajectories/<resume_run_id>/<session_name>.json``
+        （相对沙箱 CWD=<workspace>/<code_stem>）。续跑轮次原地追加、任务结束
+        _upload_traj_to_obs 回传覆盖同一 OBS 对象 → run_id 复用不分裂目录。
+        失败走既有 [C002] 路径显式失败 —— 不在运行期静默回退整跑。
+        """
+        local_path = self.resume_traj
+        session_name = "main"
+        try:
+            with open(local_path, "r", encoding="utf-8") as f:
+                snap = json.load(f)
+            name = (snap or {}).get("session_name")
+            if isinstance(name, str) and name.strip():
+                session_name = name.strip()
+        except (OSError, json.JSONDecodeError) as e:
+            # manifest 校验已保证可解析；走到这里说明磁盘状态被外部改动，按缺省 main 继续
+            self.logger.warning(f"resume snapshot session_name 读取失败, 回退 main: {e}")
+
+        remote_dir = os.path.join(
+            self._batch_project_dir("linux"),
+            "logs", "trajectories", self.resume_run_id,
+        )
+        remote_path = os.path.join(remote_dir, f"{session_name}.json")
+
+        exec_request = ExtendExecCommand(
+            command=["/bin/bash", "-c", f"mkdir -p {remote_dir}"],
+            timeout=self.config.simple_bash_timeout,
+        )
+        result = await self.execution_client.extend(args=exec_request.to_dict())
+        if result.code != ErrorCode.SUCCESS[0] or result.data["exit_code"] != 0:
+            detail = f"resume snapshot mkdir: {remote_dir}"
+            self.logger.error(f"[C002] upload failed: {detail}")
+            _log_sandbox_detail(self.logger, f"resume snapshot mkdir failed — {detail}",
+                                result, level=logging.ERROR)
+            raise HiveError("C002", detail=detail, sandbox_result=result)
+
+        await self._upload_file("resume snapshot", local_path, remote_path)
+        # 沙箱内绝对路径供 _run_main_script 拼接（resume_traj 的第二阶段语义）
+        self.resume_traj = remote_path
+        self.logger.info(
+            f"Resume snapshot uploaded: {local_path} -> {remote_path} "
+            f"(run_id={self.resume_run_id}, resume_from_turn={self.resume_turn or 'auto(k+1)'})"
+        )
+
     async def _execute_task(self, config_file: str, task_idx: int) -> None:
         """Execute the full task pipeline.
 
@@ -1995,11 +2739,24 @@ class OpenClawDistillationTask:
         else:
             await self._setup_linux_obsutil()   # 临时补丁: 仅对登记的 Linux 镜像生效
         await self._upload_and_extract_code(sandbox_type)
-        await self._download_s3_skills(config_file, sandbox_type)
-        await self._download_s3_user_profile(config_file, sandbox_type)
+        if skill_snapshot.pinned_digest(self.config.obs_config.skill_download_path):
+            await self._download_s3_user_profile(config_file, sandbox_type)
+            await self._download_s3_skills(config_file, sandbox_type)
+        else:
+            await self._download_s3_skills(config_file, sandbox_type)
+            await self._download_s3_user_profile(config_file, sandbox_type)
         await self._upload_harness_md(config_file, sandbox_type)
         await self._download_s3_agents(sandbox_type)
+        # 沙箱内 LLM mock: 下载到 <workspace>/llm-mock-server,须在起 gateway/主脚本之前完成。
+        await self._download_s3_mock(sandbox_type)
+        # 断点续跑（TKT-0227）: 仅续跑任务多走两步 —— OBS 状态回灌 + 快照上传。
+        # 放在 gateway / 主脚本之前（回灌须发生在 gateway 启动前）。
+        if self.resume_traj:
+            await self._restore_state_from_obs(config_file)
+            await self._upload_resume_snapshot(config_file)
         await self._upload_data_config(config_file)
+        # 模型出口换 mock 时,在起 gateway / 主脚本前先把沙箱内 mock 服务拉起来。
+        await self._start_llm_mock()
         # 单一插件阶段：生成任务独立配置副本并替换 URL、生成/上传映射、启动代理。
         # proxy_enable=false 时整段直接跳过；后续 gateway 按相同规则重建独立副本。
         await self._setup_llm_proxy(config_file, sandbox_type)
@@ -2139,6 +2896,8 @@ class OpenClawDistillationTask:
             try:
                 if status == "任务成功":
                     await self._save_record(self.complete_record_file, config_file)
+                    # 续跑/重跑成功后摘掉 failed.jsonl 里的旧失败行，否则实例计数恒有失败。
+                    await self._remove_record(self.failed_record_file, config_file)
                 else:
                     await self._save_record(self.failed_record_file, config_file)
             except Exception as e:
@@ -2247,6 +3006,57 @@ async def _upload_records_to_obs(config: TaskConfig) -> None:
             )
 
 
+def _resolve_resume_entry(config: TaskConfig, config_name: str, entry) -> Optional[dict]:
+    """校验 resume.json 单任务条目，返回归一化条目；任一硬性条件不满足 → 回退整跑。
+
+    硬性条件（设计 §5.2，快照写盘失败仅 warning 是 T1 已知限制，这里是二道防线）：
+      ① entry 是 dict；② run_id 非空 str；③ snapshot_path 解析后 os.path.isfile；
+      ④ 快照 JSON 可解析且 turns 为非空 list。
+    ⑤ resume_from_turn 缺省/非 int 不阻断 —— hive 只按「显式 >1 才透传」规则处理。
+    ⑥ mode（DSH 第 4 字段）缺省不阻断；非法值丢弃并 warning（harness 回退 auto）。
+    相对 snapshot_path 按 task_output_path 兜底解析（§4.1）。
+    """
+    def _fallback(reason: str) -> None:
+        logger.warning(f"RESUME_FALLBACK_FULL: {config_name} ({reason})")
+
+    if not isinstance(entry, dict):
+        _fallback("manifest 条目缺失或非 dict")
+        return None
+    run_id = entry.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip():
+        _fallback(f"run_id 非法: {run_id!r}")
+        return None
+    snap = str(entry.get("snapshot_path") or "").strip()
+    if snap and not os.path.isabs(snap):
+        snap = os.path.join(config.task_output_path, snap)
+    if not snap or not os.path.isfile(snap):
+        _fallback(f"快照文件不存在: {snap or entry.get('snapshot_path')!r}")
+        return None
+    try:
+        with open(snap, "r", encoding="utf-8") as f:
+            snapshot = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        _fallback(f"快照 JSON 不可解析: {type(e).__name__}")
+        return None
+    turns = snapshot.get("turns") if isinstance(snapshot, dict) else None
+    if not isinstance(turns, list) or not turns:
+        _fallback(f"快照 turns 为空: {snap}")
+        return None
+    normalized = {
+        "run_id": run_id.strip(),
+        "resume_from_turn": entry.get("resume_from_turn"),
+        "snapshot_path": os.path.abspath(snap),
+    }
+    raw_mode = entry.get("mode")
+    if raw_mode:
+        mode = str(raw_mode).strip().lower()
+        if mode in ("native", "turn", "auto"):
+            normalized["mode"] = mode
+        else:
+            logger.warning(f"RESUME_MODE_INVALID: {config_name} mode={raw_mode!r}, 忽略")
+    return normalized
+
+
 async def _worker(
     worker_id: int,
     task_queue: asyncio.Queue,
@@ -2272,7 +3082,11 @@ async def _worker(
                 async def execute_one() -> TaskOutcome:
                     # 放在闸门内创建，使每次真正放行时重读 YAML；由此可同步用户
                     # 调整后的 concurrent_num，同时不会提前创建沙箱。
-                    task = OpenClawDistillationTask(config)
+                    resume_entry = None
+                    if config.resume_manifest:
+                        resume_entry = _resolve_resume_entry(
+                            config, config_name, config.resume_manifest.get(config_name))
+                    task = OpenClawDistillationTask(config, resume_entry=resume_entry)
                     if throttle is not None:
                         try:
                             latest_ceiling = int(
@@ -2311,6 +3125,7 @@ async def run_tasks(
     task_num: int = 10,
     concurrent_num: int = 10,
     run_failed: bool = False,
+    resume: bool = False,
 ) -> None:
     """
     Run distillation tasks with specified concurrency.
@@ -2354,7 +3169,8 @@ async def run_tasks(
     # 运行结束再合并重写（见 _rewrite_failed_record）。曾经在这里直接 os.remove，
     # 结果停止后再启动时历史失败数凭空归零、成功率虚高。
     failed_file = os.path.join(config.task_output_path, config.task_failed_record)
-    if os.path.exists(failed_file):
+    # 断点续跑通道不读、不删 failed.jsonl（AC7：与 --failed 通道互斥）。
+    if not resume and os.path.exists(failed_file):
         try:
             with open(failed_file, "r", encoding="utf-8") as f:
                 for line in f:
@@ -2364,7 +3180,37 @@ async def run_tasks(
         except OSError as e:
             logger.warning(f"read {failed_file} failed: {e}")
 
-    if run_failed:
+    if resume:
+        # ── 断点续跑通道（TKT-0227 §5.2）──
+        # 只跑清单内任务；不读、不删 failed.jsonl（AC7: 与 --failed 通道互斥）。
+        if run_failed:
+            logger.info("RESUME: --resume 与 --failed 并存, 以 --resume 通道执行, "
+                        "本次不读不删 failed.jsonl")
+        manifest_path = os.path.join(config.task_output_path, "resume.json")
+        manifest = None
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    manifest = loaded
+            except (OSError, json.JSONDecodeError):
+                manifest = None
+        if manifest is None:
+            logger.error(f"[resume] manifest 缺失或不可解析: {manifest_path}")
+            sys.exit(2)   # 整批明确报错退出，不静默整跑
+        # manifest key 对应的 config 文件不在输入目录 → 逐个报错跳过（无 config 无从执行）
+        missing = [name for name in manifest
+                   if not os.path.isfile(os.path.join(config.task_input_path, name))]
+        for name in missing:
+            logger.error(f"[resume] 任务 config 不在输入目录, 跳过: {name}")
+        config.run_input_config_files = set(manifest.keys()) - set(missing)
+        config.resume_manifest = manifest
+        logger.info(
+            f"RESUME: manifest 加载 {len(config.run_input_config_files)}/{len(manifest)} 任务 "
+            f"(source={manifest_path})"
+        )
+    elif run_failed:
         if not config.run_previous_failed:
             logger.info(f"No failed record file found ({failed_file}), exiting")
             return
@@ -2446,6 +3292,20 @@ async def run_tasks(
         config.main_code_tar = tar_path
         logger.info(f"Auto-pack complete: {tar_path}")
 
+    # Auto-pack optional verifier source directory if verifier_code_dir is set
+    if config.verifier_code_dir and not config.verifier_code_tar and os.path.isdir(config.verifier_code_dir):
+        v_basename = os.path.basename(config.verifier_code_dir.rstrip(os.sep))
+        v_tar_path = os.path.join("uploads", f"verifier_{v_basename}.tar")
+        logger.info(f"Auto-packing verifier source dir: {config.verifier_code_dir} -> {v_tar_path}")
+        v_parent_dir = os.path.dirname(os.path.abspath(config.verifier_code_dir))
+        await asyncio.to_thread(
+            run_cmd_stream,
+            ["tar", "-cf", v_tar_path, "-C", v_parent_dir, v_basename],
+            timeout=120,
+        )
+        config.verifier_code_tar = v_tar_path
+        logger.info(f"Verifier auto-pack complete: {v_tar_path}")
+
     # Build task queue
     task_queue = asyncio.Queue()
     sorted_configs = sorted(config.run_input_config_files)
@@ -2525,6 +3385,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="OpenClaw Distillation Task Runner")
     parser.add_argument("--config", required=True, help="Configuration file path (YAML)")
     parser.add_argument("--failed", action="store_true", help="Run only previously failed tasks")
+    parser.add_argument("--resume", action="store_true", help="Run only tasks listed in outputs/<cfg>/resume.json")
     parser.add_argument("--model-api-key", default="", help="Model API key passed from the platform")
     args = parser.parse_args()
 
@@ -2586,6 +3447,7 @@ def main() -> None:
         task_num=total_num,
         concurrent_num=concurrent_num,
         run_failed=args.failed,
+        resume=args.resume,
     ))
 
 

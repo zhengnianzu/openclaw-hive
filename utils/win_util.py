@@ -836,10 +836,10 @@ async def _run_main_script_windows(self, config_file: str, task_idx: int) -> Non
     """
     sandbox_cfg = self.config.sandbox_config
     python_file = os.path.basename(self.config.main_python_file)
-    code_stem = Path(self.config.main_code_tar).stem
+    dirs = self._code_dirs("windows")
 
     # 前向斜杠路径 (win_demo / xiaoying.sh 的写法)
-    task_dir = str(PureWindowsPath(sandbox_cfg.workspace, code_stem)).replace("\\", "/")
+    task_dir = dirs["batch_dir"].replace("\\", "/")
     config_path = str(PureWindowsPath(
         sandbox_cfg.data_config_path, os.path.basename(config_file)
     )).replace("\\", "/")
@@ -934,6 +934,11 @@ async def _run_main_script_windows(self, config_file: str, task_idx: int) -> Non
         # 默认 USERPROFILE 指向 systemprofile, 会把 workspace 落到那里, 与
         # 配置/home 派生的路径对不上; 显式指到 sandbox home 让两边一致。
         f"+'set USERPROFILE={sandbox_cfg.home}'+[Environment]::NewLine"
+        + "".join(
+            f"+'set {k}={str(v).replace(chr(39), chr(39) * 2)}'+[Environment]::NewLine"
+            for k, v in (dirs.get("env") or {}).items()
+            if v
+        )
         # enable_pip_install=false 时跳过依赖安装(与 Linux 分支 _run_main_script 一致)。
         + ("+'pip install -r requirements.txt > nul 2>&1'+[Environment]::NewLine"
            if self.config.enable_pip_install else "")

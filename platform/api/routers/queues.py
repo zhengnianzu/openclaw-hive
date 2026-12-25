@@ -4,15 +4,29 @@
 提供队列的 CRUD 操作和任务管理接口
 """
 import asyncio
+import json
+import sqlite3
 from datetime import datetime, timedelta
-from typing import List
-from fastapi import APIRouter, Depends, HTTPException
+from typing import List, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..core.security import get_current_user, require_operator
 from ..core.database import async_query, async_query_one, async_db_execute, async_execute
-from ..models.instance import QueueInfo, QueueCreate, QueueUpdate, InstanceInfo, QueueTaskItem
-from .instances import _with_harness_type, _sync_instance_status
-from ..services.queue_scheduler import effective_concurrent, global_max_concurrent
+from ..models.instance import (
+    QueueInfo, QueueCreate, QueueUpdate, QueueRecommendResponse, QueueTaskItem,
+)
+from ..services.queue_scheduler import (
+    compute_available_concurrency,
+    effective_concurrent,
+    global_max_concurrent,
+    normalize_specialties,
+    normalize_specialty,
+    parse_max_concurrency,
+    parse_queue_specialties,
+    queue_matches_specialty,
+    schedule_queue,
+    select_recommended_queues,
+)
 
 router = APIRouter(prefix="/api/queues", tags=["queues"])
 
@@ -50,10 +64,18 @@ def _duration_seconds(started_at, stopped_at) -> float | None:
     return sec if sec >= 0 else None
 
 
-def _queue_info(queue: dict, counts: dict, totals: dict) -> QueueInfo:
-    """把队列表行 + 计数聚合成 QueueInfo。"""
+def _queue_info(queue: dict, counts: dict, totals: dict,
+                conc_stats: Optional[dict] = None) -> QueueInfo:
+    """把队列表行 + 计数 + 实时并发占用聚合成 QueueInfo。"""
     c = counts.get(queue['id'], {})
+    cs = (conc_stats or {}).get(queue['id'], {})
     name = queue.get('name') or queue['id']
+    primary_specialty, specialties = parse_queue_specialties(queue)
+    max_concurrency = parse_max_concurrency(queue.get('max_concurrency'))
+    active_conc = int(cs.get('active_concurrency') or 0)
+    queued_conc = int(cs.get('queued_concurrency') or 0)
+    enabled = bool(queue.get('enabled') if queue.get('enabled') is not None else 1)
+    paused = bool(queue.get('paused') or 0)
     return QueueInfo(
         id=queue['id'],
         name=name,
@@ -62,6 +84,16 @@ def _queue_info(queue: dict, counts: dict, totals: dict) -> QueueInfo:
         description=queue.get('description') or '',
         tail_skip_enabled=bool(queue.get('tail_skip_enabled')),
         tail_skip_percent=queue.get('tail_skip_percent') or 10,
+        specialty=primary_specialty,
+        specialties=specialties,
+        max_concurrency=max_concurrency,
+        active_concurrency=active_conc,
+        queued_concurrency=queued_conc,
+        available_concurrency=compute_available_concurrency(queue, active_conc),
+        enabled=enabled,
+        paused=paused,
+        priority=int(queue.get('priority') or 0),
+        is_default_for_specialty=bool(queue.get('is_default_for_specialty')),
         created_by=queue.get('created_by'),
         created_at=queue['created_at'],
         # active 与调度器的「占用槽位」定义保持一致：preparing 同样占着队列，
@@ -74,24 +106,70 @@ def _queue_info(queue: dict, counts: dict, totals: dict) -> QueueInfo:
     )
 
 
-async def _counts_by_queue() -> dict:
-    """一次聚合出所有队列的运行/排队/可启动计数，避免每队列多次查询。
+async def _counts_and_concurrency_by_queue() -> tuple[dict, dict]:
+    """一次聚合出所有队列的各状态任务数与实时已占/排队逻辑并发量。
 
     注意 failed 单独统计、不计入 startable：「启动队列」是批量操作，
     若把 failed 也放进去，一条配置错误（如 OBS 路径不存在）的任务会被反复
     拉起、反复失败，把整条队列卡死。failed 只允许用户手动点「启动」重试。
     """
     stats = await async_query(
-        """SELECT queue_id, status, COUNT(*) AS count
+        """SELECT queue_id,
+                  status,
+                  COUNT(*) AS count,
+                  COALESCE(SUM(
+                      CASE WHEN concurrent_num IS NULL OR concurrent_num < 1 THEN 1 ELSE concurrent_num END
+                  ), 0) AS conc
            FROM task_instances
            WHERE queue_id IS NOT NULL
              AND status IN ('preparing', 'running', 'queued', 'created', 'stopped', 'failed')
            GROUP BY queue_id, status""",
         ()
     )
-    counts = {}
+    counts: dict = {}
+    conc: dict = {}
     for s in stats:
-        counts.setdefault(s['queue_id'], {})[s['status']] = s['count']
+        qid = s['queue_id']
+        st = s['status']
+        counts.setdefault(qid, {})[st] = s['count']
+        qconc = conc.setdefault(qid, {"active_concurrency": 0, "queued_concurrency": 0})
+        if st in ('preparing', 'running'):
+            qconc["active_concurrency"] += int(s['conc'] or 0)
+        elif st == 'queued':
+            qconc["queued_concurrency"] += int(s['conc'] or 0)
+
+    # Also include active & queued native-chain stage runs so queue quota occupancy matches
+    # chain_scheduler._queue_capacity_available() instead of misleadingly showing 0/128.
+    try:
+        chain_stats = await async_query(
+            """SELECT r.queue_id, r.status, COUNT(*) AS cnt
+               FROM chain_case_stage_runs r
+               LEFT JOIN chain_batches b ON b.id = r.batch_id
+               WHERE r.queue_id IS NOT NULL
+                 AND r.queue_id != ''
+                 AND (
+                     r.status = 'running'
+                     OR (r.status = 'queued' AND COALESCE(b.status, '') = 'running')
+                 )
+               GROUP BY r.queue_id, r.status""",
+            (),
+        )
+        for cs in chain_stats:
+            qid = cs['queue_id']
+            st = cs['status']
+            qconc = conc.setdefault(qid, {"active_concurrency": 0, "queued_concurrency": 0})
+            if st == 'running':
+                qconc["active_concurrency"] += int(cs['cnt'] or 0)
+            elif st == 'queued':
+                qconc["queued_concurrency"] += int(cs['cnt'] or 0)
+    except sqlite3.OperationalError:
+        pass
+    return counts, conc
+
+
+async def _counts_by_queue() -> dict:
+    """兼容旧调用方：返回各队列各状态任务计数。"""
+    counts, _ = await _counts_and_concurrency_by_queue()
     return counts
 
 
@@ -107,13 +185,71 @@ async def _totals_by_queue() -> dict:
     return {r['queue_id']: r['count'] for r in rows}
 
 
+def _validate_max_concurrency(value: Optional[int]) -> Optional[int]:
+    """校验软隔离逻辑并发配额：None/0 -> None（不限制），负数抛 400，正整数保留。"""
+    if value is None:
+        return None
+    if value < 0:
+        raise HTTPException(status_code=400, detail="max_concurrency 不能为负数")
+    return value if value > 0 else None
+
+
 @router.get("", response_model=List[QueueInfo])
-async def list_queues(current_user: dict = Depends(get_current_user)):
-    """列出所有队列，含运行/排队任务统计 + 任务总数"""
-    queues = await async_query("SELECT * FROM task_queues ORDER BY created_at DESC", ())
-    counts = await _counts_by_queue()
+async def list_queues(
+    specialty: Optional[str] = Query(default=None, description="按专项筛选（金融/前端/搜索/通用等）"),
+    domain: Optional[str] = Query(default=None, description="specialty 兼容别名"),
+    enabled_only: bool = Query(default=False, description="仅返回已启用的队列"),
+    current_user: dict = Depends(get_current_user),
+):
+    """列出队列，支持按专项与启停状态筛选，返回实时已占并发与剩余可用配额。"""
+    queues = await async_query(
+        "SELECT * FROM task_queues "
+        "ORDER BY COALESCE(is_default_for_specialty, 0) DESC, "
+        "COALESCE(priority, 0) DESC, created_at DESC",
+        (),
+    )
+    wanted = normalize_specialty(specialty) or normalize_specialty(domain)
+    if wanted:
+        queues = [q for q in queues if queue_matches_specialty(q, wanted)]
+    if enabled_only:
+        queues = [
+            q for q in queues
+            if int(q.get("enabled") if q.get("enabled") is not None else 1) == 1
+        ]
+    counts, conc_stats = await _counts_and_concurrency_by_queue()
     totals = await _totals_by_queue()
-    return [_queue_info(q, counts, totals) for q in queues]
+    return [_queue_info(q, counts, totals, conc_stats) for q in queues]
+
+
+@router.get("/recommend", response_model=QueueRecommendResponse)
+async def recommend_queue(
+    specialty: Optional[str] = Query(default=None, description="目标专项（如 finance/frontend/search/general）"),
+    domain: Optional[str] = Query(default=None, description="specialty 兼容别名"),
+    required_concurrency: int = Query(default=1, ge=1, description="待提交任务所需并发量"),
+    include_general_fallback: bool = Query(default=True, description="无专属队列时是否回退通用队列"),
+    current_user: dict = Depends(get_current_user),
+):
+    """按专项与实时剩余配额推荐最优队列（仅选已启用且未暂停队列）。"""
+    wanted = normalize_specialty(specialty) or normalize_specialty(domain)
+    queues = await async_query("SELECT * FROM task_queues ORDER BY created_at DESC", ())
+    counts, conc_stats = await _counts_and_concurrency_by_queue()
+    totals = await _totals_by_queue()
+    ordered, fallback_used, reason = select_recommended_queues(
+        queues,
+        conc_stats,
+        specialty=wanted,
+        required_concurrency=required_concurrency,
+        include_general_fallback=include_general_fallback,
+    )
+    items = [_queue_info(q, counts, totals, conc_stats) for q in ordered]
+    return QueueRecommendResponse(
+        specialty=wanted,
+        required_concurrency=required_concurrency,
+        fallback_used=fallback_used,
+        reason=reason,
+        recommended=items[0] if items else None,
+        candidates=items,
+    )
 
 
 @router.get("/check-id/{queue_id}")
@@ -125,15 +261,26 @@ async def check_queue_id(queue_id: str, current_user: dict = Depends(get_current
     return {"id": queue_id, "available": existing is None}
 
 
+@router.get("/{queue_id}", response_model=QueueInfo)
+async def get_queue(queue_id: str, current_user: dict = Depends(get_current_user)):
+    """查询单个队列详情及实时并发配额占用。"""
+    row = await async_query_one("SELECT * FROM task_queues WHERE id = ?", (queue_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail=f"队列 '{queue_id}' 不存在")
+    counts, conc_stats = await _counts_and_concurrency_by_queue()
+    totals = await _totals_by_queue()
+    return _queue_info(row, counts, totals, conc_stats)
+
+
 @router.post("", response_model=QueueInfo)
 async def create_queue(
     queue: QueueCreate,
     current_user: dict = Depends(get_current_user)
 ):
     """
-    创建新队列
+    创建新队列（支持专项归属、软隔离并发配额 max_concurrency、启停状态、优先级与专项默认标记）。
 
-    所有用户均可创建队列，队列ID必须唯一（重复时返回 400）
+    所有用户均可创建队列，队列ID必须唯一（重复时返回 400）。
     """
     existing = await async_query_one(
         "SELECT id FROM task_queues WHERE id = ?",
@@ -143,33 +290,64 @@ async def create_queue(
     if existing:
         raise HTTPException(status_code=400, detail=f"队列名称已存在，请更换")
 
+    max_concurrency = _validate_max_concurrency(queue.max_concurrency)
+    if queue.max_concurrent is not None:
+        max_concurrent = max(1, int(queue.max_concurrent))
+    elif max_concurrency is not None:
+        max_concurrent = max(1, global_max_concurrent())
+    else:
+        max_concurrent = 1
+
+    primary_specialty, specialties = normalize_specialties(
+        specialty=queue.specialty,
+        specialties=queue.specialties,
+        domain=queue.domain,
+    )
+    is_default = 1 if (queue.is_default_for_specialty and primary_specialty) else 0
+    enabled = 1 if queue.enabled else 0
+    priority = int(queue.priority or 0)
+    tail_percent = _clamp_tail_percent(queue.tail_skip_percent)
+
+    if is_default and primary_specialty:
+        await async_db_execute(
+            "UPDATE task_queues SET is_default_for_specialty = 0 WHERE specialty = ?",
+            (primary_specialty,),
+        )
+
     now = datetime.now().isoformat()
     await async_db_execute(
         """
         INSERT INTO task_queues
             (id, name, max_concurrent, description, tail_skip_enabled, tail_skip_percent,
-             created_by, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             specialty, specialties_json, max_concurrency, enabled, priority,
+             is_default_for_specialty, paused, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
         """,
-        (queue.id, queue.name or queue.id, max(1, queue.max_concurrent),
+        (queue.id, queue.name or queue.id, max_concurrent,
          queue.description, 1 if queue.tail_skip_enabled else 0,
-         _clamp_tail_percent(queue.tail_skip_percent),
+         tail_percent, primary_specialty, json.dumps(specialties, ensure_ascii=False),
+         max_concurrency, enabled, priority, is_default,
          current_user.get('username'), now, now)
     )
 
-    return QueueInfo(
-        id=queue.id,
-        name=queue.name or queue.id,
-        max_concurrent=max(1, queue.max_concurrent),
-        effective_concurrent=effective_concurrent(queue.max_concurrent),
-        description=queue.description,
-        tail_skip_enabled=queue.tail_skip_enabled,
-        tail_skip_percent=_clamp_tail_percent(queue.tail_skip_percent),
-        created_by=current_user.get('username'),
-        created_at=now,
-        active_tasks=0,
-        queued_tasks=0
-    )
+    row = {
+        "id": queue.id,
+        "name": queue.name or queue.id,
+        "max_concurrent": max_concurrent,
+        "description": queue.description,
+        "tail_skip_enabled": 1 if queue.tail_skip_enabled else 0,
+        "tail_skip_percent": tail_percent,
+        "specialty": primary_specialty,
+        "specialties_json": json.dumps(specialties, ensure_ascii=False),
+        "max_concurrency": max_concurrency,
+        "enabled": enabled,
+        "paused": 0,
+        "priority": priority,
+        "is_default_for_specialty": is_default,
+        "created_by": current_user.get('username'),
+        "created_at": now,
+    }
+    return _queue_info(row, {}, {}, {})
 
 
 @router.patch("/{queue_id}", response_model=QueueInfo)
@@ -178,26 +356,94 @@ async def update_queue(
     patch: QueueUpdate,
     current_user: dict = Depends(require_operator),
 ):
-    """更新队列设置（长尾跳过等）。
+    """更新队列设置（长尾跳过、专项归属、软隔离配额、启停状态、优先级、专项默认标记等）。
 
     只允许更新已存在的队列；字段为 None 表示不改。改完立即生效——
-    调度器每次抢占都会重新读任务队列行，无需重启或重新入队。
+    若本次变更可能解除排队阻塞（提高配额、启用队列、取消暂停等），自动触发一次调度。
     """
     row = await async_query_one("SELECT * FROM task_queues WHERE id = ?", (queue_id,))
     if not row:
         raise HTTPException(status_code=404, detail=f"队列 '{queue_id}' 不存在")
 
     fields = {}
+    should_reschedule = False
     if patch.name is not None:
         fields["name"] = patch.name or queue_id
     if patch.max_concurrent is not None:
-        fields["max_concurrent"] = max(1, patch.max_concurrent)
+        new_slots = max(1, int(patch.max_concurrent))
+        fields["max_concurrent"] = new_slots
+        if new_slots > int(row.get("max_concurrent") or 1):
+            should_reschedule = True
     if patch.description is not None:
         fields["description"] = patch.description
     if patch.tail_skip_enabled is not None:
         fields["tail_skip_enabled"] = 1 if patch.tail_skip_enabled else 0
+        if patch.tail_skip_enabled:
+            should_reschedule = True
     if patch.tail_skip_percent is not None:
         fields["tail_skip_percent"] = _clamp_tail_percent(patch.tail_skip_percent)
+
+    if patch.max_concurrency is not None:
+        new_cap = _validate_max_concurrency(patch.max_concurrency)
+        old_cap = parse_max_concurrency(row.get("max_concurrency"))
+        fields["max_concurrency"] = new_cap
+        if new_cap is None or old_cap is None or new_cap > old_cap:
+            should_reschedule = True
+
+    if patch.enabled is not None:
+        new_enabled = 1 if patch.enabled else 0
+        fields["enabled"] = new_enabled
+        if new_enabled == 1 and int(row.get("enabled") if row.get("enabled") is not None else 1) == 0:
+            should_reschedule = True
+
+    if patch.paused is not None:
+        new_paused = 1 if patch.paused else 0
+        fields["paused"] = new_paused
+        if new_paused == 0 and int(row.get("paused") or 0) == 1:
+            should_reschedule = True
+
+    if patch.priority is not None:
+        fields["priority"] = int(patch.priority)
+
+    cur_primary, cur_specs = parse_queue_specialties(row)
+    if patch.specialty is not None or patch.domain is not None or patch.specialties is not None:
+        eff_specialty = (
+            patch.specialty if patch.specialty is not None
+            else (patch.domain if patch.domain is not None else cur_primary)
+        )
+        eff_specialties = patch.specialties if patch.specialties is not None else (
+            [] if (patch.specialty is not None and not patch.specialty.strip() and not patch.domain)
+            else cur_specs
+        )
+        # 若调用方显式更新了主专项且未传 specialties，保证新主专项排在列表首位
+        if patch.specialties is None and (patch.specialty is not None or patch.domain is not None):
+            new_primary = normalize_specialty(eff_specialty)
+            eff_specialties = [s for s in eff_specialties if s != cur_primary] if cur_primary else eff_specialties
+            if new_primary:
+                eff_specialties = [new_primary] + [s for s in eff_specialties if s != new_primary]
+            primary_specialty, specialties = normalize_specialties(
+                specialty=new_primary, specialties=eff_specialties
+            )
+        else:
+            primary_specialty, specialties = normalize_specialties(
+                specialty=eff_specialty,
+                specialties=eff_specialties,
+                domain=patch.domain,
+            )
+        fields["specialty"] = primary_specialty
+        fields["specialties_json"] = json.dumps(specialties, ensure_ascii=False)
+    else:
+        primary_specialty = cur_primary
+
+    if patch.is_default_for_specialty is not None:
+        is_def = 1 if (patch.is_default_for_specialty and primary_specialty) else 0
+        fields["is_default_for_specialty"] = is_def
+        if is_def and primary_specialty:
+            await async_db_execute(
+                "UPDATE task_queues SET is_default_for_specialty = 0 "
+                "WHERE specialty = ? AND id != ?",
+                (primary_specialty, queue_id),
+            )
 
     if fields:
         fields["updated_at"] = datetime.now().isoformat()
@@ -209,9 +455,21 @@ async def update_queue(
 
     merged = dict(row)
     merged.update(fields)
-    counts = await _counts_by_queue()
+    if (
+        should_reschedule
+        and int(merged.get("enabled") if merged.get("enabled") is not None else 1) == 1
+        and int(merged.get("paused") or 0) == 0
+    ):
+        asyncio.create_task(schedule_queue(queue_id))
+        try:
+            from ..services.chain_scheduler import wake_batches_for_queue
+            wake_batches_for_queue(queue_id)
+        except Exception:
+            pass
+
+    counts, conc_stats = await _counts_and_concurrency_by_queue()
     totals = await _totals_by_queue()
-    return _queue_info(merged, counts, totals)
+    return _queue_info(merged, counts, totals, conc_stats)
 
 @router.get("/{queue_id}/tasks", response_model=List[QueueTaskItem])
 async def list_queue_tasks(
@@ -405,9 +663,11 @@ async def stop_all_queue_tasks(
     不影响正在运行的任务，也不删除任务 —— 只是让它们退出排队，
     之后可以再通过「启动队列」或单个「启动」重新入队。
     """
-    queue = await async_query_one("SELECT id FROM task_queues WHERE id = ?", (queue_id,))
+    queue = await async_query_one("SELECT id, enabled FROM task_queues WHERE id = ?", (queue_id,))
     if not queue:
         raise HTTPException(status_code=404, detail=f"队列 '{queue_id}' 不存在")
+    if int(queue.get("enabled") if queue.get("enabled") is not None else 1) == 0:
+        raise HTTPException(status_code=400, detail=f"队列 '{queue_id}' 已停用，请先启用后再启动")
 
     pending = await async_query(
         "SELECT id FROM task_instances WHERE queue_id = ? AND status = 'queued'",
@@ -438,9 +698,11 @@ async def start_all_queue_tasks(
     """
     from ..services.queue_scheduler import schedule_queue
 
-    queue = await async_query_one("SELECT id FROM task_queues WHERE id = ?", (queue_id,))
+    queue = await async_query_one("SELECT id, enabled FROM task_queues WHERE id = ?", (queue_id,))
     if not queue:
         raise HTTPException(status_code=404, detail=f"队列 '{queue_id}' 不存在")
+    if int(queue.get("enabled") if queue.get("enabled") is not None else 1) == 0:
+        raise HTTPException(status_code=400, detail=f"队列 '{queue_id}' 已停用，请先启用后再启动")
 
     starters = await async_query(
         "SELECT id FROM task_instances "

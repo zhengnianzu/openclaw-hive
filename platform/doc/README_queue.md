@@ -541,3 +541,15 @@ cd platform && python -m unittest discover -s test -p "test_queue_scheduler.py" 
 
 **回归提示**:把 `OCCUPYING_STATUSES` 改回 `("running",)`,上述串行相关用例会失败 4 条 ——
 可用于确认测试有鉴别力(已实测)。
+
+---
+
+## 十、专项软隔离队列扩展（TEAM-245 · 1.2 & A5）
+
+为满足不同专项（金融 / 前端 / 搜索 / 通用）的差异化资源配额管理，`task_queues` 幂等扩展以下列（历史库自动 `ALTER TABLE` 平滑升级）：
+
+- `specialty` / `specialties_json`：专项归属标签（自动归一化 `金融→finance`、`前端→frontend`、`搜索→search`、`通用→general`）；
+- `max_concurrency`：软隔离逻辑并发配额上限（`NULL/0` 保持既有 `max_concurrent` 实例槽位模式；正整数开启按队列累计活跃 `concurrent_num` 总和限流，支持同一管线多微批共享配额、超出时有序排队不超发、释放后连续放行）；
+- `enabled` / `priority` / `is_default_for_specialty`：启停开关、推荐优先级与专项默认队列标记。
+
+扩展接口：`GET /api/queues?specialty=&enabled_only=`、`GET /api/queues/recommend`、`GET /api/queues/{id}`，以及 `POST/PATCH /api/queues` 全部返回实时 `active_concurrency` / `queued_concurrency` / `available_concurrency`。单测见 `platform/test/test_specialty_queues.py`，完整设计见 `docs/architecture/hive-specialty-soft-queues.md`。
