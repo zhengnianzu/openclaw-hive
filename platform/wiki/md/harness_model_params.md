@@ -1,9 +1,25 @@
+---
+title: Harness 模型参数调整手册
+category: 平台使用
+tags:
+- 配置
+summary: ' 面向平台使用者：如何在不同 harness 的模型配置文件里调整**上下文长度、推理强度、单轮输出 token 上限、上下文压缩阈值**'
+linked_entity_type: harness_config
+linked_entity_key: 默认
+is_pinned: true
+sort_order: 100
+author: admin
+updated_by: admin
+created_at: '2026-12-24T19:28:36.108451'
+updated_at: '2026-12-24T19:28:41.897502'
+---
+
 # Harness 模型参数调整手册
 
 > 面向平台使用者：如何在不同 harness 的模型配置文件里调整**上下文长度、推理强度、单轮输出 token 上限、上下文压缩阈值**。
 > 覆盖目录：`platform/settings/harness/<type>/harness-<id>/<版本>/`（方案版本快照）与 `platform/settings/` 下的全局模板。
 
----
+***
 
 ## 一、 修改流程（平台 UI）
 
@@ -14,8 +30,7 @@
 
 > **发布前格式校验**：发布时会逐个校验快照里的 JSON / TOML / YAML。
 
----
-
+***
 
 ## 二、逐 harness 说明
 
@@ -52,7 +67,7 @@
 
 > `contextWindow` 必须 ≤ 模型真实窗口；`maxTokens` 是单轮输出上限，不是窗口。两者之和不要超过网关允许的请求上限。
 
----
+***
 
 ### 2. taichu
 
@@ -86,12 +101,11 @@
 
 **调参约束**
 
-- `trigger_tokens` < `window_tokens - reserve_tokens`
-- `keep_recent_tokens` 建议不超过 `active_limit_tokens` 的 1/4
-- 平台强制 `wire_protocol=chat-completions`；`max_tokens` 写在模型级别
+* `trigger_tokens` < `window_tokens - reserve_tokens`
+* `keep_recent_tokens` 建议不超过 `active_limit_tokens` 的 1/4
+* 平台强制 `wire_protocol=chat-completions`；`max_tokens` 写在模型级别
 
-
----
+***
 
 ### 3. grok
 
@@ -109,7 +123,7 @@ api_backend = "messages"
 auto_compact_threshold_percent = 85   # ④ 上下文占用 85% 触发压缩
 ```
 
----
+***
 
 ### 4. codex
 
@@ -138,7 +152,7 @@ wire_api = "responses"
 # stream_idle_timeout_ms = 3600000           # 流式空闲超时（默认 60 分钟）
 ```
 
----
+***
 
 ### 5. claude-code
 
@@ -160,9 +174,9 @@ wire_api = "responses"
 }
 ```
 
-- **上下文长度**：由模型本身决定，`cc_settings.json` 不提供窗口字段；需要更长窗口时换用对应模型 id。
+* **上下文长度**：由模型本身决定，`cc_settings.json` 不提供窗口字段；需要更长窗口时换用对应模型 id。
 
----
+***
 
 ### 6. dsh
 
@@ -197,7 +211,7 @@ dsh-compaction-basic:
 
 ```
 
----
+***
 
 ### 7. hermes
 
@@ -223,8 +237,7 @@ compression:                        # ④ 上下文压缩
   protect_first_n: 3                #    保留最前 3 条
 ```
 
-
----
+***
 
 ### 8. opencode
 
@@ -259,7 +272,7 @@ compression:                        # ④ 上下文压缩
 
 **注意**：平台创建实例时会把模型条目**合并**写入（保留模板里同一 model id 的 `limit` 等字段）。模板里的模型 key 与创建页填的模型 id **保持一致**，`limit` 才会生效。
 
----
+***
 
 ### 9. pi
 
@@ -300,11 +313,11 @@ pi 需要两份文件，位于同一目录（沙箱内 `/home/ma-user/.pi/agent/
 
 **平台行为**
 
-- `pi_settings.json` 属于**可选配置文件**，在工作台的 **Runtime（配置）组**显示，默认「未初始化」。
-- 需要时手动初始化（模板：`settings/pi_settings.json`），保存后随「创建版本」一起进入快照。
-- 创建实例时复制为 `settings.json`，上传到沙箱 `~/.pi/agent/settings.json`。
+* `pi_settings.json` 属于**可选配置文件**，在工作台的 **Runtime（配置）组**显示，默认「未初始化」。
+* 需要时手动初始化（模板：`settings/pi_settings.json`），保存后随「创建版本」一起进入快照。
+* 创建实例时复制为 `settings.json`，上传到沙箱 `~/.pi/agent/settings.json`。
 
----
+***
 
 ### 10. jiuwenswarm 系列
 
@@ -332,5 +345,3 @@ context_engine_config:
     enabled: false
     trigger_context_ratio: 0.8
 ```
-
-

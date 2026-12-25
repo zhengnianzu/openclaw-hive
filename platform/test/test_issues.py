@@ -149,10 +149,8 @@ class TransitionTest(IssueTestBase):
 class DirectResolveTest(IssueTestBase):
     def test_open_can_go_directly_to_verified_with_root_cause(self):
         iid = r.create_issue(IssueCreate(title="t", severity="P0"), VIEWER)["id"]
-        with self.assertRaises(HTTPException):
-            r.transition_issue(iid, IssueTransition(to_status="verified"), OPERATOR)
         d = r.transition_issue(
-            iid, IssueTransition(to_status="verified", root_cause="r", resolution="s"), OPERATOR
+            iid, IssueTransition(to_status="verified"), OPERATOR
         )
         self.assertEqual(d.status, "verified")
         self.assertIsNotNone(d.verified_at)

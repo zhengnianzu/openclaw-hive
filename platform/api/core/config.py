@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     # config.py -> core -> api -> platform -> openclaw-hive
     HIVE_ROOT: str = str(Path(__file__).resolve().parent.parent.parent.parent)
     DB_PATH: str = ""
+    ISSUE_DB_PATH: str = ""
     OBSUTIL_PATH: str = ""
     OBS_BUCKET: str = "obs://rl-agentdata"
     CONFIG_TEMPLATE: str = ""

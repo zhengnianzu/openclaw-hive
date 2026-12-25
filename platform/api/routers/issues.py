@@ -14,7 +14,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from ..core.database import get_connection
+from ..services.issue_store import get_issue_connection as get_connection, ensure_issue_db
 from ..core.security import get_current_user, require_admin, require_operator
 from ..models.issue import (
     CATEGORIES,
@@ -410,8 +410,8 @@ def transition_issue(issue_id: int, req: IssueTransition, user: dict = Depends(r
             )
         root_cause = req.root_cause.strip() or issue["root_cause"]
         resolution = req.resolution.strip() or issue["resolution"]
-        if req.to_status in ("resolved", "verified") and (not root_cause or not resolution):
-            raise HTTPException(status_code=400, detail="标记为已解决前必须填写根因和解决说明")
+        if req.to_status == "resolved" and (not root_cause or not resolution):
+            raise HTTPException(status_code=400, detail="标记为待验证前必须填写根因和解决说明")
         if req.to_status == "closed" and not issue["retro_completed_at"]:
             raise HTTPException(status_code=400, detail="关闭前必须完成闭环复盘")
         sets = ["status = ?", "updated_at = CURRENT_TIMESTAMP"]
