@@ -1,10 +1,8 @@
 # -*- coding: utf-8 -*-
 """沙箱产物浏览端点（实例详情「工作区」tab）。
 
-**读路径全部走本地磁盘，零 obsutil 调用。** 产物由 offline/output_worker.py 的
-`_consume_artifacts` 全量预下载到 `OUTPUT_CACHE/<batch>/<leaf>/`，这里只做遍历、
-读取与预览。唯一会触发 OBS 的是 `POST /request`（running 实例按需下载），
-它只写一行 pending，真正的下载在 worker 进程里做。
+读路径只访问本地磁盘。用户主动请求交付物时，未下载的任务进入 Worker 队列，
+已下载的任务仅从本地缓存补充 Roller 产物，不重置下载状态。
 
 安全：
   - 所有路径过 `clean_rel` + `safe_join`（realpath 包含性校验），拒绝 `..`/反斜杠/NUL。
@@ -14,6 +12,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Optional
 
@@ -315,10 +314,7 @@ async def request_artifact_download(
     task: str = Query(...),
     user: dict = Depends(require_operator),
 ):
-    """把某 task 排进产物下载队列（worker 下一轮消费）。
-
-    running 实例不自动下载，用户点开工作区时才走这里。
-    """
+    """请求单个任务的交付物。已下载的任务只补充本地结果。"""
     insts = await async_query("SELECT * FROM task_instances WHERE id=?", (instance_id,))
     if not insts:
         raise HTTPException(status_code=404, detail="实例不存在")
@@ -347,15 +343,9 @@ async def request_artifact_download(
                 detail="该实例暂无已完成的可下载 task"
                        "（complete.jsonl 为空/取不到，或该 task 尚未跑完）")
 
-    cur = rows[0]
-    status = cur["artifacts_status"]
-    if status == "downloading":
-        return {"task": task, "status": "downloading"}
-    if status == "done":
-        return {"task": task, "status": "done"}
-
-    await async_execute(lambda: _requeue_artifact(instance_id, task_name))
-    return {"task": task, "status": "queued"}
+    # 缓存转换涉及磁盘读写，不能占用事件循环或数据库线程池。
+    status = await asyncio.to_thread(_requeue_artifact, instance_id, task_name)
+    return {"task": task, "status": status}
 
 
 @router.post("/{instance_id}/request-batch")
@@ -371,9 +361,7 @@ async def request_artifact_download_batch(
     但用户常常要的是「把这一页看到的任务都下下来」，逐个 POST /request
     要发几十个请求。这里一次收一个列表。
 
-    与单 task 入口完全同口径：复用 `_requeue_artifact`，置
-    artifact_state='queued' + artifact_priority=100（实时车道），
-    由 deep-realtime worker 2 秒内领走。
+    与单 task 入口共用缓存判断，只有真正需要下载的任务才入队。
 
     上限 500：再多就该用整实例的背景补全，而不是让一个请求写几万行。
     """
@@ -388,13 +376,19 @@ async def request_artifact_download_batch(
         raise HTTPException(status_code=400,
                             detail=f"一次最多 500 个 task（收到 {len(uniq)}）")
 
-    def _queue_all() -> int:
+    def _queue_all() -> dict:
+        queued = 0
+        errors = {}
         for name in uniq:
-            _requeue_artifact(instance_id, name)
-        return len(uniq)
+            try:
+                if _requeue_artifact(instance_id, name) == "queued":
+                    queued += 1
+            except HTTPException as exc:
+                errors[name] = exc.detail
+        status = "queued" if queued else "failed" if errors else "done"
+        return {"instance_id": instance_id, "queued": queued, "status": status, "errors": errors}
 
-    n = await async_execute(_queue_all)
-    return {"instance_id": instance_id, "queued": n, "status": "queued"}
+    return await asyncio.to_thread(_queue_all)
 
 
 def _complete_jsonl_count(inst: dict) -> int:
@@ -515,8 +509,8 @@ def _mirror_discovered(conn, instance_id: str, config_names: list[str]) -> None:
     )
 
 
-def _requeue_artifact(instance_id: str, task: str) -> None:
-    """把某 task 排进产物下载队列（shallow_queue 的 artifact 维）。
+def _requeue_artifact(instance_id: str, task: str) -> str:
+    """已下载的任务只读缓存，其他任务排进产物下载队列。
 
     队列已从 task_traj_records 迁到 shallow_queue.artifact_state：
     发现由 task_tracker 在 complete.jsonl 增量读时完成，worker 只负责领取下载。
@@ -528,6 +522,28 @@ def _requeue_artifact(instance_id: str, task: str) -> None:
     from ..core.database import get_connection
     leaf = task.strip("/")
     config_name = leaf if leaf.endswith(".json") else leaf + ".json"
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT artifacts_status FROM task_traj_records "
+            "WHERE instance_id=? AND traj_name=?", (instance_id, leaf)
+        ).fetchone()
+        if row and row["artifacts_status"] == "downloading":
+            return "downloading"
+        cached = row and row["artifacts_status"] == "done"
+        if cached:
+            from offline.output_worker import (
+                _export_roller_artifacts, _instance_by_id, _instance_harness_type, _make_obs_base_for,
+            )
+            inst = _instance_by_id(conn, instance_id)
+    if cached:
+        # 已下载的任务只做格式转换，不经过下载函数。
+        try:
+            task_dir = store.task_local_dir(_cache_subdir(_make_obs_base_for(inst), leaf))
+            _export_roller_artifacts(task_dir, _instance_harness_type(inst))
+        except (OSError, ValueError, ImportError) as exc:
+            raise HTTPException(status_code=409, detail=f"Roller 转换失败：{exc}") from exc
+        return "done"
+
     with get_connection() as conn:
         # 用户显式点击：重置重试计数与退避，突破 max_attempts 的死行。
         # artifact_priority=100 写的是**产物维自己的**车道号，不是 priority ——
@@ -553,3 +569,4 @@ def _requeue_artifact(instance_id: str, task: str) -> None:
             "WHERE instance_id=? AND traj_name=? AND artifacts_status<>'downloading'",
             (ARTIFACT_PRIORITY_USER, instance_id, leaf))
         conn.commit()
+    return "queued"
