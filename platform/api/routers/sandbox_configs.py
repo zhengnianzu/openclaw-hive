@@ -5,13 +5,15 @@
   global + sandbox + sandbox_namespace + s3）。
 - 菜单里的每一条「沙箱配置」= 一个派生文件 settings/sandbox/<type>_<id>.yaml。
   由对应模板（linux.yaml / windows.yaml）复制而来，并按界面上的字段改写。
-- 创建任务时，把该派生文件的这些段整段替换进实例的 config.yaml；
-  唯一例外是 sandbox.<key>.sandbox.env —— 以 harness 模板里的定义为准，
-  同名覆盖、独有追加（见 apply_sandbox_to_config）。
+- 创建任务时，以实例的 harness 配置为模板，把派生文件的这些段按 key 叠加：
+  同名覆盖、不存在追加，模板独有的键保留；
+  sandbox.<key>.sandbox.env 按 name 合并（沙箱配置同名覆盖、独有追加），
+  见 apply_sandbox_to_config。
 
 DB 的 sandbox_configs 表只是索引：id / name / type / sandbox_key / file / is_default / enabled。
 不存资源、环境变量等业务字段——那些以文件为准，避免两处真相。
 """
+import copy
 import json
 import os
 import re
@@ -273,12 +275,12 @@ def _apply_summary(cfg: dict, sandbox_key: str, data: dict) -> dict:
 
 
 # ============================================================================
-# 任务侧：把派生文件的沙箱段整段替换进实例 config.yaml
-# （唯一例外：sandbox.<key>.sandbox.env 以 harness 模板定义为准，见
-#   apply_sandbox_to_config 里的 env 合并。）
+# 任务侧：以 harness 配置为模板，把派生文件的沙箱段按 key 叠加进实例
+# config.yaml（同名覆盖、不存在追加；env 按 name 合并，见
+#  apply_sandbox_to_config。）
 # ============================================================================
 
-# 从派生文件整段搬进实例 config.yaml 的顶层键，**顺序即写入 config.yaml 的顺序**：
+# 从派生文件叠加进实例 config.yaml 的顶层键，**顺序即写入 config.yaml 的顺序**：
 #   前 5 个 = 沙箱配置；run_config = 运行任务配置，始终排在最后。
 CONFIG_SECTION_ORDER = ("global", "sandbox", "sandbox_id_prefix", "sandbox_namespace", "s3", "run_config")
 SANDBOX_SECTIONS = CONFIG_SECTION_ORDER[:5]          # 沙箱配置部分
@@ -292,6 +294,7 @@ def reorder_sections(base, sections: dict = None):
 
     base 里原有的键全部保留（含 run_config），sections 只做覆盖、不做删除。
     未列在 CONFIG_SECTION_ORDER 里的其它顶层键原样保留。
+    sections 由 apply_sandbox_to_config 预先按「模板 + 沙箱配置」叠加好。
     """
     merged = {k: base[k] for k in base.keys()}     # 以 base 为底
     if sections:
@@ -322,63 +325,85 @@ def rewrite_config_sections(base, sections: dict = None):
     return base
 
 
-def _template_env_for_key(base, sandbox_key: str) -> list:
-    """从 harness 模板（base，OmegaConf）里取 sandbox.<key>.sandbox.env 列表。
+def _deep_overlay(base, overlay):
+    """以 harness 配置为模板（base），叠加沙箱配置（overlay）。
 
-    返回纯 Python dict 的列表（便于和派生文件解析出的 env 合并）。
-    模板里没有该 sandbox key 或没有 env 时返回空列表——
-    例如模板只定义了 x86_cpu，而本次选了 windows 沙箱配置，此时
-    x86 模板 env 不应混进 windows 沙箱，跳过合并。
+    - dict：同名键递归合并；
+    - 其他类型（标量 / list）：overlay 存在则整体覆盖；
+    - overlay 独有的键追加，base 独有的键保留。
     """
-    node = OmegaConf.select(base, f"sandbox.{sandbox_key}.sandbox.env")
-    if node is None:
-        return []
-    try:
-        plain = OmegaConf.to_container(node, resolve=True)
-    except Exception:
-        return []
-    if not isinstance(plain, list):
-        return []
-    return [dict(item) for item in plain if isinstance(item, dict)]
+    if isinstance(base, dict) and isinstance(overlay, dict):
+        merged = {key: copy.deepcopy(value) for key, value in base.items()}
+        for key, value in overlay.items():
+            if key in merged:
+                merged[key] = _deep_overlay(merged[key], value)
+            else:
+                merged[key] = copy.deepcopy(value)
+        return merged
+    return copy.deepcopy(overlay)
 
 
-def _merge_env(sandbox_env: list, harness_env: list) -> list:
-    """env 合并：harness 模板定义为准，同名覆盖、独有追加。
+def _merge_env(base_env: list, override_env: list) -> list:
+    """env 合并：base 为底；override 同名覆盖、独有追加。
 
-    - 同名变量：harness 模板的 value 覆盖沙箱配置里的（覆盖在原有位置，
-      保持沙箱配置的变量顺序不变）；
-    - 模板独有的变量：追加到列表末尾。
+    - 同名变量：override 的 value 覆盖 base 里的（覆盖在原有位置，
+      保持 base 的变量顺序不变）；
+    - override 独有的变量：追加到列表末尾；
     - 非字典形态的条目（历史脏数据）原样保留，不参与同名判断。
     """
     merged = [dict(item) if isinstance(item, dict) else item
-              for item in (sandbox_env or [])]
+              for item in (base_env or [])]
     name_index = {
         item["name"]: pos for pos, item in enumerate(merged)
         if isinstance(item, dict) and item.get("name")}
-    for entry in (harness_env or []):
-        name = entry.get("name")
+    for entry in (override_env or []):
+        name = entry.get("name") if isinstance(entry, dict) else None
         if name and name in name_index:
             merged[name_index[name]] = dict(entry)
         else:
             if name:
                 name_index[name] = len(merged)
-            merged.append(dict(entry))
+            merged.append(dict(entry) if isinstance(entry, dict) else entry)
+    return merged
+
+
+def _merge_sandbox_section(base_sandbox, overlay_sandbox):
+    """sandbox 段深度叠加；env 例外，按 name 合并（沙箱配置同名覆盖）。"""
+    base_sandbox = base_sandbox if isinstance(base_sandbox, dict) else {}
+    overlay_sandbox = overlay_sandbox if isinstance(overlay_sandbox, dict) else {}
+    merged = _deep_overlay(base_sandbox, overlay_sandbox)
+    for key, block in overlay_sandbox.items():
+        if not isinstance(block, dict):
+            continue
+        inner = block.get("sandbox")
+        if not isinstance(inner, dict) or "env" not in inner:
+            continue
+        base_inner = ((base_sandbox.get(key) or {}).get("sandbox") or {})
+        target = merged.get(key)
+        if not isinstance(target, dict):
+            continue
+        target_sandbox = target.setdefault("sandbox", {})
+        if not isinstance(target_sandbox, dict):
+            continue
+        target_sandbox["env"] = _merge_env(
+            base_inner.get("env") or [], inner.get("env") or [])
     return merged
 
 
 def apply_sandbox_to_config(base, row: dict):
-    """把沙箱配置对应的派生文件里的沙箱段，整段替换进 base（实例 config.yaml）。
+    """把沙箱配置对应的派生文件叠加进 base（实例 config.yaml）。
 
     base 是 OmegaConf 的 DictConfig（已从 harness 模板加载）。
     返回实际使用的 sandbox_key。
 
-    写入规则：先按 CONFIG_SECTION_ORDER 重建顶层顺序（global/sandbox/sandbox_id_prefix/
-    sandbox_namespace/s3 在前，run_config 在最后），再整体替换 base 的顶层键。
+    写入规则：harness 配置是模板，沙箱配置按 key 叠加——同名覆盖、
+    不存在追加，模板独有的键保留。顶层顺序仍按 CONFIG_SECTION_ORDER
+    重建（global/sandbox/sandbox_id_prefix/sandbox_namespace/s3 在前，
+    run_config 在最后）。
 
-    例外——env 以 harness 模板为准：整段替换会丢掉 harness 模板里
-    sandbox.<key>.sandbox.env 定义的运行所需变量（如 IMAGE_READING /
-    VL_API_URL 等），所以替换前先取出模板里该 key 的 env，同名变量用
-    模板值覆盖派生文件里的，模板独有的追加到末尾。
+    env 例外：env 是 [{name, value}] 列表，按 name 合并——沙箱配置同名
+    变量覆盖模板值，沙箱配置独有变量追加，模板独有变量保留（如
+    IMAGE_READING / VL_API_URL 等运行所需变量不会因叠加而丢失）。
 
     注意：镜像**不在这里处理**。镜像独立于沙箱配置，由 apply_image() 统一写当前实例。
     """
@@ -392,18 +417,22 @@ def apply_sandbox_to_config(base, row: dict):
             detail=f"沙箱文件 {os.path.basename(path)} 里没有 sandbox.{sandbox_key} 块",
         )
 
-    sections = {k: cfg[k] for k in SANDBOX_SECTIONS if k in cfg}
-    # sandbox_id_prefix 由任务表单决定（用户定稿），派生文件里的值不参与
-    sections.pop("sandbox_id_prefix", None)
-
-    # env 以 harness 模板定义为准：同名覆盖、独有追加（见函数 docstring）。
-    # 必须在 rewrite_config_sections 覆盖之前从 base 里取——重排后模板的
-    # sandbox 段已被派生文件的替换掉了。
-    harness_env = _template_env_for_key(base, sandbox_key)
-    if harness_env:
-        inner = ((sections.get("sandbox") or {}).get(sandbox_key) or {})
-        inner.setdefault("sandbox", {})["env"] = _merge_env(
-            (inner.get("sandbox") or {}).get("env"), harness_env)
+    sections = {}
+    for key in SANDBOX_SECTIONS:
+        if key not in cfg:
+            continue
+        # sandbox_id_prefix 由任务表单决定（用户定稿），派生文件里的值不参与
+        if key == "sandbox_id_prefix":
+            continue
+        node = base[key] if key in base else None
+        base_value = (
+            OmegaConf.to_container(node, resolve=True)
+            if OmegaConf.is_config(node) else copy.deepcopy(node)
+        )
+        if key == "sandbox":
+            sections[key] = _merge_sandbox_section(base_value, cfg[key])
+        else:
+            sections[key] = _deep_overlay(base_value, cfg[key])
 
     base.sandbox_active_key = sandbox_key      # 先就位，重排时才会被放到 s3 之后
     rewrite_config_sections(base, sections)
@@ -413,10 +442,10 @@ def apply_sandbox_to_config(base, row: dict):
 def apply_env_overrides(base, entries: list) -> list:
     """把工具配置的环境变量注入当前生效 sandbox key 的 env：同名覆盖、不存在追加。
 
-    base 是 OmegaConf 的 DictConfig（实例 config.yaml，已完成沙箱段替换与 harness
-    env 合并之后调用——用户显式填写的值优先级最高，覆盖两者合并出的结果）。
-    entries 为 [{name, value}] 纯 dict 列表。复用 _merge_env 的合并语义，
-    与 harness 模板 env 合成同一套规则，行为可预期。
+    base 是 OmegaConf 的 DictConfig（实例 config.yaml，已完成 harness 模板 +
+    沙箱配置叠加之后调用——用户显式填写的值优先级最高，覆盖两者合并出的结果）。
+    entries 为 [{name, value}] 纯 dict 列表。复用 _merge_env 的合并语义
+    （base 为底，同名覆盖、独有追加），与前面的 env 合成规则一致。
 
     返回实际写入的变量名列表（调用方打日志用）；base 无生效 sandbox 段
     （或 env 无法定位）时返回 []，不做任何修改。

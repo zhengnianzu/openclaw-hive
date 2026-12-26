@@ -37,9 +37,33 @@ PROBE_PREFIX = "__HIVE_LOG_EXPORT__"
 DEFAULT_CHUNK_BYTES = 256 * 1024
 DEFAULT_POLL_INTERVAL = 2.0
 MAX_POLL_INTERVAL = 10.0
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 # 单次探测的请求超时。沙箱关闭后探测会一直挂到这里才报错，之后由控制面给出
-# 准确结论，所以它只决定「发现异常」的延迟，不参与判定，无需对外可调。
-PROBE_TIMEOUT = 30.0
+# 准确结论，所以它只决定「发现异常」的延迟，不参与判定。
+# 需要时可临时用 HIVE_LOG_PROBE_TIMEOUT（秒）调大（例如 guest agent 较慢）。
+PROBE_TIMEOUT = _env_float("HIVE_LOG_PROBE_TIMEOUT", 30.0)
+# exec 通道的传输层失败会以 exit_code=-1 + stderr 文本返回（不会抛异常），
+# 必须和「探测脚本自己失败」区分开：前者是可重试的通道问题。
+_PROBE_TRANSPORT_STDERR_TOKENS = (
+    "<urlopen error",
+    "connection refused",
+    "remote end closed",
+    "connection reset",
+    "connection aborted",
+    "websocket",
+    "timed out",
+    "timeout",
+)
 # 探测失败但控制面没有确认沙箱终态时，持续退避重试。
 # 不能用重试次数推断沙箱死亡，否则网络抖动会让日志进程早于沙箱退出。
 UNREACHABLE_RETRY_DELAY = 2.0
@@ -328,9 +352,15 @@ async def _execute_probe(
 
     exit_code, stdout, stderr = _response_fields(result)
     if exit_code not in (None, 0):
-        raise LogExportError(
-            f"sandbox log probe failed: exit_code={exit_code}, stderr={stderr[-500:]}"
-        )
+        detail = f"exit_code={exit_code}, stderr={stderr[-500:]}"
+        lowered = (stderr or "").lower()
+        if exit_code == -1 and any(
+            token in lowered for token in _PROBE_TRANSPORT_STDERR_TOKENS
+        ):
+            # 通道断开/被对端关闭：交给 _read_chunk_with_retry 退避重试，
+            # 并由控制面判定沙箱是否真的没了（不能当成探测脚本失败直接退出）。
+            raise SandboxUnreachable(f"sandbox log probe transport failure: {detail}")
+        raise LogExportError(f"sandbox log probe failed: {detail}")
     return stdout
 
 

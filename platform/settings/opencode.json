@@ -1,6 +1,23 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "plugin": ["opencode-browser-plugin"],
+  "permission": {
+    "*": "allow",
+    "read": "allow",
+    "edit": "allow",
+    "bash": "allow",
+    "webfetch": "allow",
+    "websearch": "allow",
+    "external_directory": "allow",
+    "doom_loop": "allow",
+    "todowrite": "allow",
+    "glob": "allow",
+    "grep": "allow",
+    "list": "allow",
+    "task": "allow",
+    "skill": "allow",
+    "lsp": "allow"
+  },
   "provider": {
     "local-provider": {
       "npm": "@ai-sdk/anthropic",

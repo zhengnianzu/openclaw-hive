@@ -1416,10 +1416,11 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     # 代理上游的唯一来源，不再反向扫描不同格式的 harness 配置猜测 URL。
     base.run_config.task.model_base_url = (req.model_base_url or "").strip()
 
-    # --- 沙箱配置：把派生文件的沙箱段整段替换进 config.yaml ---
-    # 派生文件在 settings/sandbox/<type>_<id>.yaml，其 global/sandbox/sandbox_namespace/s3
-    # 整段覆盖到 base 上；唯一例外是 sandbox.<key>.sandbox.env——以 harness 模板
-    # 里的定义为准（同名覆盖、独有追加），避免丢掉该 harness 运行所需的变量。
+    # --- 沙箱配置：harness 配置为模板，派生文件按 key 叠加 ---
+    # 派生文件在 settings/sandbox/<type>_<id>.yaml，其 global/sandbox/
+    # sandbox_namespace/s3 叠加到 base 上：同名覆盖、不存在追加，模板独有的
+    # 键保留。sandbox.<key>.sandbox.env 按 name 合并——沙箱配置同名覆盖、
+    # 独有追加，模板独有变量保留，避免丢掉该 harness 运行所需的变量。
     # 未选沙箱配置时只重排顺序，内容用模板原样。
     sb_row = None
     if req.sandbox_config_id:
@@ -1483,7 +1484,7 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     # --- 环境变量配置：注入/覆盖生效沙箱的 env ---
     # 语义见 InstanceCreate 字段注释：空 = 不干预（沿用 harness 模板与沙箱配置
     # 合并出的 env）；填了 = 同名覆盖、不存在追加。必须放在 apply_sandbox_to_config
-    # 之后 —— 那一步会整段替换 sandbox 段，先注入会被覆盖掉。
+    # 之后 —— 那一步会叠加/覆盖 sandbox 段，先注入会被覆盖掉。
     tool_env = [_api_wait_env_override(req.api_wait_enabled)]
     if (req.serper_api_url or "").strip():
         tool_env.append(
