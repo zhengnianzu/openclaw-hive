@@ -192,6 +192,10 @@
         </el-table-column>
         <el-table-column prop="name" label="实例名称" min-width="160" show-overflow-tooltip resizable>
           <template #default="{row}">
+            <el-tag v-if="row.pipeline_run_id" size="small" effect="plain" style="margin-right:4px;cursor:pointer"
+              @click.stop="$router.push(`/pipeline-runs/${row.pipeline_run_id}`)">
+              流水线 #{{ row.pipeline_run_id }} · 阶段 {{ (row.pipeline_stage ?? 0) + 1 }}
+            </el-tag>
             <span>{{ row.name }}</span>
             <el-tooltip v-if="row.suffix_api_keys" content="模型 Key 带沙箱后缀（自部署模型归因）" placement="top">
               <span style="color:#f56c6c;margin-left:4px;cursor:help">✱</span>

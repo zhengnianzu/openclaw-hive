@@ -1335,7 +1335,8 @@ async def create_instance(req: InstanceCreate, user: dict = Depends(require_oper
     return await create_instance_impl(req, created_by=user["username"])
 
 
-async def create_instance_impl(req: InstanceCreate, created_by: str) -> InstanceInfo:
+async def create_instance_impl(req: InstanceCreate, created_by: str,
+                               pipeline_stage: Optional[dict] = None) -> InstanceInfo:
     """创建实例：只生成配置文件并入库，不做 OBS 下载，秒级返回。
 
     两个入口共用：前端的 POST /api/instances（created_by = 登录用户名）与
@@ -1348,25 +1349,38 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     _inherited_complete_path / _set_openclaw_main_model / _apply_timeout_settings /
     _request_api_key），搬走会制造 services → routers 的反向 import，
     那正是 services/create_params.py 与 secrets.py 的注释明确要避开的。
+
+    pipeline_stage：多节点流水线任务建阶段实例时由 services/pipeline_runs.py 传入
+      {run_id, stage, template_name, steps（本阶段规范化 steps）, imports[{name, obs_root}],
+       include（样本白名单，None = 不限）}。此时 req 已由编排层合并好配置模板 / 节点覆盖。
     """
     # --- 0. 流水线模板：rollout 的覆盖项先改写请求（rollout 就是实例原有的那次执行），
     # 后面所有按 req 生成配置的逻辑自然吃到覆盖后的值；其余步骤在写 config.yaml 前展开。
     pipeline_template = None
     pipeline_steps = None
     if (req.source_traj_path or "").strip():
-        if not req.pipeline_template_id:
+        if not req.pipeline_template_id and not pipeline_stage:
             raise HTTPException(status_code=400,
                                 detail="源轨迹保存路径只在选择了流水线模板（第一步为 restore）时可用")
         from ..services.obs_path import strip_bucket as _strip_src
         req = req.model_copy(update={"source_traj_path": _strip_src(req.source_traj_path.strip())})
-    if req.pipeline_template_id:
+    if pipeline_stage:
+        pipeline_template = {"name": pipeline_stage.get("template_name") or ""}
+        pipeline_steps = pipeline_stage["steps"]
+    elif req.pipeline_template_id:
         try:
             with get_connection() as conn:
                 pipeline_template, pipeline_steps = pipeline_templates.load_template_steps(
                     conn, req.pipeline_template_id)
+                if pipeline_templates.is_multi_stage(pipeline_steps):
+                    raise pipeline_templates.PipelineTemplateError(
+                        f"流水线模板 {pipeline_template['name']} 有多个智能体节点，请在「新建任务 → 流水线任务」里启动")
+                ct = pipeline_templates.resolve_config_template(
+                    conn, (pipeline_steps[0].get("overrides") or {}).get(pipeline_templates.CONFIG_TEMPLATE_FIELD))
         except pipeline_templates.PipelineTemplateError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        overrides = pipeline_templates.rollout_request_overrides(pipeline_steps)
+        # 节点字段 > 配置模板 > 新建任务页
+        overrides = {**ct, **pipeline_templates.rollout_request_overrides(pipeline_steps)}
         if overrides:
             req = req.model_copy(update=overrides)
 
@@ -1624,6 +1638,8 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
                 first_repo_id=first_repo_id,
                 traj_save_path=effective_traj_save_path,
                 source_traj_path=req.source_traj_path,
+                imports=(pipeline_stage or {}).get("imports"),
+                resume_steps=bool(pipeline_stage),
             )
         except pipeline_templates.PipelineTemplateError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -2319,6 +2335,9 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
             _create_params["pipeline"] = pipeline_expanded
             _create_params["pipeline_template_name"] = pipeline_template["name"]
             _create_params["pipeline_repo_ids"] = pipeline_templates.referenced_repo_ids(pipeline_steps)
+        if pipeline_stage:
+            _create_params["pipeline_run_id"] = int(pipeline_stage["run_id"])
+            _create_params["pipeline_stage"] = int(pipeline_stage["stage"])
         # 展示序号：取当前最大值 +1，**只增不复用**（删掉的号留空洞）。
         # 与 INSERT 同一连接同一事务，并发创建不会撞号（SQLite 单写者）。
         # 不用 COUNT(*)+1：删过实例后会和已有的号重复。
@@ -2329,14 +2348,16 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
             """INSERT INTO task_instances
                (id, name, config_path, status, created_by, total_tasks, concurrent_num,
                 config_snapshot, create_params, created_at, queue_id, queue_position,
-                suffix_api_keys, copied_from, seq)
-               VALUES (?, ?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                suffix_api_keys, copied_from, seq, pipeline_run_id, pipeline_stage)
+               VALUES (?, ?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (instance_id, req.name, config_path, created_by, 0,
              req.concurrent_num, OmegaConf.to_yaml(base),
              json.dumps(_create_params, ensure_ascii=False),
              datetime.now().isoformat(), req.queue_id, queue_position,
              1 if req.suffix_api_keys else 0, req.copy_complete_from or None,
-             next_seq),
+             next_seq,
+             int(pipeline_stage["run_id"]) if pipeline_stage else None,
+             int(pipeline_stage["stage"]) if pipeline_stage else None),
         )
         row = conn.execute("SELECT * FROM task_instances WHERE id=?", (instance_id,)).fetchone()
 
@@ -2379,7 +2400,29 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
                 with open(inherited, "w", encoding="utf-8") as f:
                     f.write("\n".join(lines) + "\n")
 
+    if pipeline_stage and pipeline_stage.get("include") is not None:
+        write_include_list(config_path, pipeline_stage["include"])
+
     return InstanceInfo(**dict(row))
+
+
+INCLUDE_RECORD = "include.jsonl"
+
+
+def write_include_list(config_path: str, names) -> int:
+    """写样本白名单 include.jsonl（hive 只跑名单里的 config，见 hive._apply_include_list）。"""
+    output_dir = _get_output_dir(config_path)
+    os.makedirs(output_dir, exist_ok=True)
+    seen, lines = set(), []
+    for n in names or ():
+        n = str(n).strip()
+        if n and n not in seen:
+            seen.add(n)
+            lines.append(n)
+    # 原地写（NFSv3 不支持 rename）
+    with open(os.path.join(output_dir, INCLUDE_RECORD), "w", encoding="utf-8") as f:
+        f.write("".join(f"{n}\n" for n in lines))
+    return len(lines)
 
 
 # ============================================================================
@@ -2625,6 +2668,15 @@ async def _prepare_instance(instance_id: str, inst: dict):
         actual_start = min(start_index, file_count)
         available = file_count - actual_start
         total_tasks = min(total_num, available) if total_num > 0 else available
+
+    # 流水线任务的后续阶段：只跑白名单里的样本（上一阶段通过的），分母 = 名单里实际存在的 config。
+    include_file = os.path.join(_get_output_dir(config_path), INCLUDE_RECORD)
+    if os.path.exists(include_file):
+        with open(include_file, "r", encoding="utf-8") as f:
+            include = {line.strip() for line in f if line.strip()}
+        if os.path.isdir(task_input):
+            include &= set(os.listdir(task_input))
+        total_tasks = len(include)
 
     # 重跑实例：从源实例继承来的成功任务本次不会再跑，分母里要扣掉，
     # 否则 total 与 completed 不同源，进度永远到不了 100%、all_done 判据也会错。
@@ -3912,6 +3964,12 @@ async def background_cache_refresher(interval: float = 8.0):
             pass
         _save_shared_caches()
         _save_file_state()
+        # 流水线任务：当前阶段实例结束后推进到下一阶段（只在 leader 跑，见 pipeline_runs.tick）
+        try:
+            from .pipeline_runs import tick as _pipeline_tick
+            await _pipeline_tick()
+        except Exception:
+            pass
         # 卡住的 preparing 看门狗：协程中途消失时实例会永久占着队列槽位，
         # 这里超过阈值仍未拿到 pid 的标记为 failed 并放行同队列下一个任务。
         try:

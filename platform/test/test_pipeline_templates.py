@@ -87,7 +87,7 @@ class ValidateStepsTest(unittest.TestCase):
 
     def test_rejections(self):
         self.assertRejected([{"type": "reformat"}], "第一步必须是 rollout")
-        self.assertRejected([ROLLOUT, dict(ROLLOUT, id="again")], "只能作为第一步")
+        self.assertRejected([ROLLOUT, dict(RESTORE, id="again")], "只能作为第一步")
         self.assertRejected([ROLLOUT, dict(REFORMAT, sandbox="new")], "sandbox 只能是")
         # reuse 步骤不能改沙箱参数；reformat 不吃 H 组；T 组谁都不能改
         self.assertRejected([ROLLOUT, dict(REFORMAT, overrides={"image_name": "x"})], "不使用参数")
@@ -109,6 +109,59 @@ class ValidateStepsTest(unittest.TestCase):
         ])
         self.assertEqual(pt.rollout_request_overrides(steps), {"model_id": "glm-5.3", "image_name": "img:1"})
         self.assertEqual(steps[0]["overrides"]["step_env"], {"FOO": "1"})
+
+
+NODE2 = {"id": "node2", "type": "rollout"}
+
+
+class MultiStageTest(unittest.TestCase):
+    def assertRejected(self, steps, needle):
+        with self.assertRaises(pt.PipelineTemplateError) as ctx:
+            pt.validate_steps(steps)
+        self.assertIn(needle, str(ctx.exception))
+
+    def test_split_and_defaults_in_stage(self):
+        steps = pt.validate_steps([ROLLOUT, REFORMAT, NODE2, {"id": "reformat2", "type": "reformat"}])
+        stages = pt.split_stages(steps)
+        self.assertEqual([[s["id"] for s in st] for st in stages], [["rollout", "reformat"], ["node2", "reformat2"]])
+        # 第二阶段的 reformat 缺省连本阶段的节点，而不是第一步
+        self.assertEqual(steps[3]["inputs"]["task_root"], "node2.task_root")
+        self.assertEqual(steps[2]["imports"], ["rollout"])          # 缺省导入上一阶段
+        self.assertNotIn("imports", steps[0])
+        self.assertTrue(pt.is_multi_stage(steps))
+        self.assertFalse(pt.is_multi_stage(stages[1]))
+        # 每段单独展开：same_as 连本阶段，第一步带 imports 与 resume_steps
+        pipe = _expand(stages[1], imports=[{"name": "rollout", "obs_root": "obs://b/cc_trajs/t1"}],
+                       resume_steps=True)
+        self.assertEqual(pipe["steps"][1]["code"]["same_as"], "node2")
+        self.assertEqual(pipe["steps"][0]["imports"], [{"name": "rollout", "obs_root": "obs://b/cc_trajs/t1"}])
+        self.assertTrue(pipe["resume_steps"])
+        parsed = _hive_pipeline().parse_pipeline(pipe, default_tar="/a.tar", default_python_file="m.py")
+        self.assertEqual([i.name for i in parsed[0].imports], ["rollout"])
+        # 多阶段不能整体展开成一个实例
+        with self.assertRaises(pt.PipelineTemplateError):
+            _expand(steps)
+
+    def test_explicit_imports(self):
+        steps = pt.validate_steps([ROLLOUT, NODE2, dict(NODE2, id="node3", imports=["rollout", "node2"])])
+        self.assertEqual(steps[2]["imports"], ["rollout", "node2"])
+        steps = pt.validate_steps([ROLLOUT, dict(NODE2, imports=[])])
+        self.assertEqual(steps[1]["imports"], [])
+
+    def test_multi_stage_rejections(self):
+        self.assertRejected([ROLLOUT, dict(NODE2, imports=["nope"])], "只能引用前面阶段")
+        self.assertRejected([dict(ROLLOUT, imports=["x"])], "只有非第一阶段")
+        self.assertRejected([ROLLOUT, REFORMAT, NODE2,
+                             dict(REFORMAT, id="r2", inputs={"stats": "rollout.stats"})], "其它阶段")
+        self.assertRejected([ROLLOUT, dict(NODE2, max_concurrency=2)], "concurrent_num")
+        self.assertRejected([ROLLOUT, dict(REFORMAT, overrides={"config_template_id": 3})], "配置模板")
+        self.assertRejected([ROLLOUT] + [dict(NODE2, id=f"n{i}") for i in range(4)], "阶段")
+
+    def test_config_template_override(self):
+        steps = pt.validate_steps([ROLLOUT, dict(NODE2, overrides={"config_template_id": 7, "model_id": "m2"})])
+        self.assertEqual(steps[1]["overrides"]["config_template_id"], 7)
+        # config_template_id 不是 InstanceCreate 字段，由调用方单独展开
+        self.assertEqual(pt.rollout_request_overrides([steps[1]]), {"model_id": "m2"})
 
 
 class ExpandTest(unittest.TestCase):
@@ -278,6 +331,10 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual((out["reformat"]["pass"], out["reformat"]["skipped"]), (1, 1))
         self.assertEqual(out["reformat"]["error_codes"], {})
         self.assertEqual(out["reformat"]["pass_rate"], 0.5)
+
+    def test_internal_markers_ignored(self):
+        lines = [json.dumps({"config_name": "a.json", "step_id": "_upload", "decision": "pass"})]
+        self.assertEqual(pt.summarize_steps_jsonl(lines), [])
 
 
 class CreateInstanceWithTemplateTest(unittest.TestCase):

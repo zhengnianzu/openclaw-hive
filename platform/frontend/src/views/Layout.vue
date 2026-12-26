@@ -57,6 +57,10 @@
           <el-icon><Connection /></el-icon>
           <span>流水线管理</span>
         </el-menu-item>
+        <el-menu-item index="/pipeline-runs">
+          <el-icon><Share /></el-icon>
+          <span>流水线任务</span>
+        </el-menu-item>
         <el-menu-item index="/settings">
           <el-icon><Tools /></el-icon>
           <span>系统设置</span>
@@ -195,6 +199,7 @@ const activeMenu = computed(() => {
   if (p.startsWith('/harness')) return '/harness-configs'
   if (p.startsWith('/wiki')) return '/wiki'
   if (p.startsWith('/pipeline-templates')) return '/pipeline-templates'
+  if (p.startsWith('/pipeline-runs')) return '/pipeline-runs'
   if (p.startsWith('/code-repos')) return '/code-repos'
   if (p.startsWith('/instance') || p.startsWith('/logs') || p.startsWith('/outputs')) return '/dashboard'
   if (p.startsWith('/task-register')) return '/registrations'

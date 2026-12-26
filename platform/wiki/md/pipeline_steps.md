@@ -74,6 +74,7 @@ hive 和步骤脚本之间只通过两个文件交接，都放在沙箱内：
 | `HIVE_STEP_INPUT` | input.json 的绝对路径 |
 | `HIVE_STEP_OUTPUT` | result.json 应写到的绝对路径 |
 | `HIVE_EXTRA_CONFIG` | 本步 input.yaml 版本写成的文件 `extra_config.yaml` 的路径；没选版本时不设置 |
+| `HIVE_UPSTREAM_DIR` | 多节点流水线任务里，非第一阶段的智能体节点导入的第一个上游结果目录（`_upstream/<节点ID>/`）；没有导入时不设置 |
 
 模板里配的 `step_env` 也以环境变量注入，只对这一步的脚本进程生效。
 
@@ -201,6 +202,21 @@ reformat 需要三个输入，在模板里缺省都连到 rollout：
 这一步不启动 harness，也不开本地网关，所以模型和 API key 都用不到。源轨迹保存路径不能和本实例的轨迹保存路径相同，否则建实例时报错。源目录下没有某个样本的 `logs/traj_stats_result.json` 时，这个样本记为 P002。
 
 注意：轨迹上传不清理目标目录。源样本如果在同一个轨迹保存路径下重跑过，OBS 上会留着旧的会话文件，restore 会一起下载回来，reformat 产出的 ACTF 会比原来多。
+
+### 多节点流水线任务：读取上游节点的结果
+
+在「新建任务 → 流水线任务」里启动的模板，每个智能体节点是一个阶段（一个实例），各有自己的 harness 和结果路径。下游节点只跑上游通过的样本；配置了「导入上游结果」时，执行前 hive 把上游节点该样本的结果目录（`{上游结果路径}/{config 名}/`）下载到沙箱的 `_upstream/<节点ID>/`：
+
+- input.json 的 `inputs.<节点ID>` 是 `kind: dir`，带 `local_path` 和 `obs_uri`；
+- 第一个导入的目录同时放在环境变量 `HIVE_UPSTREAM_DIR`。
+
+```python
+import json, os
+inp = json.load(open(os.environ["HIVE_STEP_INPUT"]))
+up = inp["inputs"].get("node1", {}).get("local_path") or os.environ.get("HIVE_UPSTREAM_DIR")
+```
+
+下载为空记 P002，下载命令失败记 P004。失败后在流水线任务详情页点「续跑」：已全部通过的阶段跳过；样本内已通过并已上传的步骤也跳过，hive 先把该样本自己的轨迹下载回沙箱，再从失败的那一步接着跑。
 
 ## 四、产物在哪
 

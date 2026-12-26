@@ -194,6 +194,9 @@ class InstanceInfo(BaseModel):
     # 而调用方是 InstanceInfo(**row) 直接塞 DB 行，声明成 int 会整个接口 500。
     # 用 0 表示「还没编号」，前端显示 '—'。
     seq: Optional[int] = 0
+    # 流水线任务的阶段实例：所属 pipeline_runs.id 与阶段号（0 起）；普通实例为 None
+    pipeline_run_id: Optional[int] = None
+    pipeline_stage: Optional[int] = None
 
     @field_validator("seq", mode="before")
     @classmethod

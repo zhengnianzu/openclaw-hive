@@ -6,7 +6,7 @@ import {
   ArrowDown, Bell, Box, CircleCheckFilled, CircleCloseFilled, Coin, Connection, Cpu, DataAnalysis,
   Delete, Document, Download, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, List,
   Loading, Lock, Monitor, Notebook, Plus, Reading, Search, Setting, SwitchButton, Timer,
-  Tools, User,
+  Share, Tools, User,
 } from '@element-plus/icons-vue'
 import App from './App.vue'
 import router from './router'
@@ -32,7 +32,7 @@ const icons = {
   ArrowDown, Bell, Box, CircleCheckFilled, CircleCloseFilled, Coin, Connection, Cpu, DataAnalysis,
   Delete, Document, Download, EditPen, Files, Folder, FolderOpened, Grid, Histogram, Key, List,
   Loading, Lock, Monitor, Notebook, Plus, Reading, Search, Setting, SwitchButton, Timer,
-  Tools, User,
+  Share, Tools, User,
 }
 for (const [key, component] of Object.entries(icons)) {
   app.component(key, component)

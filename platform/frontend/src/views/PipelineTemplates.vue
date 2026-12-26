@@ -47,11 +47,13 @@
         <el-table-column label="最近修改" width="170">
           <template #default="{ row }">{{ row.updated_at || row.created_at }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="220" align="center" fixed="right">
+        <el-table-column label="操作" width="280" align="center" fixed="right">
           <template #default="{ row }">
             <div class="op-cell">
               <el-button size="small" @click="open(row)">{{ authStore.isOperator ? '编辑' : '查看' }}</el-button>
               <template v-if="authStore.isOperator">
+                <el-button v-if="row.enabled" size="small" type="primary" plain
+                  @click="$router.push(`/create?mode=pipeline&pipeline_template=${row.id}`)">启动</el-button>
                 <el-button size="small" @click="toggle(row)">{{ row.enabled ? '下线' : '发布' }}</el-button>
                 <el-button size="small" type="danger" plain @click="remove(row)">删除</el-button>
               </template>

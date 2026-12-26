@@ -66,7 +66,8 @@
               <div class="pe-group" :class="`pe-group-${gi % 2}`">
                 <div class="pe-group-label">
                   <el-icon><Monitor /></el-icon>
-                  Sandbox {{ String.fromCharCode(65 + gi) }}（{{ g.length > 1 ? `${g.length} 步共用` : '新建' }}）
+                  <template v-if="multiStage">阶段 {{ gi + 1 }} · </template>Sandbox {{ String.fromCharCode(65 + gi) }}（{{ g.length > 1 ? `${g.length} 步共用` : '新建' }}）
+                  <span v-if="multiStage" class="pe-group-path">结果路径启动时填写</span>
                 </div>
                 <div class="pe-group-steps">
                   <template v-for="(idx, k) in g" :key="form.steps[idx]._key">
@@ -93,14 +94,17 @@
           </div>
           <div class="pe-flow-toolbar">
             <span class="muted small">
-              每个样本按顺序走完所有步骤；同一个框里的步骤复用同一个沙箱，产物直接用沙箱内的本地路径交接
+              <template v-if="multiStage">
+                每个框是一个阶段（一个实例、各自的 harness 与结果路径）；上一阶段跑完后，下一阶段只跑通过的样本，并按「导入上游」下载上游结果
+              </template>
+              <template v-else>每个样本按顺序走完所有步骤；同一个框里的步骤复用同一个沙箱，产物直接用沙箱内的本地路径交接</template>
             </span>
             <span class="flex-1" />
             <el-dropdown v-if="canEdit" trigger="click" @command="addStep">
               <el-button size="small"><el-icon><Plus /></el-icon>添加模块</el-button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item v-for="t in laterStepTypes" :key="t.type" :command="t.type">{{ t.label }}</el-dropdown-item>
+                  <el-dropdown-item v-for="t in laterStepTypes" :key="t.type" :command="t.type">{{ addLabel(t) }}</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
@@ -118,7 +122,7 @@
               <div class="pe-stage-text">
                 <div class="pe-stage-name">{{ idx + 1 }}. {{ s.id }}</div>
                 <div class="muted small">
-                  Sandbox {{ sandboxLetter(idx) }}<template v-if="s.sandbox === 'reuse'">（复用）</template>
+                  <template v-if="multiStage">阶段 {{ stageNo(idx) }} · </template>Sandbox {{ sandboxLetter(idx) }}<template v-if="s.sandbox === 'reuse'">（复用）</template>
                   <template v-else>（新建）</template>
                 </div>
               </div>
@@ -137,7 +141,7 @@
               <el-button class="pe-add-btn"><el-icon><Plus /></el-icon>添加模块</el-button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item v-for="t in laterStepTypes" :key="t.type" :command="t.type">{{ t.label }}</el-dropdown-item>
+                  <el-dropdown-item v-for="t in laterStepTypes" :key="t.type" :command="t.type">{{ addLabel(t) }}</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
@@ -168,10 +172,42 @@
                       </el-select>
                       <el-input v-else :model-value="typeLabel(cur.type)" disabled />
                     </el-form-item>
-                    <template v-if="sel === 0">
+                    <template v-if="isHead(sel)">
+                      <el-form-item v-if="cur.type === 'rollout'" label="配置模板" class="span-2">
+                        <el-select v-model="cur.config_template_id" clearable filterable style="width:100%"
+                          placeholder="缺省：新建任务页的 Harness / 模型 / 镜像">
+                          <el-option v-for="t in configTemplates" :key="t.id" :label="t.name" :value="t.id">
+                            <span>{{ t.name }}</span>
+                            <span class="muted small" style="float:right">{{ t.harness_type }}<template v-if="t.model_id"> · {{ t.model_id }}</template></span>
+                          </el-option>
+                        </el-select>
+                        <div class="field-hint">
+                          <template v-if="cur.config_template_id">
+                            <template v-if="ctById(cur.config_template_id)">
+                              Harness {{ ctById(cur.config_template_id).harness_type }}
+                              · 模型 {{ ctById(cur.config_template_id).model_id || '—' }}
+                              · 镜像 {{ ctById(cur.config_template_id).image_name || '—' }}<template
+                                v-if="ctById(cur.config_template_id).code_repo_id"> · 代码仓 {{ repoLabel(ctById(cur.config_template_id).code_repo_id) }}</template>。
+                            </template>
+                            <template v-else>配置模板 #{{ cur.config_template_id }}（不是你创建的，看不到内容）。</template>
+                          </template>
+                          优先级：本节点的覆盖项 &gt; 配置模板 &gt; 新建任务页；模型 key 在启动流水线任务时按节点填写
+                        </div>
+                      </el-form-item>
+                      <el-form-item v-if="sel > 0" label="导入上游结果" class="span-2">
+                        <el-select v-model="cur.imports" multiple style="width:100%" placeholder="不导入">
+                          <el-option v-for="h in stageHeads.filter(i => i < sel)" :key="form.steps[h]._key"
+                            :label="form.steps[h].id" :value="form.steps[h].id" />
+                        </el-select>
+                        <div class="field-hint">
+                          执行前把上游节点该样本的 OBS 结果下载到沙箱 <span class="mono">_upstream/&lt;节点ID&gt;/</span>，
+                          路径写进 input.json 的 <span class="mono">inputs.&lt;节点ID&gt;</span>；第一个导入的目录另通过环境变量
+                          <span class="mono">HIVE_UPSTREAM_DIR</span> 传入
+                        </div>
+                      </el-form-item>
                       <el-form-item label="代码仓" class="span-2">
                         <el-select v-model="cur.code_repo_id" clearable filterable style="width:100%"
-                          placeholder="缺省：新建任务页选择的代码仓（未选则用 harness 默认代码仓）">
+                          :placeholder="sel > 0 || cur.config_template_id ? '缺省：配置模板 / 新建任务页选择的代码仓' : '缺省：新建任务页选择的代码仓（未选则用 harness 默认代码仓）'">
                           <el-option v-for="r in repoOptions" :key="r.id" :label="`${r.name} / ${r.version}`" :value="r.id">
                             <span>{{ r.name }} / {{ r.version }}</span>
                             <span class="muted small" style="float:right">{{ r.main_python_file }}<template v-if="r.input_version_count"> · input {{ r.input_version_count }} 个版本</template></span>
@@ -194,7 +230,7 @@
                           代码仓由新建任务页决定，运行时用该代码仓的默认 input 版本；要固定版本请先在上面选代码仓
                         </template>
                         <template v-else>
-                          来自代码仓 {{ repoLabel(effRepoId(sel)) }}<template v-if="!cur.code_repo_id && sel > 0">（与 {{ form.steps[0].id }} 共用）</template>。
+                          来自代码仓 {{ repoLabel(effRepoId(sel)) }}<template v-if="!cur.code_repo_id && !isHead(sel)">（与 {{ form.steps[headOf(sel)].id }} 共用）</template>。
                           留空 = 建实例时的默认版本；建实例时解析成具体版本号快照下来。
                           内容写到沙箱 <span class="mono">extra_config.yaml</span>，路径通过环境变量 <span class="mono">HIVE_EXTRA_CONFIG</span> 交给脚本，
                           同时解析成 input.json 的 step.params。
@@ -207,7 +243,7 @@
                     <template v-else>
                       <el-form-item label="代码仓" class="span-2">
                         <el-select v-model="cur.code_repo_id" clearable filterable style="width:100%"
-                          :placeholder="`缺省：与 ${form.steps[0].id} 共用代码，入口 ${defaultEntry(cur.type)}`">
+                          :placeholder="`缺省：与 ${form.steps[headOf(sel)].id} 共用代码，入口 ${defaultEntry(cur.type)}`">
                           <el-option v-for="r in repoOptions" :key="r.id" :label="`${r.name} / ${r.version}`" :value="r.id">
                             <span>{{ r.name }} / {{ r.version }}</span>
                             <span class="muted small" style="float:right">{{ r.main_python_file }}<template v-if="r.input_version_count"> · input {{ r.input_version_count }} 个版本</template></span>
@@ -225,7 +261,7 @@
                           代码仓由新建任务页决定，运行时用该代码仓的默认 input 版本；要固定版本请先在上面选代码仓
                         </template>
                         <template v-else>
-                          来自代码仓 {{ repoLabel(effRepoId(sel)) }}<template v-if="!cur.code_repo_id && sel > 0">（与 {{ form.steps[0].id }} 共用）</template>。
+                          来自代码仓 {{ repoLabel(effRepoId(sel)) }}<template v-if="!cur.code_repo_id && !isHead(sel)">（与 {{ form.steps[headOf(sel)].id }} 共用）</template>。
                           留空 = 建实例时的默认版本；建实例时解析成具体版本号快照下来。
                           内容写到沙箱 <span class="mono">extra_config.yaml</span>，路径通过环境变量 <span class="mono">HIVE_EXTRA_CONFIG</span> 交给脚本，
                           同时解析成 input.json 的 step.params。
@@ -261,6 +297,11 @@
                     （logs、logs_proxy、会话目录）到原来的沙箱路径。不启动 harness，不调用模型。
                     源轨迹路径在新建任务页「OBS配置 → 源轨迹保存路径」按实例填写。
                   </div>
+                  <div v-else-if="sel > 0" class="pe-info-box">
+                    <div class="pe-info-title"><el-icon><InfoFilled /></el-icon>智能体节点：新建沙箱，开始阶段 {{ stageNo(sel) }}</div>
+                    这一阶段是一个独立实例：按本节点的覆盖项、配置模板和新建任务页启动沙箱与 harness，结果上传到启动时为本节点填的结果路径。
+                    只跑上一阶段通过的样本；失败后续跑时，已通过的阶段和样本内已通过的步骤都会跳过。
+                  </div>
                   <div v-else class="pe-info-box">
                     <div class="pe-info-title"><el-icon><InfoFilled /></el-icon>新建沙箱</div>
                     该阶段按新建任务页的镜像、沙箱配置、Harness 与模型参数启动沙箱，执行完整的 harness 准备流程。
@@ -271,7 +312,7 @@
               <!-- 输入参数 -->
               <el-tab-pane label="输入参数" name="inputs">
                 <el-form label-position="top" :disabled="!canEdit" class="pe-form">
-                  <el-form-item v-if="sel > 0" label="输入连线">
+                  <el-form-item v-if="!isHead(sel)" label="输入连线">
                     <div v-if="!Object.keys(stepType(cur.type)?.inputs || {}).length" class="muted">本步骤没有输入端口</div>
                     <div v-for="(spec, name) in stepType(cur.type)?.inputs || {}" :key="name" class="pe-input-row">
                       <span class="mono pe-port">{{ name }}<span v-if="spec.required" class="req">*</span></span>
@@ -290,6 +331,12 @@
                     <span class="muted">
                       样本仍由新建任务页的「用户Config目录」决定；每个样本 config_xxx.json 的轨迹取自
                       <span class="mono">{源轨迹保存路径}/config_xxx/</span>。源轨迹路径在新建任务页「OBS配置」填写
+                    </span>
+                  </el-form-item>
+                  <el-form-item v-else-if="sel > 0" label="输入">
+                    <span class="muted">
+                      样本：上一阶段通过的样本（平台写成本阶段实例的 include.jsonl）。
+                      上游结果：见「基础配置 → 导入上游结果」
                     </span>
                   </el-form-item>
                   <el-form-item v-else label="输入">
@@ -313,10 +360,10 @@
                     </el-form-item>
                     <el-form-item label="限流（同时执行的样本数）">
                       <el-input-number v-model="cur.max_concurrency" :min="0" :max="1000" controls-position="right"
-                        style="width:100%" :disabled="sel === 0" />
-                      <div class="field-hint">{{ sel === 0 ? '第一步的并发就是实例并发（新建任务页的并发数）' : '0 = 不限，受实例并发约束' }}</div>
+                        style="width:100%" :disabled="isHead(sel)" />
+                      <div class="field-hint">{{ isHead(sel) ? '阶段第一步的并发就是实例并发（新建任务页的并发数）' : '0 = 不限，受实例并发约束' }}</div>
                     </el-form-item>
-                    <el-form-item v-if="sel > 0" label="结论为 reject 时" class="span-2">
+                    <el-form-item v-if="!isHead(sel)" label="结论为 reject 时" class="span-2">
                       <el-radio-group v-model="cur.on_reject">
                         <el-radio value="stop">样本判失败，停止（P003）</el-radio>
                         <el-radio value="continue">继续执行下一步</el-radio>
@@ -337,13 +384,13 @@
                   <el-form-item label="环境变量（只注入本步脚本进程）">
                     <el-input v-model="cur.step_env_text" type="textarea" :rows="3" class="mono-input"
                       placeholder="每行一个 KEY=VALUE" />
-                    <div v-if="sel === 0 && cur.type === 'rollout' && hasReformat" class="field-hint">
+                    <div v-if="isHead(sel) && cur.type === 'rollout' && hasReformat" class="field-hint">
                       流水线里有 reformat，平台会自动给本步加上 HIVE_SKIP_INLINE_EXPORT=1，跳过 rollout 内嵌的导出
                     </div>
                   </el-form-item>
-                  <el-form-item v-if="sel === 0" label="覆盖新建任务页参数（Harness / 模型 / 沙箱）">
+                  <el-form-item v-if="isHead(sel)" label="覆盖新建任务页参数（Harness / 模型 / 沙箱）">
                     <el-input v-model="cur.extra_overrides_yaml" type="textarea" :rows="3" class="mono-input"
-                      placeholder="可选，YAML 映射，例如：&#10;model_id: glm-5&#10;image_name: swr.../openclaw:xxx" />
+                      placeholder="可选，YAML 映射，例如：&#10;model_id: glm-5&#10;image_name: swr.../openclaw:xxx&#10;harness_config_id: 3" />
                     <div class="field-hint">不能填 API key；测试集、OBS 路径、并发等任务参数只能在新建任务页填写</div>
                   </el-form-item>
                   <el-form-item v-else label="沙箱资源">
@@ -442,7 +489,11 @@ const typeShort = (type) => ({ rollout: '生成初始轨迹', restore: '导入�
 const typeIcon = (type) => ({ rollout: Box, restore: FolderOpened, reformat: Files })[type] || Operation
 const defaultEntry = (type) => stepType(type)?.default_code?.main_python_file || '—'
 const laterStepTypes = computed(() => stepTypes.value.filter(t => !t.first_only))
-const firstStepTypes = computed(() => stepTypes.value.filter(t => t.first_only))
+// 第一步：能新建沙箱的类型（rollout / restore）
+const firstStepTypes = computed(() => stepTypes.value.filter(t => (t.sandbox?.allowed || []).includes('new')))
+const addLabel = (t) => t.type === 'rollout' ? '智能体节点（新建沙箱，开始新阶段）' : t.label
+const configTemplates = ref([])
+const ctById = (id) => id ? configTemplates.value.find(t => t.id === id) : null
 const repoOptions = computed(() => (repos.value || []).filter(r => r.enabled !== false))
 const selectedRepo = (s) => s?.code_repo_id ? repos.value.find(r => r.id === s.code_repo_id) : null
 const firstOutputName = (type) => Object.keys(stepType(type)?.outputs || {})[0] || 'out'
@@ -466,13 +517,22 @@ const sandboxGroups = computed(() => {
   })
   return groups
 })
+// 阶段 = 沙箱组：sandbox: new 的步骤开新阶段（多节点流水线任务里每个阶段是一个实例）
+const isHead = (idx) => idx === 0 || form.value.steps[idx]?.sandbox === 'new'
+function headOf(idx) {
+  for (let i = idx; i > 0; i--) if (isHead(i)) return i
+  return 0
+}
+const stageHeads = computed(() => form.value.steps.map((_, i) => i).filter(isHead))
+const multiStage = computed(() => sandboxGroups.value.length > 1)
+const stageNo = (idx) => sandboxGroups.value.findIndex(g => g.includes(idx)) + 1
 function sandboxLetter(idx) {
   const gi = sandboxGroups.value.findIndex(g => g.includes(idx))
   return String.fromCharCode(65 + Math.max(gi, 0))
 }
 
 // ---------- 表单 <-> 接口 ----------
-const FORM_OVERRIDE_KEYS = ['code_repo_id', 'input_version', 'main_python_file', 'timeout', 'step_env']
+const FORM_OVERRIDE_KEYS = ['code_repo_id', 'input_version', 'main_python_file', 'timeout', 'step_env', 'config_template_id']
 const toYaml = (obj) => Object.entries(obj || {}).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join('\n')
 const envToText = (env) => Object.entries(env || {}).map(([k, v]) => `${k}=${v}`).join('\n')
 
@@ -498,7 +558,10 @@ function newStep(type, idx) {
     sandbox: t?.sandbox?.default || (idx === 0 ? 'new' : 'reuse'),
     inputs: {}, code_repo_id: null, input_version: null, main_python_file: '',
     max_concurrency: 0, on_reject: 'stop', legacy_params: '', timeout: 0,
-    step_env_text: '', extra_overrides_yaml: '',
+    step_env_text: '', extra_overrides_yaml: '', config_template_id: null,
+    // 后续智能体节点缺省导入上一阶段
+    imports: idx > 0 && type === 'rollout'
+      ? [form.value.steps[stageHeads.value[stageHeads.value.length - 1] ?? 0]?.id].filter(Boolean) : [],
   }
 }
 
@@ -517,6 +580,8 @@ function fromSaved(s) {
     legacy_params: s.params && Object.keys(s.params).length ? JSON.stringify(s.params) : '',
     timeout: ov.timeout || 0,
     step_env_text: envToText(ov.step_env), extra_overrides_yaml: toYaml(extra),
+    config_template_id: ov.config_template_id || null,
+    imports: [...(s.imports || [])],
   }
 }
 
@@ -524,7 +589,9 @@ function toPayloadStep(s, idx) {
   const overrides = {}
   if (s.code_repo_id) overrides.code_repo_id = s.code_repo_id
   if (s.input_version) overrides.input_version = s.input_version
-  if (idx > 0 && s.main_python_file?.trim()) overrides.main_python_file = s.main_python_file.trim()
+  const head = isHead(idx)
+  if (!head && s.main_python_file?.trim()) overrides.main_python_file = s.main_python_file.trim()
+  if (head && s.type === 'rollout' && s.config_template_id) overrides.config_template_id = s.config_template_id
   if (s.timeout) overrides.timeout = s.timeout
   const env = textToEnv(s.step_env_text, `阶段 ${s.id}`)
   if (Object.keys(env).length) overrides.step_env = env
@@ -532,10 +599,11 @@ function toPayloadStep(s, idx) {
   const step = {
     id: (s.id || '').trim(), type: s.type, sandbox: s.sandbox, overrides,
     inputs,
-    max_concurrency: idx === 0 ? 0 : (s.max_concurrency || 0),
+    max_concurrency: head ? 0 : (s.max_concurrency || 0),
     on_reject: s.on_reject,
   }
-  if (idx === 0 && s.extra_overrides_yaml?.trim()) step.overrides_yaml = s.extra_overrides_yaml.trim()
+  if (head && s.extra_overrides_yaml?.trim()) step.overrides_yaml = s.extra_overrides_yaml.trim()
+  if (head && idx > 0) step.imports = [...(s.imports || [])]
   return step
 }
 
@@ -552,7 +620,8 @@ const dirty = computed(() => canEdit.value && savedSnapshot.value !== '' && snap
 // ---------- 输入连线 ----------
 function inputOptions(idx, spec) {
   const opts = []
-  form.value.steps.slice(0, idx).forEach(up => {
+  // 只能连本阶段前面的步骤（不同阶段是不同沙箱）
+  form.value.steps.slice(headOf(idx), idx).forEach(up => {
     Object.entries(stepType(up.type)?.outputs || {}).forEach(([name, out]) => {
       if (out.kind !== spec.kind) return
       if (spec.format && out.format && spec.format !== out.format) return
@@ -584,7 +653,8 @@ function effRepoId(idx) {
   const s = form.value.steps[idx]
   if (!s) return null
   if (s.code_repo_id) return s.code_repo_id
-  return idx > 0 ? (form.value.steps[0]?.code_repo_id || null) : null
+  if (isHead(idx)) return ctById(s.config_template_id)?.code_repo_id || null
+  return effRepoId(headOf(idx))
 }
 const repoLabel = (id) => {
   const r = repos.value.find(x => x.id === id)
@@ -659,6 +729,7 @@ function renameRefs() {
   const newId = (cur.value?.id || '').trim()
   if (!oldId || !newId || oldId === newId) return
   form.value.steps.forEach(s => {
+    if (s.imports?.length) s.imports = s.imports.map(x => (x === oldId ? newId : x))
     Object.keys(s.inputs || {}).forEach(k => {
       if (s.inputs[k]?.startsWith(`${oldId}.`)) s.inputs[k] = newId + s.inputs[k].slice(oldId.length)
     })
@@ -745,12 +816,14 @@ function applyRow(row) {
 async function load() {
   loading.value = true
   try {
-    const [types, repoList] = await Promise.all([
+    const [types, repoList, cts] = await Promise.all([
       api.get('/pipeline-templates/step-types').catch(() => []),
       api.get('/code-repos').catch(() => []),
+      api.get('/config-templates').catch(() => []),
     ])
     stepTypes.value = types
     repos.value = repoList
+    configTemplates.value = cts
     if (isNew.value) {
       form.value = { id: null, name: '', description: '', enabled: false, steps: [] }
       form.value.steps.push(newStep('rollout', 0))
@@ -817,6 +890,11 @@ onMounted(load)
 .pe-group { border: 1.5px dashed var(--el-color-primary-light-5); border-radius: var(--radius-md); padding: 8px 10px 10px;
   background: var(--el-color-primary-light-9); flex: none; }
 .pe-group-1 { border-color: #c4b5fd; background: #f5f3ff; }
+.pe-group-path {
+  margin-left: 8px;
+  font-weight: normal;
+  opacity: 0.7;
+}
 .pe-group-label { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--accent-purple); margin-bottom: 8px; }
 .pe-group-steps { display: flex; align-items: center; gap: 8px; }
 .pe-input-preview { margin-top: 6px; max-height: 220px; overflow: auto; }

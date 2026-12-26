@@ -39,7 +39,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Any, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 INPUT_SCHEMA = "hive.step-input/v1"
 RESULT_SCHEMA = "hive.step-result/v1"
@@ -76,6 +76,20 @@ class PortSpec:
     required: bool = True
 
 
+# 多节点流水线：阶段 k 的智能体节点把上游阶段该样本的 OBS 目录下载到这里（{workspace}/_upstream/{name}/）。
+# 上下游 harness 不同，不能像 restore 那样还原到原路径。
+UPSTREAM_DIR_NAME = "_upstream"
+UPSTREAM_DIR_ENV = "HIVE_UPSTREAM_DIR"
+# 步骤级续跑：样本整条链结束、轨迹上传成功后，在 steps.jsonl 里追加的一条标记记录。
+UPLOAD_MARK_STEP = "_upload"
+
+
+@dataclass
+class ImportSpec:
+    name: str       # 本地名，也是 input.json 里 inputs 的键
+    obs_root: str   # 上游阶段的 obs://bucket/<traj_save_path>（不带结尾 /），样本目录 = {obs_root}/{config_stem}/
+
+
 @dataclass
 class StepConfig:
     id: str
@@ -97,6 +111,8 @@ class StepConfig:
     # {step_dir}/extra_config.yaml，并通过环境变量 HIVE_EXTRA_CONFIG=<路径> 告诉脚本，由脚本自行解析。
     extra_config: str = ""
     extra_config_version: int = 0
+    # 只用于第一步（智能体节点）：启动 harness 前要下载的上游阶段结果
+    imports: list = field(default_factory=list)  # list[ImportSpec]
 
     @property
     def is_rollout(self) -> bool:
@@ -202,6 +218,18 @@ def _parse_step(raw: Mapping, idx: int, default_tar: str, default_py: str) -> St
     except (TypeError, ValueError) as exc:
         raise PipelineConfigError(f"{label}.extra_config.version 必须是整数") from exc
 
+    imports = []
+    raw_imports = raw.get("imports") or []
+    if not isinstance(raw_imports, list):
+        raise PipelineConfigError(f"{label}.imports 必须是数组")
+    for j, item in enumerate(raw_imports):
+        item = _as_dict(item, f"{label}.imports[{j}]")
+        name = _valid_id(item.get("name"), f"{label}.imports[{j}].name")
+        root = str(item.get("obs_root") or "").strip().rstrip("/")
+        if not root.startswith("obs://") or root.count("/") < 3:
+            raise PipelineConfigError(f"{label}.imports[{j}].obs_root 应为 obs://bucket/路径，收到 {root!r}")
+        imports.append(ImportSpec(name=name, obs_root=root))
+
     return StepConfig(
         id=step_id,
         type=str(raw.get("type") or step_id),
@@ -219,6 +247,7 @@ def _parse_step(raw: Mapping, idx: int, default_tar: str, default_py: str) -> St
         on_reject=on_reject,
         extra_config=extra_content,
         extra_config_version=extra_version,
+        imports=imports,
     )
 
 
@@ -264,6 +293,11 @@ def parse_pipeline(
                 raise PipelineConfigError("第一步不能单独设 max_concurrency，请调整实例并发 concurrent_num")
             if step.inputs:
                 raise PipelineConfigError("第一步没有上游，不能声明 inputs")
+            if step.imports and not step.harness_start:
+                raise PipelineConfigError(f"{label}: 只有启动 harness 的第一步能导入上游结果（imports）")
+            names = [i.name for i in step.imports]
+            if len(names) != len(set(names)):
+                raise PipelineConfigError(f"{label}.imports 的 name 重复")
         else:
             if step.sandbox == SANDBOX_NEW:
                 raise PipelineConfigError(f"{label}: 后续步骤新建沙箱放在第二期，当前只支持 reuse")
@@ -271,6 +305,8 @@ def parse_pipeline(
                 raise PipelineConfigError(f"{label}: 只有第一步能启动 harness")
             if step.type == RESTORE_TYPE:
                 raise PipelineConfigError(f"{label}: {RESTORE_TYPE} 只能作为第一步")
+            if step.imports:
+                raise PipelineConfigError(f"{label}: 只有第一步能导入上游结果（imports）")
         if step.code_same_as and step.code_same_as not in seen:
             raise PipelineConfigError(f"{label}.code.same_as 必须指向前面的步骤: {step.code_same_as}")
         for local, ref in step.inputs.items():
@@ -418,6 +454,82 @@ def extra_config_env(step: "StepConfig", sdir: str) -> dict:
     if not (step.extra_config or "").strip():
         return {}
     return {EXTRA_CONFIG_ENV: str(PurePosixPath(sdir, EXTRA_CONFIG_FILE))}
+
+
+def upstream_dir(workspace: str, name: str) -> str:
+    return str(PurePosixPath(workspace, UPSTREAM_DIR_NAME, name))
+
+
+def import_inputs(step: "StepConfig", workspace: str, config_stem: str) -> dict:
+    """第一步导入的上游结果，按 input.json 的 inputs 格式给出（下载由 hive 在启动 harness 前完成）。"""
+    return {
+        imp.name: {
+            "kind": "dir", "format": "", "from": f"import:{imp.name}",
+            "local_path": upstream_dir(workspace, imp.name),
+            "obs_uri": f"{imp.obs_root}/{config_stem}/",
+            "available_locally": True,
+        }
+        for imp in step.imports
+    }
+
+
+def import_env(step: "StepConfig", workspace: str) -> dict:
+    """有导入时设 HIVE_UPSTREAM_DIR = 第一个导入的本地目录（多个导入时其余的从 input.json 取）。"""
+    if not step.imports:
+        return {}
+    return {UPSTREAM_DIR_ENV: upstream_dir(workspace, step.imports[0].name)}
+
+
+@dataclass
+class ResumePoint:
+    start: int     # 从第几步开始（>0；前面的步骤都已通过并上传）
+    attempt: int   # 本次的 attempt 号（该样本历史最大 attempt + 1）
+
+
+def compute_resume_points(lines: Iterable[str], steps: list) -> dict:
+    """按 steps.jsonl 算每个样本的续跑起点：config_name -> ResumePoint。
+
+    规则：取每步最新一条记录，第一个最新结论不是 pass 的步骤为起点；要求起点前的步骤全部 pass，
+    并且最后一次 pass 之后出现过上传标记（UPLOAD_MARK_STEP），否则 OBS 上没有可还原的轨迹、
+    只能从头跑（不放进结果）。起点为 0 或全部已通过的样本也不放进结果。
+    """
+    ids = [s.id for s in steps]
+    per: dict[str, list[dict]] = {}
+    for line in lines:
+        line = (line or "").strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        name = str(rec.get("config_name") or "")
+        if name:
+            per.setdefault(name, []).append(rec)
+    out: dict = {}
+    for name, recs in per.items():
+        latest: dict[str, tuple[int, dict]] = {}
+        last_upload = -1
+        max_attempt = 1
+        for i, r in enumerate(recs):
+            sid = str(r.get("step_id") or "")
+            try:
+                max_attempt = max(max_attempt, int(r.get("attempt") or 1))
+            except (TypeError, ValueError):
+                pass
+            if sid == UPLOAD_MARK_STEP:
+                last_upload = i
+            elif sid in ids:
+                latest[sid] = (i, r)
+        start = next((k for k, sid in enumerate(ids)
+                      if sid not in latest or latest[sid][1].get("decision") != "pass"), len(ids))
+        if start == 0 or start >= len(ids):
+            continue
+        last_pass = max(latest[sid][0] for sid in ids[:start])
+        if last_upload < last_pass:
+            continue
+        out[name] = ResumePoint(start=start, attempt=max_attempt + 1)
+    return out
 
 
 def step_dir(workspace: str, step_id: str, attempt: int = 1) -> str:

@@ -162,11 +162,13 @@ def _make_task(steps, out_dir, *, reformat_result=None, missing=()):
         sandbox_config=SimpleNamespace(workspace="/ws", data_config_path="/ws/config", harness_type="pi"),
         obs_config=SimpleNamespace(traj_save_path="trajs/run1"),
         task_output_path=out_dir, task_steps_record="steps.jsonl",
+        pipeline_resume_steps=False, pipeline_resume={},
         simple_bash_timeout=20, main_python_timeout=100,
     )
     t.client_config = SimpleNamespace(s3=SimpleNamespace(bucket_name="obs://bkt"))
     t._step_env_prefix = ""
     t._main_script_timeout = 0
+    t._step_imports = []
     calls = {"execute_task": 0, "scripts": [], "written": {}, "texts": {}, "proxy_stopped": 0}
 
     async def execute_task(config_file, task_idx):
@@ -189,7 +191,7 @@ def _make_task(steps, out_dir, *, reformat_result=None, missing=()):
         return SimpleNamespace(code=200, data={"exit_code": 0, "stdout": ""})
 
     async def read_result(path):
-        if path.endswith("/reformat/attempt-001/result.json"):
+        if "/reformat/attempt-" in path and path.endswith("/result.json"):
             return reformat_result
         return None
 
@@ -233,6 +235,125 @@ def test_execute_pipeline_pass():
             ("rollout", "pass", "env-1"), ("reformat", "pass", "env-1")]
     assert hive.ERROR_CATALOG["P003"]
     print("OK execute_pipeline: rollout→reformat in one sandbox, inputs/outputs wired, 2 step records")
+
+
+NODE2 = dict(ROLLOUT, id="node2", imports=[{"name": "node1", "obs_root": "obs://bkt/trajs/test1"}])
+REFORMAT2 = dict(REFORMAT, code={"same_as": "node2", "main_python_file": "scripts/step_reformat.py"},
+                 inputs={k: v.replace("rollout.", "node2.") for k, v in REFORMAT["inputs"].items()})
+
+
+def test_imports_parse_and_wire():
+    import hive
+    from utils.pipeline import PipelineConfigError
+
+    steps = _parse([NODE2, REFORMAT2])
+    assert [(i.name, i.obs_root) for i in steps[0].imports] == [("node1", "obs://bkt/trajs/test1")]
+    for bad in ([dict(NODE2, imports=[{"name": "n", "obs_root": "trajs/x"}])],
+                [dict(NODE2, imports=[{"name": "n", "obs_root": "obs://b/x"}] * 2)],
+                [ROLLOUT, dict(REFORMAT, imports=[{"name": "n", "obs_root": "obs://b/x"}])]):
+        try:
+            _parse(bad)
+        except PipelineConfigError:
+            continue
+        raise AssertionError(f"should reject: {bad}")
+
+    with tempfile.TemporaryDirectory() as d:
+        t, calls = _make_task(steps, d, reformat_result=json.dumps({"decision": "pass"}))
+        seen = {}
+
+        async def execute_task(config_file, task_idx):
+            calls["execute_task"] += 1
+            seen["env"] = t._step_env_prefix
+            seen["imports"] = [i.name for i in t._step_imports]
+        t._execute_task = execute_task
+        asyncio.run(t._execute_pipeline("configs/t1.json", 0, "env-1"))
+        assert seen["imports"] == ["node1"]
+        assert "export HIVE_UPSTREAM_DIR=/ws/_upstream/node1 && " in seen["env"]
+        si = calls["written"]["/ws/_steps/node2/attempt-001/input.json"]
+        assert si["inputs"]["node1"]["local_path"] == "/ws/_upstream/node1"
+        assert si["inputs"]["node1"]["obs_uri"] == "obs://bkt/trajs/test1/t1/"
+
+    # 下载：命令带上游样本目录；目录为空 → P002；下载失败 → P004
+    for ls_rc, cp_rc, want in ((0, 0, None), (1, 0, "P002"), (0, 1, "P004")):
+        t, _ = _make_task(steps, tempfile.mkdtemp())
+        t._step_imports = list(steps[0].imports)
+        t.client_config.s3.s3_download_script = ""
+        t.config.obs_config.download_timeout = 60
+        cmds = []
+
+        async def bash(script, timeout, what, _ls=ls_rc, _cp=cp_rc):
+            cmds.append(script)
+            return (_ls if script.startswith("test -n") else _cp), ""
+        t._sandbox_bash = bash
+        try:
+            asyncio.run(t._import_upstream("configs/t1.json"))
+            got = None
+        except hive.HiveError as e:
+            got = e.code
+        assert got == want, (ls_rc, cp_rc, got)
+        assert "obsutil cp obs://bkt/trajs/test1/t1/ /ws/_upstream/node1 -r -f -flat" in cmds[0]
+    print("OK imports: parsed on first step only, input.json + HIVE_UPSTREAM_DIR, download → P002/P004")
+
+
+def test_compute_resume_points():
+    from utils.pipeline import compute_resume_points
+
+    steps = _parse([ROLLOUT, REFORMAT])
+    def rec(cfg, sid, dec, attempt=1):
+        return json.dumps({"config_name": cfg, "step_id": sid, "decision": dec, "attempt": attempt})
+    lines = [
+        rec("a.json", "rollout", "pass"), rec("a.json", "reformat", "error"), rec("a.json", "_upload", "pass"),
+        rec("b.json", "rollout", "pass"), rec("b.json", "reformat", "error"),            # 没上传标记
+        rec("c.json", "rollout", "error"), rec("c.json", "reformat", "skipped"), rec("c.json", "_upload", "pass"),
+        rec("d.json", "rollout", "pass"), rec("d.json", "reformat", "pass"), rec("d.json", "_upload", "pass"),
+        rec("e.json", "_upload", "pass"), rec("e.json", "rollout", "pass"), rec("e.json", "reformat", "error"),
+        rec("f.json", "rollout", "pass"), rec("f.json", "reformat", "error"), rec("f.json", "_upload", "pass"),
+        rec("f.json", "reformat", "error", 2), rec("f.json", "_upload", "pass"),
+    ]
+    got = {k: (v.start, v.attempt) for k, v in compute_resume_points(lines, steps).items()}
+    # a：从 reformat 续跑；b/e：上传标记不在最后一次 pass 之后 → 从头跑；c：rollout 失败；d：全通过
+    assert got == {"a.json": (1, 2), "f.json": (1, 3)}, got
+    print("OK compute_resume_points: needs upload mark after last pass, attempt = max+1")
+
+
+def test_execute_pipeline_resume():
+    from utils.pipeline import ResumePoint
+
+    steps = _parse([ROLLOUT, REFORMAT])
+    with tempfile.TemporaryDirectory() as d:
+        t, calls = _make_task(steps, d, reformat_result=json.dumps({"decision": "pass"}))
+        t.config.pipeline_resume_steps = True
+        t.config.pipeline_resume = {"t1.json": ResumePoint(start=1, attempt=2)}
+        restored = {}
+
+        async def restore(config_file, step, task_root, **kw):
+            restored.update(kw, task_root=task_root)
+        t._execute_restore = restore
+        asyncio.run(t._execute_pipeline("configs/t1.json", 0, "env-1"))
+        assert calls["execute_task"] == 0 and calls["proxy_stopped"] == 0
+        assert restored["source_root"] == "obs://bkt/trajs/run1" and restored["check_stats"] is False
+        assert "/ws/openclaw-task/logs/roller" in restored["clean_paths"]
+        (script,) = calls["scripts"]
+        assert "/ws/_steps/reformat/attempt-002/result.json" in script
+        si = calls["written"]["/ws/_steps/reformat/attempt-002/input.json"]
+        assert si["inputs"]["stats"]["local_path"] == "/ws/openclaw-task/logs/traj_stats_result.json"
+        assert si["step"]["attempt"] == 2
+        assert [(r["step_id"], r["decision"], r["attempt"]) for r in _records(d)] == [("reformat", "pass", 2)]
+    print("OK execute_pipeline resume: restore own traj, skip rollout, rerun reformat as attempt 2")
+
+
+def test_include_list():
+    import hive
+
+    with tempfile.TemporaryDirectory() as d:
+        cfg = SimpleNamespace(task_output_path=d, task_include_record="include.jsonl",
+                              run_input_config_files={"a.json", "b.json", "c.json"})
+        assert hive._apply_include_list(cfg) is None and len(cfg.run_input_config_files) == 3
+        with open(os.path.join(d, "include.jsonl"), "w") as f:
+            f.write("a.json\nc.json\nz.json\n\n")
+        assert hive._apply_include_list(cfg) == 3
+        assert cfg.run_input_config_files == {"a.json", "c.json"}
+    print("OK include list: only configs passed upstream")
 
 
 def test_extra_config_passed_to_scripts():
@@ -485,6 +606,10 @@ def main():
     test_build_step_input()
     test_execute_pipeline_pass()
     test_extra_config_passed_to_scripts()
+    test_imports_parse_and_wire()
+    test_compute_resume_points()
+    test_execute_pipeline_resume()
+    test_include_list()
     test_own_code_outputs_resolve_against_task_root()
     test_execute_pipeline_reject_and_missing()
     test_rollout_failure_skips_downstream()

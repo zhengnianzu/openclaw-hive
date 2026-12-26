@@ -66,19 +66,24 @@ from utils.throttle import ThrottleController, build_from_config
 from utils.pipeline import (
     EXTRA_CONFIG_FILE,
     STEPS_DIR_NAME,
+    UPLOAD_MARK_STEP,
     PipelineConfigError,
     PortSpec,
     StepConfig,
     build_step_input,
     code_extract_dir,
     code_root_of,
+    compute_resume_points,
     extra_config_env,
+    import_env,
+    import_inputs,
     normalize_result,
     parse_pipeline,
     resolve_output,
     restore_plan,
     restore_source_root,
     step_dir,
+    upstream_dir,
 )
 from utils.llm_proxy import (
     PROXY_CONFIG_NAME,
@@ -384,6 +389,8 @@ class TaskConfig:
     # 平台按 complete.jsonl 行数算 completed_tasks，混在一起会让新实例一开始
     # 就顶着源实例的成功数。这里只作为跳过名单读取。
     task_inherited_record: str = "complete.inherited.jsonl"
+    # 多节点流水线的下一阶段：平台写入上一阶段通过的样本名单，存在时只跑名单里的 config。
+    task_include_record: str = "include.jsonl"
     task_download_path: str = "downloads"
     main_code_tar: str = "uploads/openclaw-task.tar"
     main_code_dir: str = ""
@@ -417,6 +424,10 @@ class TaskConfig:
     # 按步限流：step_id -> asyncio.Semaphore，只给配置了 max_concurrency 的步骤建。
     step_semaphores: dict = field(default_factory=dict)
     task_steps_record: str = "steps.jsonl"
+    # 步骤级续跑（run_config.pipeline.resume_steps，只给多节点流水线的阶段实例打开）：
+    # config 文件名 -> ResumePoint，由 run_tasks 按 steps.jsonl 算出。
+    pipeline_resume_steps: bool = False
+    pipeline_resume: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -574,6 +585,8 @@ class OpenClawDistillationTask:
         self.proxy_ports: list[int] = []
         # 流水线第一步注入到主脚本命令前的 `export ...; ` 与超时覆盖；单步流程保持空值。
         self._step_env_prefix: str = ""
+        # 流水线第一步要导入的上游结果（_execute_task 里在启动 harness 前下载）；未启用时为空。
+        self._step_imports: list = []
         self._main_script_timeout: int = 0
 
 
@@ -2084,6 +2097,8 @@ class OpenClawDistillationTask:
         await self._upload_harness_md(config_file, sandbox_type)
         await self._download_s3_agents(sandbox_type)
         await self._upload_data_config(config_file)
+        if self._step_imports:
+            await self._import_upstream(config_file)
         # 单一插件阶段：生成任务独立配置副本并替换 URL、生成/上传映射、启动代理。
         # proxy_enable=false 时整段直接跳过；后续 gateway 按相同规则重建独立副本。
         await self._setup_llm_proxy(config_file, sandbox_type)
@@ -2175,7 +2190,8 @@ class OpenClawDistillationTask:
     def _step_env_exports(self, step: StepConfig, input_path: str, result_path: str, sdir: str) -> str:
         # HIVE_EXTRA_CONFIG 只在该步选了 input.yaml 版本时才有（指向 {sdir}/extra_config.yaml）
         env = {"HIVE_STEP_INPUT": input_path, "HIVE_STEP_OUTPUT": result_path,
-               "HIVE_STEP_ID": step.id, **extra_config_env(step, sdir), **step.step_env}
+               "HIVE_STEP_ID": step.id, **extra_config_env(step, sdir),
+               **import_env(step, self.config.sandbox_config.workspace), **step.step_env}
         return "".join(f"export {k}={shlex.quote(str(v))} && " for k, v in env.items())
 
     async def _append_step_record(self, record: dict) -> None:
@@ -2205,7 +2221,34 @@ class OpenClawDistillationTask:
         )
         self.logger.info(f"[pipeline] llm proxy stopped before handoff (rc={rc})")
 
-    async def _execute_restore(self, config_file: str, step: StepConfig, task_root: str) -> None:
+    async def _import_upstream(self, config_file: str) -> None:
+        """多节点流水线：把上游阶段该样本的 OBS 目录下载到 {workspace}/_upstream/{name}/。
+
+        平台只把上一阶段通过的样本放进本阶段（include.jsonl），所以目录为空按缺输入（P002）处理。
+        """
+        s3 = self.client_config.s3
+        exe = s3.s3_download_script or "obsutil"
+        stem = Path(config_file).stem
+        workspace = self.config.sandbox_config.workspace
+        for imp in self._step_imports:
+            src = f"{imp.obs_root}/{stem}/"
+            dst = shlex.quote(upstream_dir(workspace, imp.name))
+            started = time.time()
+            rc, _ = await self._sandbox_bash(
+                f"mkdir -p {dst} && {exe} cp {shlex.quote(src)} {dst} -r -f -flat",
+                self.config.obs_config.download_timeout, f"import {imp.name}")
+            if rc != 0:
+                raise HiveError("P004", detail=f"import {imp.name}: {src} (rc={rc})")
+            rc, _ = await self._sandbox_bash(
+                f'test -n "$(ls -A {dst} 2>/dev/null)"', self.config.simple_bash_timeout, "check import")
+            if rc != 0:
+                raise HiveError("P002", detail=f"上游结果为空: {src}")
+            self.logger.info(f"[import] {src} -> {upstream_dir(workspace, imp.name)} "
+                             f"in {time.time() - started:.1f}s")
+
+    async def _execute_restore(self, config_file: str, step: StepConfig, task_root: str,
+                               *, source_root: str = "", clean_paths: Optional[list] = None,
+                               check_stats: bool = True) -> None:
         """restore 步骤：解压代码 → 把 {source}/{config_stem}/ 下的轨迹下载回原沙箱路径。
 
         _upload_traj_to_obs 的逆过程（映射规则见 utils/pipeline.restore_plan）。路径与原沙箱
@@ -2215,7 +2258,8 @@ class OpenClawDistillationTask:
         await self._setup_linux_obsutil()
         await self._upload_and_extract_code("linux")
         s3 = self.client_config.s3
-        source_root = restore_source_root(step.params.get("source_traj_path", ""), s3.bucket_name)
+        if not source_root:
+            source_root = restore_source_root(step.params.get("source_traj_path", ""), s3.bucket_name)
         config_stem = Path(config_file).stem
         plan = restore_plan(
             source_root=source_root,
@@ -2245,11 +2289,14 @@ class OpenClawDistillationTask:
             self.logger.info(f"[restore] {item.obs_uri} -> {item.local_path}{note} "
                              f"in {time.time() - started:.1f}s")
 
-        # 源目录里有上次 reformat / 内嵌导出的产物，清掉再交给 reformat，避免新旧混在一起。
+        # 源目录里有上次 reformat / 内嵌导出的产物，清掉再交给后续步骤，避免新旧混在一起。
         logs = PurePosixPath(task_root, "logs")
+        if clean_paths is None:
+            clean_paths = [str(logs / "roller"), str(logs / "panguml")]
         stats = shlex.quote(str(logs / "traj_stats_result.json"))
+        rm = ("rm -rf " + " ".join(shlex.quote(p) for p in clean_paths) + "; ") if clean_paths else ""
         rc, _ = await self._sandbox_bash(
-            f"rm -rf {shlex.quote(str(logs / 'roller'))} {shlex.quote(str(logs / 'panguml'))}; test -f {stats}",
+            f"{rm}{'test -f ' + stats if check_stats else 'true'}",
             self.config.simple_bash_timeout, "check restored stats")
         if rc != 0:
             raise HiveError("P002", detail=f"源轨迹缺少 logs/traj_stats_result.json: {source_root}/{config_stem}/")
@@ -2274,6 +2321,26 @@ class OpenClawDistillationTask:
         resolved_outputs: dict[str, dict] = {}
         results: dict[str, dict] = {}
         attempt = 1
+        start_idx = 0
+        task_root = code_root_of(steps[0], by_id, workspace, top_dir_of=_tar_top_dir)
+        resume = (self.config.pipeline_resume.get(task_info["config_name"])
+                  if self.config.pipeline_resume_steps else None)
+        if resume is not None and obs_prefix:
+            # 步骤级续跑：前面的步骤上次已通过并上传。新沙箱里从本实例自己的轨迹目录还原，
+            # 清掉要重跑的步骤的旧产物，再从起点继续；被跳过的步骤不再写 steps.jsonl。
+            start_idx, attempt = resume.start, resume.attempt
+            self.logger.info(f"[pipeline] resume from step={steps[start_idx].id} "
+                             f"({start_idx + 1}/{len(steps)}) attempt={attempt}")
+            clean = [resolve_output(spec, task_root, "")["local_path"]
+                     for s in steps[start_idx:] for spec in s.outputs.values()
+                     if spec.path not in ("", ".")]
+            await self._execute_restore(config_file, steps[0], task_root,
+                                        source_root=obs_prefix.rsplit("/", 1)[0],
+                                        clean_paths=clean, check_stats=False)
+            for s in steps[:start_idx]:
+                resolved_outputs[s.id] = {name: resolve_output(spec, task_root, obs_prefix)
+                                          for name, spec in s.outputs.items()}
+                results[s.id] = {"decision": "pass", "params": {}, "resumed": True}
 
         async def record(step: StepConfig, decision: str, error_code: str = "",
                          error: str = "", started: float = 0.0) -> None:
@@ -2290,15 +2357,18 @@ class OpenClawDistillationTask:
                 self.logger.error(f"[pipeline] write steps record failed: {e}")
 
         for idx, step in enumerate(steps):
+            if idx < start_idx:
+                continue
             started = time.perf_counter()
             sdir = step_dir(workspace, step.id, attempt)
             input_path = f"{sdir}/input.json"
             result_path = f"{sdir}/result.json"
             code_root = code_root_of(step, by_id, workspace, top_dir_of=_tar_top_dir)
-            task_root = code_root_of(steps[0], by_id, workspace, top_dir_of=_tar_top_dir)
             step_input = build_step_input(step=step, attempt=attempt, task=task_info,
                                           resolved_outputs=resolved_outputs,
                                           upstream_results=results)
+            if idx == 0 and step.imports:
+                step_input["inputs"].update(import_inputs(step, workspace, config_stem))
             self.logger.info(f"[pipeline] step={step.id} ({idx + 1}/{len(steps)}) BEGIN code_root={code_root}")
             sem = self.config.step_semaphores.get(step.id)
             exit_code = 0
@@ -2314,10 +2384,11 @@ class OpenClawDistillationTask:
                         await self._write_sandbox_json(input_path, step_input, "write step input")
                         await self._write_extra_config(step, sdir)
                         self._step_env_prefix = self._step_env_exports(step, input_path, result_path, sdir)
+                        self._step_imports = list(step.imports)
                         self._main_script_timeout = step.timeout
                         await self._execute_task(config_file, task_idx)
                     else:
-                        if idx == 1:
+                        if idx == 1 and start_idx == 0:
                             await self._stop_llm_proxy_for_handoff()
                         if step.code_tar:
                             await self._upload_and_extract_code(
@@ -2477,6 +2548,13 @@ class OpenClawDistillationTask:
                         f"finalize=END   name=upload_traj_to_obs "
                         f"result={'ok' if uploaded else 'FAIL'}"
                     )
+                    if uploaded and self.config.pipeline_resume_steps:
+                        # 步骤级续跑的依据：这之前通过的步骤，产物已在 OBS 上，可以还原
+                        await self._append_step_record({
+                            "config_name": os.path.basename(config_file), "task_idx": task_idx,
+                            "step_id": UPLOAD_MARK_STEP, "decision": "pass",
+                            "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        })
                 except Exception as e:
                     self.logger.error(
                         f"upload_traj_to_obs raised despite internal try: "
@@ -2669,6 +2747,18 @@ async def _worker(
             task_queue.task_done()
 
 
+def _apply_include_list(config: TaskConfig) -> Optional[int]:
+    """多节点流水线的下一阶段：include.jsonl 存在时只跑名单里的 config。返回名单长度（无名单为 None）。"""
+    include_file = os.path.join(config.task_output_path, config.task_include_record)
+    if not os.path.exists(include_file):
+        return None
+    with open(include_file, "r", encoding="utf-8") as f:
+        include = {line.strip() for line in f if line.strip()}
+    config.run_input_config_files &= include
+    logger.info(f"Include list: {len(include)} configs, {len(config.run_input_config_files)} present")
+    return len(include)
+
+
 async def run_tasks(
     task_config: TaskConfig,
     task_start: int = 0,
@@ -2762,6 +2852,19 @@ async def run_tasks(
 
         if os.path.exists(failed_file):
             os.remove(failed_file)
+
+    _apply_include_list(config)
+
+    if config.pipeline_steps and config.pipeline_resume_steps:
+        steps_file = os.path.join(config.task_output_path, config.task_steps_record)
+        if os.path.exists(steps_file):
+            with open(steps_file, "r", encoding="utf-8") as f:
+                config.pipeline_resume = compute_resume_points(f, config.pipeline_steps)
+            config.pipeline_resume = {k: v for k, v in config.pipeline_resume.items()
+                                      if k not in config.run_output_complete_record}
+            logger.info(f"Step resume points: " + ", ".join(
+                f"{k}->{config.pipeline_steps[v.start].id}" for k, v in sorted(config.pipeline_resume.items()))
+                if config.pipeline_resume else "Step resume points: none")
 
     logger.info(
         f"Starting {task_num} tasks (offset={task_start}) with {concurrent_num} workers, "
@@ -2967,6 +3070,8 @@ def main() -> None:
         print(f"  Pipeline config invalid: {e}")
         raise SystemExit(2)
     if task_config.pipeline_steps:
+        task_config.pipeline_resume_steps = bool(
+            isinstance(raw_pipeline, dict) and raw_pipeline.get("resume_steps"))
         # 第一步走原有 _execute_task，它只认 main_code_tar；两者以流水线配置为准对齐。
         first = task_config.pipeline_steps[0]
         task_config.main_code_tar = first.code_tar
@@ -2977,8 +3082,10 @@ def main() -> None:
             print(f"  Restore from: {first.params.get('source_traj_path')} (LLM proxy forced off)")
         print("  Pipeline: " + " -> ".join(
             f"{s.id}({s.sandbox}{', max=' + str(s.max_concurrency) if s.max_concurrency else ''}"
-            f"{', input v' + str(s.extra_config_version) if s.extra_config else ''})"
-            for s in task_config.pipeline_steps))
+            f"{', input v' + str(s.extra_config_version) if s.extra_config else ''}"
+            f"{', import ' + ','.join(i.name for i in s.imports) if s.imports else ''})"
+            for s in task_config.pipeline_steps)
+            + ("  [step resume on]" if task_config.pipeline_resume_steps else ""))
 
     asyncio.run(run_tasks(
         task_config=task_config,

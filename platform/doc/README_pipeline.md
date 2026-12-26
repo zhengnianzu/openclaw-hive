@@ -256,6 +256,60 @@ hive 和步骤脚本之间只通过两个文件交接，都放在沙箱内的 `{
 - 本地验证：按 `restore_plan` 从 `traj_admin2612252046-pipe/task-qa-cc-shelf/` 下载后跑 step_reformat（openclaw-task main `2012ffb`），结论为 pass，ACTF 2 条、分段 2 个、PanguML 文件 6 个。原试跑只有 ACTF 1 条：这个样本 rollout 跑过两次（`logs/trajectories/` 下有 20261225T204707 和 20261225T205242），上传不清理目标目录，OBS 上积累了两次的会话（20423613、533fbc7f）。原沙箱里只有最后一次的会话，restore 会把两次都下载回来，export_roller 按首条用户输入匹配，两条都会导出。
 - 已知限制：源样本在同一个轨迹目录里重跑过时，restore 会带回旧会话，产出的 ACTF 会多于原来。需要严格对齐时，先清理源目录里的旧会话，或者只用没有重跑过的实例作为源。
 
+## 多节点流水线任务（2026-12-26）
+
+多个智能体节点串成一条流水线，每个节点有自己的 harness / 模型 / key 和 OBS 结果路径，例如：
+
+```
+数据集 → node1（claude-code，新建沙箱，结果 test1）→ reformat（reuse，test1）
+       → node2（codex，新建沙箱，先导入 node1 的结果，结果 test2）→ reformat2（reuse，test2）
+```
+
+### 模型
+
+- **阶段 = 沙箱组 = 一个普通实例。** 模板里每个 `sandbox: new` 的步骤开一个新阶段，后面的 reuse 步骤跟着它。每个阶段实例就是一个单实例流水线，进度、日志、浅层分析、导出、重启都沿用实例原有功能。
+- 新表 `pipeline_runs`（流水线任务）：`id, name, template_id, template_name, params_json, status, current_stage, error, created_by, created_at, updated_at`。`task_instances` 加 `pipeline_run_id`、`pipeline_stage`（0 起）。
+- `params_json = {base: 启动页公共参数, nodes: {节点id: 按节点填的值}, stages: [{head, step_ids, steps, imports, request}]}`，`request` 是该阶段解析好的 InstanceCreate，含 key；读接口用 `mask_create_params` 打码。
+- run 状态：`pending`（建 / 续跑中）、`running`、`completed`（每阶段样本全部通过）、`finished`（跑完但有失败样本，可续跑）、`failed`、`stopped`。
+
+### 模板（services/pipeline_templates.py）
+
+- rollout（编辑页叫「智能体节点」）不再限定第一步，第一步之后出现即开新阶段；restore 仍只能是第一步。最多 4 个阶段。
+- 智能体节点的 overrides 可带 `config_template_id`（配置模板：harness_type、model_base_url、model_id、model_api_type、invite_code、agents（去掉 key）、image_name、code_repo_id）。合并顺序：启动页 < 配置模板 < 节点覆盖项 < 启动页按节点填的值。配置模板是个人资源，按 id 读，不校验 owner。
+- 非第一阶段的智能体节点有 `imports: [上游节点id]`，缺省为上一阶段；`[]` 表示不导入。只能引用前面阶段的智能体节点。
+- reuse 步骤的缺省输入和 `same_as` 连本阶段的第一个节点；显式引用其它阶段的步骤会被拒绝（不同阶段是不同沙箱）。
+- `split_stages(steps)` 按 `sandbox: new` 切段，每段单独 `expand_pipeline`。`expand_pipeline` 新增 `imports=[{name, obs_root}]`（写到第一步）和 `resume_steps`；传入多阶段 steps 时报错。
+- 单实例入口（`POST /api/instances` 带 `pipeline_template_id`）遇到多阶段模板返回 400，单阶段模板行为不变（也会展开第一步的 `config_template_id`）。
+
+### hive（hive.py、utils/pipeline.py）
+
+- **导入上游**：`StepConfig.imports`，只允许在启动 harness 的第一步。`_execute_task` 上传配置后执行 `mkdir -p {workspace}/_upstream/{name} && obsutil cp {obs_root}/{config_stem}/ ... -r -f -flat`，非 0 退出码记 P004，目录为空记 P002。input.json 的 `inputs[name]` 为 `kind: dir`（`local_path`、`obs_uri`），环境变量 `HIVE_UPSTREAM_DIR` 指向第一个导入的目录。放在独立目录、不还原到原路径，因为上下游 harness 不同。
+- **样本白名单**：`{task_output_path}/include.jsonl` 存在时，`run_tasks` 只跑名单里的 config（`_apply_include_list`）。
+- **步骤级续跑**（`pipeline.resume_steps: true`，平台只给阶段实例打开）：上传成功后往 steps.jsonl 追加 `step_id: "_upload"`。启动时 `compute_resume_points` 对未完成样本算起点：每步取最新记录，起点 = 第一个不是 pass 的步骤，且要求 `_upload` 记录在前面步骤最后一次 pass 之后；起点为 0 时从头跑。续跑时新建沙箱、解压代码，用 `_execute_restore(source_root=本阶段 traj_save_path)` 把本样本自己的轨迹下载回来，从起点执行，attempt = 原最大值 + 1。`summarize_steps_jsonl` 跳过 `_` 开头的标记。
+
+### 平台编排（services/pipeline_runs.py + routers/pipeline_runs.py）
+
+- `POST /api/pipeline-runs {template_id, base, nodes}`：`plan_stages` 解析每阶段的 InstanceCreate 并提前校验，结果路径缺省 `{harness 前缀}/traj_{task_name}_{节点id}`，各阶段不能相同。下游阶段 `start_index=0, total_num=0`，`source_traj_path` 只给第一阶段。只创建并启动第 1 阶段（`create_instance_impl(..., pipeline_stage=...)` + `start_instance`，队列逻辑不变）。
+- 推进：`background_cache_refresher`（只在 leader worker 跑）每轮调 `pipeline_runs.tick()`，看 running 的 run 的当前阶段实例：
+  - 还在 created / queued / preparing / running，或已判 completed / finished 但进程没退出 → 等；
+  - completed / finished：最后一阶段 → run 置 completed / finished；没有通过的样本 → failed；否则 `UPDATE ... SET current_stage=k+1 WHERE current_stage=k AND status='running'` 抢占，建阶段 k+1：`include.jsonl` = 阶段 k 的 complete.jsonl，imports 的 `obs_root` = 上游实例 config.yaml 的 `s3.bucket_name`（hive 上传用的桶）+ `traj_save_path`；
+  - failed / stopped → run 置 failed / stopped，记原因。
+- `POST /{id}/resume`：从第一个「没建实例 / 不是 completed / 通过数 < 样本数」的阶段重启（已有实例就重启同一个实例，跳过 complete.jsonl 里的样本）。重启前清空该实例的 failed.jsonl，避免状态同步拿旧失败数把正在跑的实例判成 finished。下游阶段在上游重跑后重新生成 include.jsonl 再重启。
+- `POST /{id}/stop`：run 先置 stopped，再停当前阶段实例。`GET /api/pipeline-runs`、`GET /{id}`：每阶段的实例、状态、通过 / 失败 / 样本数、结果路径，详情带打码后的参数。
+- 阶段实例的 total_tasks：`_prepare_instance` 发现 include.jsonl 时取「名单 ∩ 输入目录」的数量。
+
+### 前端
+
+- 流水线编辑页：「添加模块」里有「智能体节点（新建沙箱，开始新阶段）」，基础配置里选配置模板、导入上游结果、代码仓和 input 版本；流程图按阶段标「阶段 1 / 阶段 2」。
+- 新建任务页顶部切换「普通任务 | 流水线任务」。流水线任务（`components/CreatePipelineRun.vue`）选模板后显示节点图，点节点在侧栏填结果路径、Key、模型 / Base URL / 镜像 / 代码仓（留空取生效值，输入框灰字就是生效值）；结果路径重复时节点标红。下面的表单是各节点的缺省值。「高级 → 代码仓」恢复为单个代码仓。
+- 「流水线任务」菜单：列表 `PipelineRuns.vue`、详情 `PipelineRunDetail.vue`（阶段图、样本漏斗、各阶段参数、续跑 / 停止 / 复制）。任务列表里阶段实例显示「流水线 #id · 阶段 k」标签，模板列表有「启动」按钮。
+
+### 测试
+
+- `test/test_pipeline.py`（hive）：imports 解析与下载、`compute_resume_points`、续跑走还原分支、include.jsonl。
+- `platform/test/test_pipeline_templates.py`：拆阶段、本阶段缺省连线、imports 缺省与校验、配置模板字段、`_upload` 不计入汇总。
+- `platform/test/test_pipeline_runs.py`：合并优先级、结果路径缺省与去重、推进（两个调用方拿同一份旧快照只建一个阶段实例）、include.jsonl 与 imports 写进 config.yaml、阶段失败后续跑跳过已通过阶段、没有通过样本时 run 失败、停止、脱敏。
+
 ## 第二期
 
 - eval 等新步骤类型：有了具体任务定义后，在 `STEP_TYPES` 里登记。

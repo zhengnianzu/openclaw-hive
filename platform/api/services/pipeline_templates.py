@@ -5,13 +5,18 @@
   S 沙箱运行时   只对新建沙箱的步骤生效；reuse 步骤沿用所在沙箱
   H Harness/模型 只对启动 harness 的步骤生效
   C 代码与入口   纯步骤级
-第一期只有 rollout（第一步，S/H/C 均可覆盖）和 reformat（reuse，只吃 C）。
+步骤类型：rollout（智能体节点，新建沙箱，S/H/C 均可覆盖）和 reformat（reuse，只吃 C）。
 restore 是第一步的另一种形态：不跑 harness，把 OBS 上已有的轨迹下载回沙箱，
 后面接 reformat 即可「跳过 rollout 直接转换」。
 rollout 的 S/H 覆盖直接改写本次建实例的 InstanceCreate（rollout 就是实例原有的那次执行），
 其余步骤的 C 覆盖写进 run_config.pipeline.steps[*]，由 hive.py / utils/pipeline.py 执行。
 
 模板里禁止出现明文密钥：模板是共享资源，key 一律走新建任务页或 key 申请流程。
+
+多阶段（多节点流水线任务）：每个 sandbox: new 的步骤开一个新阶段，阶段内后面的 reuse 步骤跟着它。
+每个阶段建成一个普通实例（split_stages + expand_pipeline），由 services/pipeline_runs.py 依次推进。
+非第一阶段的智能体节点可声明 imports（上游阶段的节点 id，缺省 = 上一阶段），执行前把上游该样本的
+OBS 结果下载到沙箱 _upstream/<节点id>/。只有一个阶段的模板与原来完全一样。
 """
 
 from __future__ import annotations
@@ -55,6 +60,12 @@ SECRET_FIELDS = ("model_api_key", "serper_api_key", "vl_api_key", "user_proxy_ap
 
 _FIELD_GROUP = {f: g for g, fields in PARAM_GROUPS.items() for f in fields}
 
+# 智能体节点可引用一个「配置模板」（config_templates，harness / 模型 / 镜像 / 代码仓的组合），
+# 建实例时展开成下面这些 InstanceCreate 字段。优先级：节点字段 > 配置模板 > 新建任务页。
+CONFIG_TEMPLATE_FIELD = "config_template_id"
+CONFIG_TEMPLATE_COLUMNS = ("harness_type", "model_base_url", "model_id", "model_api_type",
+                           "invite_code", "image_name", "code_repo_id")
+
 # ---------------------------------------------------------------------------
 # 步骤类型
 # ---------------------------------------------------------------------------
@@ -76,7 +87,8 @@ STEP_TYPES: dict[str, dict[str, Any]] = {
         "consumes": [GROUP_T, GROUP_S, GROUP_H, GROUP_C],
         "sandbox": {"allowed": ["new"], "default": "new"},
         "harness_start": True,
-        "first_only": True,
+        # 第一步之后出现即开启新阶段（多节点流水线任务）
+        "first_only": False,
         "inputs": {},
         "outputs": ROLLOUT_OUTPUTS,
         # 已知键校验类型；其余键放行 —— 自定义代码在代码仓 input.yaml 里声明自己的参数。
@@ -139,6 +151,7 @@ STEP_TYPES: dict[str, dict[str, Any]] = {
 }
 
 MAX_STEPS = 8
+MAX_STAGES = 4
 _ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
 _ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -169,6 +182,15 @@ def _check_overrides(overrides: Mapping, step_type: Mapping, sandbox: str, label
     out = {}
     consumes = set(step_type["consumes"])
     for key, value in overrides.items():
+        if key == CONFIG_TEMPLATE_FIELD:
+            if not step_type["harness_start"] or sandbox != "new":
+                raise PipelineTemplateError(f"{label}: 只有智能体节点可以引用配置模板")
+            if value in (None, "", 0):
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise PipelineTemplateError(f"{label}.{CONFIG_TEMPLATE_FIELD} 必须是正整数")
+            out[key] = value
+            continue
         if key in SECRET_FIELDS:
             raise PipelineTemplateError(f"{label}: 模板里不能保存明文密钥 {key}，请在新建任务页填写")
         group = _FIELD_GROUP.get(key)
@@ -206,8 +228,12 @@ def validate_steps(raw_steps: Any) -> list[dict]:
     """校验并规范化模板的 steps。返回补齐默认值后的列表（存库 / 展开都用它）。
 
     每一步的规范化形态：
-      {id, type, sandbox, overrides{}, params{}, inputs{本地名: "上游.输出"},
+      {id, type, sandbox, overrides{}, inputs{本地名: "上游.输出"},
        max_concurrency, on_reject}
+    非第一阶段的智能体节点另有 imports: [上游阶段的节点 id]。
+
+    阶段：sandbox: new 的步骤开启新阶段。reuse 步骤的输入与 same_as 只能连本阶段的步骤
+    （不同阶段是不同沙箱、不同实例），跨阶段的数据走 imports。
     """
     if not isinstance(raw_steps, list) or not raw_steps:
         raise PipelineTemplateError("steps 不能为空")
@@ -216,6 +242,8 @@ def validate_steps(raw_steps: Any) -> list[dict]:
 
     out: list[dict] = []
     outputs_by_step: dict[str, dict] = {}
+    stage_heads: list[str] = []          # 各阶段第一个步骤的 id
+    stage_ids: set[str] = set()          # 当前阶段已有的步骤 id
     for idx, raw in enumerate(raw_steps):
         if not isinstance(raw, Mapping):
             raise PipelineTemplateError(f"steps[{idx}] 必须是对象")
@@ -230,7 +258,7 @@ def validate_steps(raw_steps: Any) -> list[dict]:
             raise PipelineTemplateError(f"步骤 id 重复: {step_id}")
         label = f"步骤 {step_id}"
 
-        if idx == 0 and not st["first_only"]:
+        if idx == 0 and "new" not in st["sandbox"]["allowed"]:
             raise PipelineTemplateError(f"第一步必须是 rollout 或 {RESTORE_TYPE}")
         if idx > 0 and st["first_only"]:
             raise PipelineTemplateError(f"{label}: {type_name} 只能作为第一步")
@@ -239,6 +267,31 @@ def validate_steps(raw_steps: Any) -> list[dict]:
         if sandbox not in st["sandbox"]["allowed"]:
             raise PipelineTemplateError(
                 f"{label}: {type_name} 的 sandbox 只能是 {st['sandbox']['allowed']}，收到 {sandbox!r}")
+        is_head = sandbox == "new"
+        if is_head:
+            stage_ids = set()
+        if is_head and len(stage_heads) >= MAX_STAGES:
+            raise PipelineTemplateError(f"最多 {MAX_STAGES} 个阶段（智能体节点）")
+
+        imports: Optional[list] = None
+        if is_head and stage_heads:
+            raw_imports = raw.get("imports")
+            if raw_imports is None:
+                raw_imports = [stage_heads[-1]]       # 缺省导入上一阶段的结果
+            if not isinstance(raw_imports, list):
+                raise PipelineTemplateError(f"{label}.imports 必须是步骤 id 数组")
+            imports = []
+            for ref in raw_imports:
+                ref = str(ref).strip()
+                if ref not in stage_heads:
+                    raise PipelineTemplateError(
+                        f"{label}.imports 只能引用前面阶段的智能体节点，收到 {ref!r}（可选 {stage_heads}）")
+                if ref not in imports:
+                    imports.append(ref)
+            if imports and not st["harness_start"]:
+                raise PipelineTemplateError(f"{label}: {type_name} 不能导入上游结果")
+        elif raw.get("imports"):
+            raise PipelineTemplateError(f"{label}: 只有非第一阶段的智能体节点可以导入上游结果（imports）")
 
         overrides = raw.get("overrides") or {}
         if not isinstance(overrides, Mapping):
@@ -252,10 +305,11 @@ def validate_steps(raw_steps: Any) -> list[dict]:
 
         inputs = {}
         for name, ref in (st.get("default_inputs") or {}).items():
-            # 缺省连线写的是 rollout.*；第一步换成 restore 等其它类型时连到第一步的同名输出。
+            # 缺省连线写的是 rollout.*；连到本阶段第一个节点的同名输出
+            # （第一步是 restore、节点改了 id、或处在第二阶段时都成立）。
             up_id, _, out_name = str(ref).partition(".")
-            if up_id not in outputs_by_step and out:
-                ref = f"{out[0]['id']}.{out_name}"
+            if up_id not in stage_ids and stage_heads and not is_head:
+                ref = f"{stage_heads[-1]}.{out_name}"
             inputs[name] = ref
         inputs.update(raw.get("inputs") or {})
         for name, spec in st["inputs"].items():
@@ -269,6 +323,9 @@ def validate_steps(raw_steps: Any) -> list[dict]:
             up_outs = outputs_by_step.get(up_id)
             if up_outs is None:
                 raise PipelineTemplateError(f"{label}.inputs.{name} 引用了不在它前面的步骤: {up_id!r}")
+            if up_id not in stage_ids:
+                raise PipelineTemplateError(
+                    f"{label}.inputs.{name} 引用了其它阶段的步骤 {up_id!r}；跨阶段请用智能体节点的导入（imports）")
             if out_name not in up_outs:
                 raise PipelineTemplateError(f"{label}.inputs.{name} 引用的输出不存在: {ref}")
             want, have = st["inputs"][name], up_outs[out_name]
@@ -284,26 +341,67 @@ def validate_steps(raw_steps: Any) -> list[dict]:
             max_conc = int(raw.get("max_concurrency") or 0)
         except (TypeError, ValueError):
             raise PipelineTemplateError(f"{label}.max_concurrency 必须是整数")
-        if max_conc < 0 or (idx == 0 and max_conc):
+        if max_conc < 0 or (is_head and max_conc):
             raise PipelineTemplateError(
-                f"{label}.max_concurrency 不合法（第一步的并发就是实例并发 concurrent_num）")
+                f"{label}.max_concurrency 不合法（阶段第一步的并发就是实例并发 concurrent_num）")
         on_reject = str(raw.get("on_reject") or "stop")
         if on_reject not in ("stop", "continue"):
             raise PipelineTemplateError(f"{label}.on_reject 只能是 stop 或 continue")
 
-        out.append({
+        item = {
             "id": step_id, "type": type_name, "sandbox": sandbox,
             "overrides": overrides, "inputs": inputs,
             "max_concurrency": max_conc, "on_reject": on_reject,
-        })
+        }
+        if imports is not None:
+            item["imports"] = imports
+        out.append(item)
         outputs_by_step[step_id] = st["outputs"]
+        stage_ids.add(step_id)
+        if is_head:
+            stage_heads.append(step_id)
+    return out
+
+
+def split_stages(steps: list[dict]) -> list[list[dict]]:
+    """按 sandbox: new 把规范化后的 steps 切成阶段。每段都是一个合法的单阶段 steps。"""
+    stages: list[list[dict]] = []
+    for s in steps:
+        if s.get("sandbox") == "new" or not stages:
+            stages.append([])
+        stages[-1].append(s)
+    return stages
+
+
+def is_multi_stage(steps: list[dict]) -> bool:
+    return any(s.get("sandbox") == "new" for s in steps[1:])
+
+
+def resolve_config_template(conn, template_id: Optional[int]) -> dict:
+    """配置模板 → InstanceCreate 字段（只取非空值；agents 去掉 key，key 在启动页按节点填）。"""
+    if not template_id:
+        return {}
+    row = conn.execute("SELECT * FROM config_templates WHERE id = ?", (int(template_id),)).fetchone()
+    if not row:
+        raise PipelineTemplateError(f"配置模板不存在: {template_id}")
+    row = dict(row)
+    out = {k: row[k] for k in CONFIG_TEMPLATE_COLUMNS if row.get(k) not in (None, "")}
+    try:
+        agents = json.loads(row.get("agents_json") or "[]")
+    except ValueError:
+        agents = []
+    if isinstance(agents, list) and agents:
+        out["agents"] = [
+            {k: v for k, v in a.items() if k not in ("api_key", "api_keys")}
+            for a in agents if isinstance(a, Mapping)
+        ]
     return out
 
 
 def rollout_request_overrides(steps: list[dict]) -> dict:
     """第一步（rollout）的 S/H/C 覆盖，用来改写本次建实例的 InstanceCreate。"""
     ov = dict(steps[0].get("overrides") or {})
-    for key in ("timeout", "step_env", "main_python_file", "input_version"):
+    for key in ("timeout", "step_env", "main_python_file", "input_version", CONFIG_TEMPLATE_FIELD):
         ov.pop(key, None)  # 这几项不在 InstanceCreate 上，展开时写进 pipeline.steps[0]
     return ov
 
@@ -343,6 +441,8 @@ def expand_pipeline(
     first_repo_id: Optional[int] = None,
     traj_save_path: str = "",
     source_traj_path: str = "",
+    imports: Optional[list[dict]] = None,
+    resume_steps: bool = False,
 ) -> dict:
     """把规范化后的模板 steps 展开成 hive 读取的 run_config.pipeline。
 
@@ -363,7 +463,13 @@ def expand_pipeline(
     traj_save_path：本实例的轨迹保存路径（已去桶前缀），restore 的源目录不能与它相同。
     source_traj_path：新建任务页「OBS配置 → 源轨迹保存路径」，restore 步骤的源目录
       （优先于 input.yaml 里的同名键）。
+    imports：多节点流水线任务的阶段实例才有，[{name, obs_root}]，写到第一步；
+      obs_root 是上游阶段实例的 obs://桶/轨迹保存路径，hive 按样本下载 {obs_root}/{config 名}/。
+    resume_steps：打开 hive 的步骤级续跑（只给流水线任务的阶段实例）。
+    steps 必须是单个阶段；多阶段模板先 split_stages 再逐段展开。
     """
+    if is_multi_stage(steps):
+        raise PipelineTemplateError("多阶段流水线模板请在「新建任务 → 流水线任务」里启动")
     if str(source_traj_path or "").strip() and steps[0]["type"] != RESTORE_TYPE:
         raise PipelineTemplateError(
             f"填写了源轨迹保存路径，但流水线第一步是 {steps[0]['type']}；"
@@ -434,7 +540,12 @@ def expand_pipeline(
         if s.get("max_concurrency"):
             item["max_concurrency"] = int(s["max_concurrency"])
         out_steps.append(item)
-    return {"version": 1, "steps": out_steps}
+    if imports:
+        out_steps[0]["imports"] = [{"name": str(i["name"]), "obs_root": str(i["obs_root"])} for i in imports]
+    pipeline = {"version": 1, "steps": out_steps}
+    if resume_steps:
+        pipeline["resume_steps"] = True
+    return pipeline
 
 
 def _restore_source(value: Any, traj_save_path: str, step_id: str) -> str:
@@ -478,7 +589,7 @@ def summarize_steps_jsonl(lines: Iterable[str], step_ids: Optional[list[str]] = 
         except ValueError:
             continue
         sid = str(rec.get("step_id") or "")
-        if not sid:
+        if not sid or sid.startswith("_"):     # _upload 等 hive 内部标记，不是步骤
             continue
         if sid not in order:
             order.append(sid)

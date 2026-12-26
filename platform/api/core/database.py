@@ -1402,7 +1402,35 @@ def init_db_unlocked():
                 created_by TEXT DEFAULT '',
                 updated_at TIMESTAMP
             );
+
+            -- 流水线任务（多节点流水线）：按阶段串起多个普通实例，见 services/pipeline_runs.py。
+            -- params_json 含各阶段解析后的 InstanceCreate（带 key），读接口一律脱敏。
+            CREATE TABLE IF NOT EXISTS pipeline_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                template_id INTEGER,
+                template_name TEXT DEFAULT '',
+                params_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                current_stage INTEGER NOT NULL DEFAULT 0,
+                error TEXT DEFAULT '',
+                created_by TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_pipeline_runs_status ON pipeline_runs(status);
         """)
+
+        # migrate: 流水线任务的阶段实例
+        for col in ("pipeline_run_id INTEGER DEFAULT NULL", "pipeline_stage INTEGER DEFAULT NULL"):
+            try:
+                conn.execute(f"ALTER TABLE task_instances ADD COLUMN {col}")
+            except Exception:
+                pass
+        try:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ti_pipeline_run ON task_instances(pipeline_run_id)")
+        except Exception:
+            pass
 
         # 字典表初始只放 common 兜底，其余由运维在页面上按需创建
         try:

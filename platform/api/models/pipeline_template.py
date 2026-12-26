@@ -18,6 +18,8 @@ class PipelineStep(BaseModel):
     inputs: Dict[str, str] = Field(default_factory=dict)   # 留空 = 步骤类型的默认连线
     max_concurrency: int = 0
     on_reject: str = "stop"
+    # 非第一阶段的智能体节点：导入哪些上游阶段节点的结果。None = 上一阶段；[] = 不导入。
+    imports: Optional[List[str]] = None
 
 
 class PipelineTemplateCreate(BaseModel):
@@ -41,3 +43,11 @@ class PipelineTemplateInfo(BaseModel):
     created_at: str
     created_by: str = ""
     updated_at: Optional[str] = None
+
+
+class PipelineRunCreate(BaseModel):
+    """新建流水线任务。base = 新建任务页的公共参数（InstanceCreate 字段），
+    nodes = {智能体节点 id: 按节点填的值（结果路径、key、模型 / 镜像覆盖…）}。"""
+    template_id: int
+    base: Dict[str, Any]
+    nodes: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
