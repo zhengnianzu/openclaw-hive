@@ -159,6 +159,8 @@ class BatchCommonParams(BaseModel):
 
     sandbox_config_id: Optional[int] = None
     code_repo_id: Optional[int] = None
+    # 流水线模板（rollout → reformat 等）；整批共用，原样透传给每个子任务的 InstanceCreate。
+    pipeline_template_id: Optional[int] = None
     invite_code: str = ""
 
     # ---- 环境变量配置（批量共享，写进每个子任务 config.yaml 的 env）----

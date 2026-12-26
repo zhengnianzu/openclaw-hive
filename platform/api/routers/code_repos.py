@@ -1,3 +1,4 @@
+import os
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -7,11 +8,16 @@ from ..core.security import get_current_user, require_operator
 from ..models.code_repo import (
     CodeRepoCreate,
     CodeRepoInfo,
+    CodeRepoInputCreate,
+    CodeRepoInputInfo,
+    CodeRepoInputValidate,
     CodeRepoTagCreate,
     CodeRepoTagInfo,
     CodeRepoUpdate,
+    check_input_yaml,
 )
 from ..services.code_repo_sync import (
+    browse_root,
     ensure_repo_ready,
     is_git,
     is_syncing,
@@ -29,7 +35,8 @@ def list_code_repos(
     id: Optional[str] = Query(None, description="按 ID 精确筛选（数字）"),
     user: dict = Depends(get_current_user),
 ):
-    sql = "SELECT * FROM code_repos"
+    sql = ("SELECT r.*, (SELECT COUNT(*) FROM code_repo_inputs i WHERE i.repo_id = r.id) "
+           "AS input_version_count FROM code_repos r")
     where, params = [], []
     if tag:
         where.append("tag = ?")
@@ -64,6 +71,7 @@ def list_code_repos(
 
 @router.post("", response_model=CodeRepoInfo)
 def create_code_repo(req: CodeRepoCreate, user: dict = Depends(require_operator)):
+    input_yaml = _input_yaml_or_400(req.input_yaml)
     with get_connection() as conn:
         existing = conn.execute(
             "SELECT id FROM code_repos WHERE name = ? AND version = ?",
@@ -82,8 +90,17 @@ def create_code_repo(req: CodeRepoCreate, user: dict = Depends(require_operator)
         )
         if req.is_default:
             _set_default_repo(conn, cursor.lastrowid)
-        row = conn.execute("SELECT * FROM code_repos WHERE id = ?", (cursor.lastrowid,)).fetchone()
-    return dict(row)
+        if input_yaml:
+            _add_input_version(conn, cursor.lastrowid, input_yaml, "新建代码仓时填写",
+                               user["username"], set_default=True)
+    return _repo_row(cursor.lastrowid)
+
+
+def _input_yaml_or_400(text):
+    try:
+        return check_input_yaml(text)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 def _set_default_repo(conn, repo_id: int) -> None:
@@ -195,6 +212,13 @@ def update_code_repo(repo_id: int, req: CodeRepoUpdate, user: dict = Depends(req
         if req.enabled is not None:
             sets.append("enabled = ?")
             params.append(1 if req.enabled else 0)
+        if req.default_input_version is not None:
+            if not conn.execute("SELECT 1 FROM code_repo_inputs WHERE repo_id = ? AND version = ?",
+                                (repo_id, req.default_input_version)).fetchone():
+                raise HTTPException(status_code=400,
+                                    detail=f"input.yaml 版本 v{req.default_input_version} 不存在")
+            sets.append("default_input_version = ?")
+            params.append(req.default_input_version)
         if sets:
             conn.execute(
                 f"UPDATE code_repos SET {', '.join(sets)} WHERE id = ?",
@@ -205,8 +229,84 @@ def update_code_repo(repo_id: int, req: CodeRepoUpdate, user: dict = Depends(req
                 _set_default_repo(conn, repo_id)
             else:
                 conn.execute("UPDATE code_repos SET is_default = 0 WHERE id = ?", (repo_id,))
-        row = conn.execute("SELECT * FROM code_repos WHERE id = ?", (repo_id,)).fetchone()
+    return _repo_row(repo_id)
+
+
+def _repo_row(repo_id: int) -> dict:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT r.*, (SELECT COUNT(*) FROM code_repo_inputs i WHERE i.repo_id = r.id) "
+            "AS input_version_count FROM code_repos r WHERE r.id = ?", (repo_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="代码仓不存在")
     return dict(row)
+
+
+# ── input.yaml 版本 ──
+#
+# 每份代码可以有多份 input.yaml（v1、v2…），只增不改：流水线模板引用的是版本号，
+# 建实例时再快照内容，所以改一个已存版本会让「同一个 v2」在不同实例里含义不同。
+# 要改就另存一个新版本，再切默认或在模板里换版本。
+
+def _add_input_version(conn, repo_id: int, content: str, note: str, username: str,
+                       set_default: bool) -> int:
+    cur = conn.execute("SELECT COALESCE(MAX(version), 0) FROM code_repo_inputs WHERE repo_id = ?",
+                       (repo_id,)).fetchone()[0]
+    version = int(cur) + 1
+    conn.execute(
+        "INSERT INTO code_repo_inputs (repo_id, version, content, note, created_by) VALUES (?,?,?,?,?)",
+        (repo_id, version, content, (note or "").strip()[:200], username))
+    # 首个版本自动成为默认：否则模板里「默认版本」指向空，用户还得再点一次
+    if set_default or version == 1:
+        conn.execute("UPDATE code_repos SET default_input_version = ? WHERE id = ?", (version, repo_id))
+    return version
+
+
+def _input_info(row, default_version) -> dict:
+    item = dict(row)
+    item["is_default"] = item["version"] == default_version
+    item["lines"] = len((item.get("content") or "").splitlines())
+    return item
+
+
+@router.get("/{repo_id}/inputs", response_model=List[CodeRepoInputInfo])
+def list_input_versions(repo_id: int, user: dict = Depends(get_current_user)):
+    repo = _repo_row(repo_id)
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT repo_id, version, note, created_by, created_at, content FROM code_repo_inputs "
+            "WHERE repo_id = ? ORDER BY version DESC", (repo_id,)).fetchall()
+    out = []
+    for r in rows:
+        item = _input_info(r, repo.get("default_input_version"))
+        item.pop("content", None)
+        out.append(item)
+    return out
+
+
+@router.get("/{repo_id}/inputs/{version}", response_model=CodeRepoInputInfo)
+def get_input_version(repo_id: int, version: int, user: dict = Depends(get_current_user)):
+    repo = _repo_row(repo_id)
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT repo_id, version, note, created_by, created_at, content FROM code_repo_inputs "
+            "WHERE repo_id = ? AND version = ?", (repo_id, version)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"input.yaml 版本 v{version} 不存在")
+    return _input_info(row, repo.get("default_input_version"))
+
+
+@router.post("/{repo_id}/inputs", response_model=CodeRepoInputInfo)
+def create_input_version(repo_id: int, req: CodeRepoInputCreate,
+                         user: dict = Depends(require_operator)):
+    content = _input_yaml_or_400(req.content)
+    if not content:
+        raise HTTPException(status_code=400, detail="input.yaml 内容不能为空")
+    _repo_row(repo_id)
+    with get_connection() as conn:
+        version = _add_input_version(conn, repo_id, content, req.note, user["username"],
+                                     set_default=req.set_default)
+    return get_input_version(repo_id, version, user)
 
 
 @router.delete("/{repo_id}")
@@ -216,6 +316,8 @@ def delete_code_repo(repo_id: int, user: dict = Depends(require_operator)):
         if not row:
             raise HTTPException(status_code=404, detail="代码仓不存在")
         conn.execute("DELETE FROM code_repos WHERE id = ?", (repo_id,))
+        # 存量实例的 config.yaml 里已快照了 input 内容，删版本不影响它们
+        conn.execute("DELETE FROM code_repo_inputs WHERE repo_id = ?", (repo_id,))
     return {"detail": "已删除"}
 
 
@@ -283,3 +385,140 @@ async def code_repo_remote_head(repo_id: int, user: dict = Depends(get_current_u
 @router.get("/{repo_id}/status")
 def check_code_repo_status(repo_id: int, user: dict = Depends(get_current_user)):
     return repo_status(_fetch_repo(repo_id))
+
+
+# ---------------------------------------------------------------------------
+# 文件浏览（代码管理页中栏）：只读，限定在 browse_root 之内
+# ---------------------------------------------------------------------------
+
+_HIDDEN_NAMES = {".git", "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache"}
+MAX_FILE_BYTES = 512 * 1024
+
+
+def _safe_path(repo: dict, rel: str) -> tuple[str, str]:
+    """(root, abs)。rel 是相对 root 的路径；拒绝 .. / 绝对路径 / 软链逃逸。"""
+    root = os.path.realpath(browse_root(repo))
+    if not os.path.isdir(root):
+        raise HTTPException(status_code=404, detail="代码尚未下载到平台，请先点「下载」或「同步最新」")
+    rel = (rel or "").strip().lstrip("/")
+    target = os.path.realpath(os.path.join(root, rel))
+    if target != root and not target.startswith(root + os.sep):
+        raise HTTPException(status_code=400, detail="路径越界")
+    if any(part in _HIDDEN_NAMES for part in rel.split("/") if part):
+        raise HTTPException(status_code=404, detail="路径不存在")
+    return root, target
+
+
+@router.get("/{repo_id}/files")
+def list_repo_files(repo_id: int, path: str = Query("", description="相对代码根目录的目录路径"),
+                    user: dict = Depends(get_current_user)):
+    root, target = _safe_path(_fetch_repo(repo_id), path)
+    if not os.path.isdir(target):
+        raise HTTPException(status_code=404, detail="目录不存在")
+    items = []
+    with os.scandir(target) as it:
+        for e in it:
+            if e.name in _HIDDEN_NAMES:
+                continue
+            if e.is_symlink():
+                real = os.path.realpath(e.path)
+                if real != root and not real.startswith(root + os.sep):
+                    continue  # 指向代码目录之外的软链不展示（读取也会被 _safe_path 拒绝）
+            try:
+                is_dir = e.is_dir()
+                size = 0 if is_dir else e.stat().st_size
+            except OSError:
+                continue
+            items.append({"name": e.name, "path": os.path.relpath(e.path, root), "is_dir": is_dir, "size": size})
+    items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+    return {"path": os.path.relpath(target, root) if target != root else "", "items": items}
+
+
+@router.get("/{repo_id}/file")
+def read_repo_file(repo_id: int, path: str = Query(..., description="相对代码根目录的文件路径"),
+                   user: dict = Depends(get_current_user)):
+    root, target = _safe_path(_fetch_repo(repo_id), path)
+    if not os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="文件不存在")
+    size = os.path.getsize(target)
+    with open(target, "rb") as f:
+        raw = f.read(MAX_FILE_BYTES)
+    rel = os.path.relpath(target, root)
+    if b"\0" in raw[:8192]:
+        return {"path": rel, "size": size, "binary": True, "truncated": False, "content": ""}
+    return {"path": rel, "size": size, "binary": False, "truncated": size > MAX_FILE_BYTES,
+            "content": raw.decode("utf-8", errors="replace")}
+
+
+@router.post("/{repo_id}/inputs/validate")
+def validate_input_yaml(repo_id: int, req: CodeRepoInputValidate, user: dict = Depends(get_current_user)):
+    """校验一份 input.yaml：YAML 语法 + 按各流水线步骤类型的 params_schema 检查识别到的参数。
+
+    不落库；返回顶层键概览和每种步骤类型的校验结论，供「校验配置」「参数说明」展示。
+    """
+    from ..services import pipeline_templates as pt
+    _fetch_repo(repo_id)
+    try:
+        params = pt.parse_input_yaml(req.content)
+    except pt.PipelineTemplateError as e:
+        return {"ok": False, "error": str(e), "keys": [], "steps": []}
+    keys = [{"key": k, "type": type(v).__name__, "value": v} for k, v in params.items()]
+    steps = []
+    for st in pt.list_step_types():
+        props = (st.get("params_schema") or {}).get("properties") or {}
+        if not props:
+            continue
+        used = [k for k in props if k in params]
+        error = ""
+        try:
+            pt._check_params({k: params[k] for k in used}, st["params_schema"], st["type"])
+        except pt.PipelineTemplateError as e:
+            error = str(e)
+        steps.append({"type": st["type"], "label": st.get("label", st["type"]),
+                      "params": {k: props[k] for k in props}, "used": used, "error": error})
+    ok = not any(s["error"] for s in steps)
+    return {"ok": ok, "error": "" if ok else "; ".join(s["error"] for s in steps if s["error"]),
+            "keys": keys, "steps": steps}
+
+
+@router.get("/{repo_id}/inputs-diff")
+def diff_input_versions(repo_id: int, a: int = Query(..., description="旧版本号"),
+                        b: int = Query(..., description="新版本号"),
+                        user: dict = Depends(get_current_user)):
+    """两个 input.yaml 版本的全文逐行对比（格式与 DiffView 组件一致）。"""
+    import difflib
+    _repo_row(repo_id)
+    with get_connection() as conn:
+        rows = {r["version"]: r["content"] or "" for r in conn.execute(
+            "SELECT version, content FROM code_repo_inputs WHERE repo_id = ? AND version IN (?, ?)",
+            (repo_id, a, b)).fetchall()}
+    for v in (a, b):
+        if v not in rows:
+            raise HTTPException(status_code=404, detail=f"input.yaml 版本 v{v} 不存在")
+    old, new = rows[a].splitlines(), rows[b].splitlines()
+    lines, old_no, new_no, added, removed = [], 0, 0, 0, 0
+    # 全文上下文：配置文件很短，整份展示比折叠成 hunk 更好读，行号也不会错位
+    for raw in difflib.ndiff(old, new):
+        tag, text = raw[:2], raw[2:]
+        if tag == "? ":
+            continue
+        if tag == "+ ":
+            new_no += 1
+            added += 1
+            lines.append({"type": "add", "text": text, "old_no": None, "new_no": new_no})
+        elif tag == "- ":
+            old_no += 1
+            removed += 1
+            lines.append({"type": "del", "text": text, "old_no": old_no, "new_no": None})
+        else:
+            old_no += 1
+            new_no += 1
+            lines.append({"type": "ctx", "text": text, "old_no": old_no, "new_no": new_no})
+    return {"a": a, "b": b, "identical": rows[a] == rows[b], "added": added, "removed": removed,
+            "lines": lines if rows[a] != rows[b] else []}
+
+
+@router.get("/{repo_id}", response_model=CodeRepoInfo)
+def get_code_repo(repo_id: int, user: dict = Depends(get_current_user)):
+    """单个代码仓（代码管理工作区页用）。须声明在 /tags 之后，免得把 tags 当成 id。"""
+    return _repo_row(repo_id)

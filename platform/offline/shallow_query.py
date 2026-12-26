@@ -60,7 +60,8 @@ PLATFORM_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PLATFORM_DIR not in sys.path:
     sys.path.insert(0, PLATFORM_DIR)
 
-from api.core.database import get_connection, ensure_traj_extra_columns  # noqa: E402
+from api.core.database import (  # noqa: E402
+    get_connection, ensure_traj_extra_columns, qualify_queue_ddl, queue_schema)
 from offline.heartbeat import write_heartbeat, write_worker_started  # noqa: E402
 from offline.shallow_local import _task_input_path  # noqa: E402
 
@@ -146,15 +147,20 @@ def backfill_instance(instance_id: str, only_missing: bool = True) -> int:
     return written
 
 
+def _ensure_lru(conn) -> None:
+    """建 shallow_query_lru。带 schema：迁移到 queue.db 后裸 CREATE 会在主库建空表遮蔽它。"""
+    conn.execute(qualify_queue_ddl(
+        "CREATE TABLE IF NOT EXISTS shallow_query_lru ("
+        "  instance_id TEXT PRIMARY KEY, touched_at REAL NOT NULL)", queue_schema(conn)))
+
+
 def touch_instance(conn, instance_id: str) -> None:
     """标记该实例「刚被搜过」，用于 LRU 排序。
 
     借用 shallow_query_lru 表而不是在 task_instances 加列：这是纯缓存元数据，
     不该混进实例本体（也避免 ALTER 一张被在线路径高频读写的表）。
     """
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS shallow_query_lru ("
-        "  instance_id TEXT PRIMARY KEY, touched_at REAL NOT NULL)")
+    _ensure_lru(conn)
     conn.execute(
         "INSERT INTO shallow_query_lru (instance_id, touched_at) VALUES (?,?) "
         "ON CONFLICT(instance_id) DO UPDATE SET touched_at=excluded.touched_at",
@@ -167,9 +173,7 @@ def evict_lru(keep: int) -> int:
     只清 query_text 这一列（行保留）—— 它是可重建的缓存，下次搜到再回填。
     """
     with get_connection() as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS shallow_query_lru ("
-            "  instance_id TEXT PRIMARY KEY, touched_at REAL NOT NULL)")
+        _ensure_lru(conn)
         old = [r["instance_id"] for r in conn.execute(
             "SELECT instance_id FROM shallow_query_lru "
             " ORDER BY touched_at DESC LIMIT -1 OFFSET ?", (keep,))]

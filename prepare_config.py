@@ -911,6 +911,11 @@ ERROR_CATALOG: dict = {
     "T008": "HarnessError",
     "T009": "RuntimeError",
     "T010": "Uncategorized Traceback",
+    # -- Pipeline steps (P0xx) --
+    "P001": "step result.json invalid",
+    "P002": "step input missing",
+    "P003": "step rejected",
+    "P004": "restore download failed",
     # -- Unclassified --
     "X999": "unclassified exception",
 }
@@ -975,6 +980,13 @@ ERROR_POLICY: dict = {
     "T008": {"policy": POLICY_TASK_SIDE},
     "T009": {"policy": POLICY_TASK_SIDE},
     "T010": {"policy": POLICY_TASK_SIDE},
+    # 流水线步骤：P001 是步骤脚本没按契约写 result.json，属代码仓 bug，重试无意义；
+    # P002/P003 是单个样本的产物缺失/不合格，任务侧损耗，不该触发降并发。
+    "P001": {"policy": POLICY_FAIL_FAST},
+    "P002": {"policy": POLICY_TASK_SIDE},
+    "P003": {"policy": POLICY_TASK_SIDE},
+    # P004 是 restore 从 OBS 下载源轨迹失败，与 S005/S006 同属下载抖动，可重试。
+    "P004": {"policy": POLICY_RETRY, "max_retries": 3},
     "X999": {"policy": POLICY_TASK_SIDE},
 }
 

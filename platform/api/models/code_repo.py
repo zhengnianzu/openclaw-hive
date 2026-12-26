@@ -1,6 +1,28 @@
 from pydantic import BaseModel, model_validator
 from typing import Optional
 
+import yaml
+
+
+def check_input_yaml(text: Optional[str]) -> Optional[str]:
+    """input_yaml 只接受空串或 YAML 映射（键 = 参数名）。返回去掉首尾空白的文本。
+
+    在路由里调用而不是做成 pydantic 校验器：前端拦截器只展示字符串 detail，
+    422 的结构化错误会显示成 [object Object]。
+    """
+    if text is None:
+        return None
+    text = text.strip()
+    if not text:
+        return ""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise ValueError(f"input.yaml 不是合法的 YAML: {e}")
+    if data is not None and not isinstance(data, dict):
+        raise ValueError("input.yaml 顶层必须是键值映射（参数名: 值）")
+    return text
+
 
 class CodeRepoCreate(BaseModel):
     name: str
@@ -17,6 +39,9 @@ class CodeRepoCreate(BaseModel):
     tag: str = ""
     # 全局默认代码仓(唯一): 高级配置选完 harness 后自动填入
     is_default: bool = False
+    # 可选：建仓时顺带存一份 input.yaml，直接成为 v1（默认版本）。
+    # 之后的修改在代码管理的「input.yaml 版本」里另存新版本（见 code_repo_inputs）。
+    input_yaml: str = ""
 
     @model_validator(mode="after")
     def _check_source(self):
@@ -53,6 +78,8 @@ class CodeRepoUpdate(BaseModel):
     is_default: Optional[bool] = None
     # 创建页可见性开关: 停用后高级配置下拉不再列出(存量实例引用不受影响)
     enabled: Optional[bool] = None
+    # 流水线模板不指定 input 版本时用的版本；必须是已存在的版本号。
+    default_input_version: Optional[int] = None
 
 
 class CodeRepoInfo(BaseModel):
@@ -73,6 +100,8 @@ class CodeRepoInfo(BaseModel):
     tag: str = ""
     is_default: bool = False
     enabled: bool = True
+    default_input_version: Optional[int] = None
+    input_version_count: int = 0
     created_at: str
     created_by: str = ""
 
@@ -86,3 +115,25 @@ class CodeRepoTagInfo(BaseModel):
     name: str
     created_at: str
     created_by: str = ""
+
+
+class CodeRepoInputCreate(BaseModel):
+    """另存一个 input.yaml 版本。版本号由后端按 max+1 分配，已存版本不可修改。"""
+    content: str
+    note: str = ""
+    set_default: bool = False
+
+
+class CodeRepoInputValidate(BaseModel):
+    content: str = ""
+
+
+class CodeRepoInputInfo(BaseModel):
+    repo_id: int
+    version: int
+    note: str = ""
+    created_by: str = ""
+    created_at: str
+    is_default: bool = False
+    lines: int = 0
+    content: Optional[str] = None   # 列表接口不带，详情接口带

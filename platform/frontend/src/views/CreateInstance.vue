@@ -93,6 +93,19 @@
           <el-form-item label="轨迹保存路径">
             <el-input v-model="form.traj_save_path" placeholder="自动生成：{harness}_trajs/traj_{task_name}" />
           </el-form-item>
+
+          <el-form-item label="源轨迹保存路径" :required="pipelineNeedsSource">
+            <el-input v-model="form.source_traj_path" placeholder="可选，例如 cc_trajs/traj_xxx（源实例的轨迹保存路径）" clearable>
+              <template #append>
+                <el-button @click="openObsBrowser('source_traj_path')"><el-icon><FolderOpened /></el-icon></el-button>
+              </template>
+            </el-input>
+            <div style="font-size:12px;color:#999;margin-top:4px">
+              <template v-if="pipelineNeedsSource">所选流水线第一步为「导入已有轨迹」，必填：</template>
+              <template v-else>仅流水线（第一步为「导入已有轨迹」）使用，其他情况留空。</template>
+              每个样本从 {源轨迹保存路径}/{config 文件名}/ 读取轨迹，跳过 rollout；产物写到上面的轨迹保存路径，两者不能相同
+            </div>
+          </el-form-item>
         </el-tab-pane>
 
         <el-tab-pane label="Harness配置" name="model">
@@ -308,15 +321,62 @@
           </el-form-item>
 
           <el-form-item label="代码仓">
-            <el-select v-model="form.code_repo_id" placeholder="选择代码仓（可选）" style="width:100%" clearable>
-              <el-option v-for="repo in codeRepoOptions" :key="repo.id" :label="`${repo.name} / ${repo.version}`" :value="repo.id">
-                <span>
-                  <el-tag v-if="repo.id === defaultRepoId" size="small" type="success" effect="light" style="margin-right:6px">默认</el-tag>{{ repo.name }} / {{ repo.version }}
-                </span>
-                <span style="float:right;color:#999;font-size:12px">{{ repo.obs_path.length > 40 ? '...' + repo.obs_path.slice(-40) : repo.obs_path }}</span>
-              </el-option>
-            </el-select>
-            <div style="font-size:12px;color:#999;margin-top:4px">不选则使用默认uploads中的tar文件；选择后自动下载并打包，config.yaml 的 main_code_tar 将指向打包后的tar文件</div>
+            <el-radio-group v-model="codeMode" style="margin-bottom:8px">
+              <el-radio-button value="repo">单个代码仓</el-radio-button>
+              <el-radio-button value="pipeline">流水线</el-radio-button>
+            </el-radio-group>
+            <template v-if="codeMode === 'repo'">
+              <el-select v-model="form.code_repo_id" placeholder="选择代码仓（可选）" style="width:100%" clearable>
+                <el-option v-for="repo in codeRepoOptions" :key="repo.id" :label="`${repo.name} / ${repo.version}`" :value="repo.id">
+                  <span>
+                    <el-tag v-if="repo.id === defaultRepoId" size="small" type="success" effect="light" style="margin-right:6px">默认</el-tag>{{ repo.name }} / {{ repo.version }}
+                  </span>
+                  <span style="float:right;color:#999;font-size:12px">{{ repo.obs_path.length > 40 ? '...' + repo.obs_path.slice(-40) : repo.obs_path }}</span>
+                </el-option>
+              </el-select>
+              <div style="font-size:12px;color:#999;margin-top:4px">不选则使用默认uploads中的tar文件；选择后自动下载并打包，config.yaml 的 main_code_tar 将指向打包后的tar文件</div>
+            </template>
+            <template v-else>
+              <div style="display:flex;gap:8px;width:100%">
+                <el-select v-model="form.pipeline_template_id" placeholder="选择流水线模板" style="flex:1" filterable>
+                  <el-option v-for="t in pipelineTemplateOptions" :key="t.id" :label="t.name" :value="t.id">
+                    <span>{{ t.name }}</span>
+                    <span style="float:right;color:#999;font-size:12px">{{ (t.steps || []).map(s => s.id).join(' → ') }}</span>
+                  </el-option>
+                </el-select>
+                <el-button :disabled="!form.pipeline_template_id"
+                  @click="openPipelineTemplate">编辑模板</el-button>
+              </div>
+              <div style="font-size:12px;color:#999;margin-top:4px">
+                每个样本按模板步骤执行（如 rollout → reformat），每步的代码和 input 版本由模板决定；仅支持 Linux 沙箱
+              </div>
+              <div v-if="selectedPipelineTemplate" class="pipeline-steps">
+                <div v-for="(step, idx) in selectedPipelineTemplate.steps" :key="step.id" class="pipeline-step">
+                  <div class="pipeline-step-head">
+                    <span class="pipeline-step-no">{{ idx + 1 }}</span>
+                    <el-tag size="small" effect="plain">{{ step.id }}</el-tag>
+                    <span class="pipeline-step-type">{{ stepTypeLabel(step.type) }}</span>
+                    <span style="flex:1" />
+                    <el-tag size="small" :type="step.sandbox === 'new' ? 'primary' : 'info'" effect="light">
+                      沙箱{{ step.sandbox === 'new' ? '新建' : '复用' }}
+                    </el-tag>
+                  </div>
+                  <div class="pipeline-step-meta">
+                    <span>代码：{{ stepRepoText(step, idx) }}</span>
+                    <span>input：{{ stepInputText(step, idx) }}</span>
+                  </div>
+                  <div v-if="step.type === 'restore'" style="font-size:12px;margin-top:4px"
+                    :style="{ color: (form.source_traj_path || '').trim() ? '#999' : '#e6a23c' }">
+                    <template v-if="(form.source_traj_path || '').trim()">
+                      源目录取自「OBS配置 → 源轨迹保存路径」：{{ form.source_traj_path.trim() }}。这一步不启动 harness，不使用模型和 API key
+                    </template>
+                    <template v-else>
+                      需要在「OBS配置 → 源轨迹保存路径」填写源实例的轨迹保存路径。这一步不启动 harness，不使用模型和 API key
+                    </template>
+                  </div>
+                </div>
+              </div>
+            </template>
           </el-form-item>
 
           <el-form-item label="任务队列">
@@ -530,7 +590,7 @@ function genTaskId() {
 const form = ref({
   name: '', task_name: genTaskId(), concurrent_num: 100,
   skill_dir: '', default_skills: '', agent_dir: '', user_config_dir: '', user_profile_dir: '',
-  traj_save_path: '', start_index: 0, total_num: 0, image_name: '',
+  traj_save_path: '', source_traj_path: '', start_index: 0, total_num: 0, image_name: '',
   max_ttl_second: 36000,
   model_api_key: '', model_base_url: '', model_api_type: '', model_id: '',
   suffix_api_keys: true,
@@ -546,6 +606,7 @@ const form = ref({
   user_proxy_model_name: '', user_proxy_api_key: '', user_proxy_base_url: '',
   harness_type: 'openclaw',
   code_repo_id: null,
+  pipeline_template_id: null,
   invite_code: '',
   harness_config_id: null,
   harness_config_version_id: null,
@@ -884,6 +945,53 @@ async function loadImages() {
   applyDefaults()
 }
 
+const pipelineTemplateList = ref([])
+const pipelineTemplateOptions = computed(() => (pipelineTemplateList.value || []).filter(t => t.enabled))
+const selectedPipelineTemplate = computed(() =>
+  (pipelineTemplateList.value || []).find(t => t.id === form.value.pipeline_template_id) || null)
+
+// 「高级 → 代码仓」二选一：单个代码仓 / 流水线（流水线的每步代码与 input 版本由模板决定）
+const codeMode = ref('repo')
+const pipelineNeedsSource = computed(() =>
+  codeMode.value === 'pipeline' && selectedPipelineTemplate.value?.steps?.[0]?.type === 'restore')
+const STEP_TYPE_LABELS = { rollout: 'Rollout（Agent 执行）', restore: '导入已有轨迹', reformat: 'Reformat（格式转换）' }
+const stepTypeLabel = (t) => STEP_TYPE_LABELS[t] || t
+const repoById = (id) => (codeRepoList.value || []).find(r => r.id === id) || null
+const repoText = (r, id) => r ? `${r.name} / ${r.version}` : `#${id}`
+// 某一步实际用的代码仓：模板自带 > 第一步（后续步骤缺省与第一步共用）> 新建任务页的缺省代码仓
+function stepRepoId(step, idx) {
+  const own = step.overrides?.code_repo_id
+  if (own) return own
+  const steps = selectedPipelineTemplate.value?.steps || []
+  const first = steps[0]?.overrides?.code_repo_id
+  if (idx > 0 && first) return first
+  return form.value.code_repo_id || null
+}
+function stepRepoText(step, idx) {
+  const rid = stepRepoId(step, idx)
+  if (!rid) return '平台默认 tar（未配置代码仓）'
+  const label = repoText(repoById(rid), rid)
+  if (step.overrides?.code_repo_id) return label
+  return idx > 0 ? `与 ${selectedPipelineTemplate.value.steps[0].id} 共用（${label}）` : `harness 默认代码仓（${label}）`
+}
+function stepInputText(step, idx) {
+  if (step.type === 'restore') return '—（不执行脚本）'
+  const v = step.overrides?.input_version
+  if (v) return `v${v}`
+  const r = repoById(stepRepoId(step, idx))
+  if (!r || !r.input_version_count) return '无'
+  return `默认（当前 v${r.default_input_version}）`
+}
+function openPipelineTemplate() {
+  window.open(router.resolve(`/pipeline-templates/${form.value.pipeline_template_id}`).href, '_blank')
+}
+
+async function loadPipelineTemplates() {
+  try {
+    pipelineTemplateList.value = await api.get('/pipeline-templates')
+  } catch { pipelineTemplateList.value = [] }
+}
+
 async function loadCodeRepos() {
   try {
     codeRepoList.value = await api.get('/code-repos')
@@ -974,6 +1082,24 @@ async function handleCreate() {
     ElMessage.warning('请填写实例名称、任务标识和用户Config目录')
     return
   }
+  // restore 流水线的源目录：缺失或与轨迹保存路径相同都会被后端拒绝，这里提前提示
+  if (codeMode.value === 'pipeline' && !form.value.pipeline_template_id) {
+    ElMessage.warning('请在「高级 → 代码仓」选择流水线模板，或切回「单个代码仓」')
+    return
+  }
+  const srcTraj = stripBucket((form.value.source_traj_path || '').trim())
+  if (srcTraj && !pipelineNeedsSource.value) {
+    ElMessage.warning('源轨迹保存路径只在流水线第一步为「导入已有轨迹」时使用，请清空该项')
+    return
+  }
+  if (pipelineNeedsSource.value && !srcTraj) {
+    ElMessage.warning('流水线第一步为导入已有轨迹，请在「OBS配置 → 源轨迹保存路径」填写源实例的轨迹保存路径')
+    return
+  }
+  if (srcTraj && srcTraj === stripBucket((form.value.traj_save_path || '').trim())) {
+    ElMessage.warning('源轨迹保存路径不能与轨迹保存路径相同，否则会覆盖源轨迹')
+    return
+  }
   if (sandboxImageWarning.value) {
     ElMessage.warning(sandboxImageWarning.value)
     return
@@ -1014,7 +1140,14 @@ async function handleCreate() {
       extra_envs: (form.value.extra_envs || [])
         .filter(e => (e.name || '').trim())
         .map(e => ({ name: e.name.trim(), value: e.value ?? '' })),
+      pipeline_template_id: codeMode.value === 'pipeline' ? form.value.pipeline_template_id : null,
     }
+    // 步骤参数已改由代码管理的 input 版本提供；复制旧实例时带回来的 step_params 不再提交
+    delete payload.step_params
+    // 复制实例带回来的流水线快照字段由后端按模板重新展开，不随请求提交
+    delete payload.pipeline
+    delete payload.pipeline_template_name
+    delete payload.pipeline_repo_ids
     await api.post('/instances', payload)
     ElMessage.success('创建成功')
     router.push('/dashboard')
@@ -1097,6 +1230,7 @@ function confirmObsSelect() {
 
 onMounted(async () => {
   harnessStore.load()
+  loadPipelineTemplates()
   const copyFrom = route.query.copy_from
   const fromRegistration = route.query.from_registration
   if (copyFrom) {
@@ -1114,6 +1248,8 @@ onMounted(async () => {
       form.value.proxy_enable = true
       // 新增开关对历史实例没有记录值：复制时回到默认开启，而非 undefined 关闭。
       form.value.api_wait_enabled = true
+      delete form.value.step_params
+      codeMode.value = form.value.pipeline_template_id ? 'pipeline' : 'repo'
       form.value.name = params.name + '-copy'
       form.value.task_name = genTaskId()
       // 重跑失败场景: 透传 copy_complete_from, 后端创建时搬源实例 complete.jsonl
@@ -1149,6 +1285,14 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.pipeline-steps { margin-top: 8px; width: 100%; display: flex; flex-direction: column; gap: 8px; }
+.pipeline-step { border: 1px solid var(--el-border-color-lighter); border-radius: 6px; padding: 8px; }
+.pipeline-step-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.pipeline-step-no { width: 18px; height: 18px; border-radius: 50%; background: var(--el-color-primary-light-9); color: var(--el-color-primary);
+  font-size: 11px; display: inline-flex; align-items: center; justify-content: center; }
+.pipeline-step-type { font-size: 12px; color: #666; }
+.pipeline-step-meta { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: #888; padding-left: 26px; }
+.mono-textarea :deep(textarea) { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 12px; }
 .page-title {
   color: var(--text-primary);
   font-size: 24px;

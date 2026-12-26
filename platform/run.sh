@@ -186,6 +186,48 @@ _stop_pidfile() {
     echo "$name 已强制停止 (PID $pid)"
 }
 
+# 兜底清理孤儿：pid 文件管不到的离线进程。
+#
+# 线上实测出现过三类，都在持续占用 platform.db / task_data.db 的连接：
+#   - 已下线的 worker（success_tracker.py 源文件都删了，进程还在每轮报 no such table）
+#   - pid 文件被覆盖 / 没被 stop 覆盖到（proxy_worker.py 跑了一个多月）
+#   - uvicorn master 被 kill 后遗留的 multiprocessing 子进程
+# 判定条件三条都要满足，避免误伤：
+#   1. cwd 是本目录（同机的其它部署，如 /data/hive-prod-3081，cwd 不同，不会碰）
+#   2. ppid=1（已脱离父进程；终端里手动跑着的脚本 ppid 是 shell，不算）
+#   3. 命令行是 python offline/*.py 或 multiprocessing 子进程
+# 只在所有按 pid 文件的 stop 之后调用：正常进程那时已经退出，剩下的才是孤儿。
+_stop_orphans() {
+    local real p cwd ppid cmd pids=""
+    real="$(cd "$SCRIPT_DIR" && pwd -P)"
+    for p in /proc/[0-9]*; do
+        p="${p#/proc/}"
+        [ "$p" = "$$" ] && continue
+        cwd="$(readlink "/proc/$p/cwd" 2>/dev/null)" || continue
+        [ "$cwd" = "$real" ] || continue
+        ppid="$(awk '/^PPid:/{print $2}' "/proc/$p/status" 2>/dev/null)"
+        [ "$ppid" = "1" ] || continue
+        cmd="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)"
+        case "$cmd" in
+            *python*offline/*.py*|*python*multiprocessing*)
+                echo "清理孤儿进程 PID $p: ${cmd:0:120}"
+                pids="$pids $p" ;;
+        esac
+    done
+    [ -z "$pids" ] && return 0
+    kill $pids 2>/dev/null
+    local i alive
+    for i in 1 2 3 4 5; do
+        sleep 1
+        alive=""
+        for p in $pids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+        [ -z "$alive" ] && return 0
+    done
+    # multiprocessing 的 resource_tracker / spawn 子进程实测不响应 TERM
+    echo "强制停止:$alive"
+    kill -9 $alive 2>/dev/null
+}
+
 start_worker() {
     if [ -f worker.pid ] && kill -0 "$(cat worker.pid)" 2>/dev/null; then
         echo "浅层 worker 已在运行 (PID: $(cat worker.pid))"
@@ -565,10 +607,13 @@ case "$ACTION" in
         stop_proxy_tracker
         stop_proxy_realtime
         stop_proxy_auto
+        stop_proxy_worker
+        stop_sync_worker
         stop_shallow_local
         stop_shallow_obs
         stop_worker
         stop_deep_worker
+        _stop_orphans
         # uvicorn --workers N 是「父进程 + N 个 spawn 出来的子进程」。
         # 只 kill pid 文件里那个 master，子进程会被 reparent 到 PID 1 变成孤儿，
         # **继续占着端口**——表现就是「进程列表里看不到 uvicorn，但 8087 仍在监听」，
@@ -598,11 +643,13 @@ case "$ACTION" in
         stop_proxy_tracker
         stop_proxy_realtime
         stop_proxy_auto
+        stop_proxy_worker
         stop_sync_worker
         stop_shallow_local
         stop_shallow_obs
         stop_worker
         stop_deep_worker
+        _stop_orphans
         if command -v nginx &> /dev/null; then
             nginx -s stop 2>/dev/null
         fi
@@ -796,7 +843,12 @@ case "$ACTION" in
         stop_shallow_auto
         stop_shallow_query
         stop_realtime_worker
+        stop_proxy_tracker
+        stop_proxy_realtime
+        stop_proxy_auto
+        stop_proxy_worker
         stop_sync_worker
+        _stop_orphans
         ;;
 
     worker-restart)
@@ -806,7 +858,12 @@ case "$ACTION" in
         stop_shallow_auto
         stop_shallow_query
         stop_realtime_worker
+        stop_proxy_tracker
+        stop_proxy_realtime
+        stop_proxy_auto
+        stop_proxy_worker
         stop_sync_worker
+        _stop_orphans
         sleep 1
         start_tracker
         start_auto_tracker
@@ -994,8 +1051,9 @@ case "$ACTION" in
         if [ -f platform.pid ]; then kill "$(cat platform.pid)" 2>/dev/null; rm -f platform.pid; fi
         stop_tracker; stop_auto_tracker; stop_shallow_realtime; stop_shallow_auto
         stop_shallow_query; stop_realtime_worker; stop_proxy_tracker
-        stop_proxy_realtime; stop_proxy_auto; stop_shallow_local; stop_shallow_obs
-        stop_worker; stop_deep_worker
+        stop_proxy_realtime; stop_proxy_auto; stop_proxy_worker; stop_sync_worker
+        stop_shallow_local; stop_shallow_obs
+        stop_worker; stop_deep_worker; _stop_orphans
         free_port "$PORT"
 
         _ts="$(date +%Y%m%d%H%M%S)"
@@ -1006,6 +1064,24 @@ case "$ACTION" in
         rm -f platform.db-wal platform.db-shm
         cp "$_src/platform.db" platform.db
         echo "已拷贝 $_src/platform.db -> platform.db"
+        # 队列库（database/queue.db，分库后才有）必须和主库**成对**恢复：
+        #   备份里有 queue.db → 一起拷回；
+        #   备份里没有（分库前的备份，队列表还在 platform.db 里）→ 当前的 queue.db
+        #   也要挪开，否则它会被 ATTACH 上来，和主库里恢复出的同名表混在一起。
+        if [ -f database/queue.db ]; then
+            mv database/queue.db "database/queue.db.pre-restore.$_ts"
+            rm -f database/queue.db-wal database/queue.db-shm
+            echo "当前队列库已改名: database/queue.db.pre-restore.$_ts"
+        fi
+        if [ -f "$_src/queue.db" ]; then
+            mkdir -p database
+            cp "$_src/queue.db" database/queue.db
+            echo "已拷贝 $_src/queue.db -> database/queue.db"
+            sqlite3 database/queue.db "PRAGMA quick_check;" || {
+                echo "队列库校验失败！回滚: mv database/queue.db.pre-restore.$_ts database/queue.db"
+                exit 1
+            }
+        fi
         echo "=== 校验 ==="
         sqlite3 platform.db "PRAGMA integrity_check;" || {
             echo "校验失败！当前库已损坏。请回滚: mv platform.db.pre-restore.$_ts platform.db"

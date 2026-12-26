@@ -402,6 +402,16 @@ def apply_results(results: list[tuple[dict, str, int | None, str]]) -> dict:
                 "  traj_level=COALESCE(task_records.traj_level, 'failed')",
                 failed_rows,
             )
+        # 先提交 task_data.db 这一半，再写主库的 shallow_queue。
+        #
+        # 两半在不同的库文件里，SQLite 每个文件一把写锁。放在一个事务里时，
+        # 本连接拿着 task_data.db 的写锁去等主库写锁 —— 主库被 tracker 占着时
+        # 就一起等，实测 task_data.db 写锁被这样连带持有 15.1s，别的 worker 写
+        # task_records 全部超时。拆开后任何时刻只持有一把锁。
+        # 中途崩溃只会留下「task_records 已写、队列行还是 claimed」：
+        # reclaim_stuck 超时回收后重判一次，判定是幂等的。
+        conn.commit()
+        if failed_rows:
             conn.executemany(
                 "UPDATE shallow_queue SET obs_state='done' "
                 "WHERE instance_id=? AND config_name=? AND obs_state='queued'",

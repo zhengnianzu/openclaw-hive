@@ -1108,6 +1108,11 @@
           :initial-task="artifactTask" />
       </el-tab-pane>
 
+      <!-- ================= 流水线（按步骤统计） ================= -->
+      <el-tab-pane v-if="createParams?.pipeline" label="流水线" name="pipeline">
+        <PipelineSteps v-if="activeTab === 'pipeline'" :instance-id="$route.params.id" />
+      </el-tab-pane>
+
       <!-- ================= 队列信息 ================= -->
       <el-tab-pane v-if="inst.queue_id" label="队列信息" name="queue">
         <div class="glass-card" style="padding:20px">
@@ -1358,6 +1363,7 @@ import {
 } from '@element-plus/icons-vue'
 import api from '../api'
 import ArtifactWorkspace from '../components/ArtifactWorkspace.vue'
+import PipelineSteps from '../components/PipelineSteps.vue'
 import TrajBlocks from '../components/TrajBlocks.vue'
 import EChart from '../components/EChart.vue'
 import ParamGroups from '../components/ParamGroups.vue'
@@ -1873,6 +1879,7 @@ const paramGroups = computed(() => {
         row('用户Config目录', obsPath(cp.user_config_dir)),
         row('用户Profile目录', obsPath(cp.user_profile_dir)),
         row('轨迹保存路径', trajSaveFullPath.value || obsPath(cp.traj_save_path)),
+        ...(cp.source_traj_path ? [row('源轨迹保存路径', obsPath(cp.source_traj_path))] : []),
       ],
     },
     {
@@ -3325,6 +3332,8 @@ onMounted(async () => {
   loading.value = true
   try { inst.value = await api.get(`/instances/${id}`) } catch {}
   loading.value = false
+  // 「流水线」tab 按 create_params.pipeline 决定是否显示；直接进其它 tab 时 config 分支不会拉它，这里补一次。
+  if (activeTab.value !== 'config') loadCreateParams()
   // 点击驱动：打开详情页即登记浅层请求（任何状态，含 running；由 undone 缺口门控）。
   // 幂等登记，tracker 按 offset 增量投递；flag 防止同一会话重复 POST。漏斗进度由 10s 轮询反映。
   maybeTriggerShallow()

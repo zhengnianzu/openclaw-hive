@@ -8,8 +8,9 @@ summary: 可以输入给agent，作为hive平台的任务提交技能使用
 is_pinned: true
 sort_order: 100
 author: zengxiang
+updated_by: admin
 created_at: '2026-12-10T17:33:08.351791'
-updated_at: '2026-12-10T17:33:08.351791'
+updated_at: '2026-12-25T15:18:00.019015'
 ---
 
 ````skill
@@ -250,7 +251,7 @@ for q in json.load(sys.stdin): print(q["id"], q["name"], q.get("max_concurrent")
 取值优先级：
 
 1. 用户通过 `--name` / 对话中显式给出 → 直接用。
-2. 未给 → 按格式 `{业务类别}_{harness}_{task_name}_{YYMMDD}_{HHMM}` 自动拼接。
+2. 未给 → 按任务命名规范:`{专项名称: 通用办公/金融/PPT/知识获取等}_{harness_type}_{系统类型: linux/windows/鸿蒙}_{任务名}_{MMDD_HHMM}_{任务量}` 自动拼接。
 
 业务类别从 `--category` / 用户对话取，枚举建议：生学、办公行业、PPT、小艺claw、记忆、多模态；
 用户未提供时回退为 `管线测试`。接受任意字符串，不强制枚举。

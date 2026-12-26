@@ -748,11 +748,19 @@ obs://bucket/zhangchen/smoke_test_oc_traj/acad_000012
 
 | 库 | 内容 | 量级(2026-11-03,持续增长) |
 |---|------|------|
-| `platform.db` | 在线表 + `shallow_queue` + `shallow_requests` + `tracker_state` + `worker_heartbeats` | 约 0.4 GB |
-| `database/task_data.db` | `task_records`(1030 万+行) + `task_traj_records`(915 万+行) | 约 9 GB |
+| `platform.db` | 在线表(task_instances / users / 队列调度 / 模板 …) | 约 35 MB |
+| `database/queue.db` | `shallow_queue` + `shallow_requests` + `tracker_state` + `proxy_tracker_state` + `auto_tracker_state` + `worker_heartbeats` + `shallow_query_lru` | 约 2.7 GB(2026-12-25) |
+| `database/task_data.db` | `task_records`(1030 万+行) + `task_traj_records`(915 万+行) + 代理用量三表 | 约 13 GB |
 
-`get_connection()` 自动 `ATTACH` 成 `taskdata` schema,**查询 SQL 一行不用改**
-(不带前缀时 SQLite 按 main → attached 顺序查找)。
+`get_connection()` 自动 `ATTACH` 成 `taskdata` / `queuedata` 两个 schema,**查询 SQL 一行不用改**
+(不带前缀时 SQLite 按 main → attached 顺序查找)。文件不存在就不挂,表留在主库照常可用。
+
+**第二次分库(queue.db,2026-12-25)**:task_data 拆走后主库仍有 3.5GB,其中 3.55GB 是
+`shallow_queue`(760 万行 + 索引)。写这些表的全是高频轮询的离线进程,它们和在线请求
+抢主库唯一的写锁 —— 当天两次 `database is locked` 都出在在线路径上(存模板、删实例)。
+搬走后主库只剩在线路径自己写。`shallow_queue` 的 done 行是去重记忆,迁移时原样搬、不清理。
+迁移脚本:`platform/migrate_split_queue.py`(`--dry-run` → `--migrate --yes` → `--vacuum`,
+需先 `./run.sh stop`;脚本会检查是否还有进程打开主库)。
 
 **为什么分**:两张巨表连同索引占了原库 85%(9.1GB / 10.6GB)。SQLite 的 WAL checkpoint
 要把 WAL 回写进主库,库越大越久,而 checkpoint **独占写锁** —— 10.6GB 的库在 NFS 盘上
@@ -762,7 +770,9 @@ obs://bucket/zhangchen/smoke_test_oc_traj/acad_000012
 **DDL 必须加 schema 前缀**(查询不用):`CREATE TABLE IF NOT EXISTS task_records`
 在 ATTACH 之后仍会建到 **main**(IF NOT EXISTS 只看 main),而不带前缀的查询是
 main 优先 → 一张空表把 attached 库的 1030 万行**整个遮蔽且不报错**。
-由 `qualify_task_data_ddl()` / `exec_task_data_ddl()` 统一改写。
+由 `qualify_task_data_ddl()` / `exec_task_data_ddl()` 统一改写;队列表用 `qualify_queue_ddl()`,
+不确定涉及哪个库时用 `qualify_split_ddl(conn, sql)`。**新增这七张表的 DDL 时必须走这几个函数**
+(`test/test_queue_split.py` 会检查迁移后重跑全部建表路径,主库里不能冒出同名表)。
 注意 `CREATE INDEX` 的 schema 加在**索引名**上,不是表名上
 (`CREATE INDEX taskdata.idx ON task_records(c)`,反之语法错误)。
 
@@ -781,6 +791,15 @@ SQLite 的 WAL **只允许一个写者**。`BUSY_TIMEOUT_MS=15000`(`DB_BUSY_TIME
 - `queue_scheduler.schedule_queue` 对 `_try_claim_next` 做 3 次指数退避重试
   (0.5/1/2s + 30% 抖动)。原来**没有 try**,异常从 `asyncio.create_task` 逃逸成
   `Task exception was never retrieved`,**那一次调度被整个丢掉**。
+
+- **写事务里不做文件 I/O**(2026-12-25)。Python sqlite3 在第一条 DML 处隐式 BEGIN,
+  写锁一直拿到 commit。tracker 旧版每读一个 jsonl 就无条件 UPSERT 水位,于是整轮几百个实例的
+  NFS 读都在写事务里:实测 proxy_tracker 每轮持锁 9.5~12.9s、task_tracker 5.7~6.4s。
+  现在 `task_tracker.peek_new_lines()` 只读、水位没变返回 None,调用方先读完再开短事务
+  (`save_offset` + 投递),**每个实例 commit 一次**。
+- **不拿着一个库的写锁去等另一个库**。`shallow_local/shallow_obs.apply_results` 先 commit
+  task_data.db 那一半,再写队列表。旧版一个事务跨两个库,主库被占时连带把 task_data.db 的
+  写锁也持有了 15.1s。
 
 **运维提醒**:手工跑百万行级的 UPDATE 要**分批提交**。
 实测一条 876 万行的 UPDATE 持锁 22.8s,期间所有写请求(包括用户点下载)全部 500。

@@ -31,6 +31,8 @@ from api.routers import worker_monitor
 from api.routers import sandbox_live
 # 导出方式 / 代理来源下拉选项：转发导出服务 (EXPORT_BASE) 的实时接口
 from api.routers import export_meta
+# 流水线模板（多步骤执行 rollout → reformat …）与实例按步漏斗
+from api.routers import pipeline_templates
 # 检查 settings 目录：如果实际配置文件不存在，从 .example 复制
 # 子目录项（worker/config.yaml）也在这里，os.path.join 能正常处理；
 # 复制前需要先确保父目录存在，否则 copy2 会 FileNotFoundError。
@@ -71,6 +73,8 @@ app.include_router(sandbox_live.router)
 app.include_router(registrations.router)
 app.include_router(images.router)
 app.include_router(code_repos.router)
+app.include_router(pipeline_templates.router)
+app.include_router(pipeline_templates.instance_router)
 app.include_router(config_templates.router)
 app.include_router(harness_configs.router)
 app.include_router(harness_meta.router)

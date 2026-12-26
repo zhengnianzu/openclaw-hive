@@ -42,6 +42,72 @@ PROXY_DATA_TABLES = ("task_proxy_usage", "task_proxy_model_usage", "task_proxy_q
 TASK_DATA_ALL_TABLES = TASK_DATA_TABLES + PROXY_DATA_TABLES
 
 
+# ── 分库（二）：离线链路的队列 / 水位 / 心跳表搬到 database/queue.db ──
+#
+# 为什么还要再分一次：task_data.db 拆走后，主库仍有 3.5GB，其中 3.55GB 是
+# shallow_queue（760 万行 + 5 个索引），剩下的在线业务表（task_instances、users、
+# 队列调度……）总共只有几十 MB。而写这些表的全是**高频轮询的离线进程**：
+# task_tracker / proxy_tracker 每 5~10s 写水位、shallow_worker 每轮写队列状态、
+# 每个 worker 每轮写心跳。SQLite 每个库文件只有一把写锁，于是在线请求
+# （建实例、删实例、存模板）要和这些进程排队，实测 2026-12-25 当天两次
+# `database is locked` 都出在在线路径上（create_pipeline_template、delete_instance）。
+# 搬走之后主库只剩在线路径自己写，离线进程之间的争用留在 queue.db 内部。
+#
+# 机制与 task_data.db 完全相同（ATTACH + DDL 改写 + 文件不存在就不挂），见上文。
+QUEUE_SCHEMA = "queuedata"
+QUEUE_TABLES = (
+    "shallow_queue",          # 浅层/产物三维状态机（done 行是去重记忆，不能删）
+    "shallow_requests",       # 用户点击「输出」的登记
+    "tracker_state",          # task_tracker 的 jsonl 水位
+    "proxy_tracker_state",    # proxy_tracker 的 jsonl 水位
+    "auto_tracker_state",     # auto_tracker 投过哪些实例
+    "worker_heartbeats",      # 各 worker 每轮心跳
+    "shallow_query_lru",      # shallow_query 的实例 LRU
+)
+
+
+def get_queue_db_path():
+    """队列库路径。默认 <主库同级>/database/queue.db；settings.QUEUE_DB_PATH 可覆盖。"""
+    override = getattr(settings, "QUEUE_DB_PATH", None)
+    if override:
+        return override
+    main = get_db_path()
+    return os.path.join(os.path.dirname(os.path.abspath(main)),
+                        "database", "queue.db")
+
+
+def _attach_queue(conn):
+    """把 queue.db 挂到 `queuedata`。文件不存在就不挂（迁移前表仍在主库）。"""
+    path = get_queue_db_path()
+    if not os.path.exists(path):
+        return False
+    try:
+        conn.execute(f"ATTACH DATABASE ? AS {QUEUE_SCHEMA}", (path,))
+        conn.execute(f"PRAGMA {QUEUE_SCHEMA}.journal_mode=WAL")
+        conn.execute(f"PRAGMA {QUEUE_SCHEMA}.synchronous=NORMAL")
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def queue_schema(conn) -> str:
+    """队列表当前所在的 schema：queue.db 里有 shallow_queue → 'queuedata'，否则 'main'。
+
+    以 shallow_queue 为准而不是逐表判断：迁移是七张表一起搬的，迁移后才出现的表
+    （比如某个 worker 首次运行才建的 shallow_query_lru）也应该建进 queuedata，
+    而不是因为「queuedata 里还没有它」被建回主库。
+    """
+    if not os.path.exists(get_queue_db_path()):
+        return "main"
+    try:
+        row = conn.execute(
+            f"SELECT 1 FROM {QUEUE_SCHEMA}.sqlite_master "
+            "WHERE type='table' AND name='shallow_queue' LIMIT 1").fetchone()
+        return QUEUE_SCHEMA if row else "main"
+    except sqlite3.Error:
+        return "main"
+
+
 def get_task_data_path():
     """两张巨表所在的库文件路径。默认 <主库同级>/database/task_data.db。
 
@@ -79,6 +145,34 @@ def _attach_task_data(conn):
         return False
 
 
+def _qualify_ddl(sql: str, schema: str, tables) -> str:
+    """把 SQL 里对 `tables` 的引用加上 schema 前缀（schema='main' 时原样返回）。幂等。"""
+    if schema == "main":
+        return sql
+    out = sql
+    # CREATE INDEX 的 schema 必须加在**索引名**上，不是表名上：
+    #   对   CREATE INDEX taskdata.idx_x ON task_records(col)
+    #   错   CREATE INDEX idx_x ON taskdata.task_records(col)   → near ".": syntax error
+    # 索引隐式属于它所在的库，所以表名反而不能带前缀。
+    # 也不能不加：表在 attached 库时，裸 CREATE INDEX 报 no such table: main.xxx。
+    out = re.sub(
+        r"\b(CREATE\s+(?:UNIQUE\s+)?INDEX\s+)(IF\s+NOT\s+EXISTS\s+)?(\w+)\s+ON\s+(\w+)",
+        lambda m: (f"{m.group(1)}{m.group(2) or ''}{schema}.{m.group(3)} ON {m.group(4)}"
+                   if m.group(4) in tables
+                   else m.group(0)),
+        out, flags=re.IGNORECASE)
+    for t in tables:
+        # 其余语句（CREATE TABLE / ALTER TABLE / INSERT INTO / FROM / UPDATE）
+        # 把前缀加在表名上。关键字与表名之间可能夹着 `IF NOT EXISTS` ——
+        # 必须一起匹配，否则这条最危险的 DDL 恰好漏掉，在 main 里建出空表
+        # 把 attached 库的数据整个遮蔽掉。
+        out = re.sub(
+            rf"\b(TABLE|INTO|FROM|UPDATE)\s+(IF\s+NOT\s+EXISTS\s+)?{t}\b",
+            lambda m: f"{m.group(1)} {m.group(2) or ''}{schema}.{t}",
+            out, flags=re.IGNORECASE)
+    return out
+
+
 def qualify_task_data_ddl(sql: str, schema: str) -> str:
     """把 SQL 里对两张巨表的引用加上 schema 前缀（schema='main' 时原样返回）。
 
@@ -91,29 +185,18 @@ def qualify_task_data_ddl(sql: str, schema: str) -> str:
     main → attached 顺序查找，迁移后 main 里没有这两张表，自然落到 taskdata。
     DDL 不行的原因见 task_data_schema 的说明（IF NOT EXISTS 只看 main）。
     """
-    if schema == "main":
-        return sql
-    out = sql
-    # CREATE INDEX 的 schema 必须加在**索引名**上，不是表名上：
-    #   对   CREATE INDEX taskdata.idx_x ON task_records(col)
-    #   错   CREATE INDEX idx_x ON taskdata.task_records(col)   → near ".": syntax error
-    # 索引隐式属于它所在的库，所以表名反而不能带前缀。
-    out = re.sub(
-        r"\b(CREATE\s+(?:UNIQUE\s+)?INDEX\s+)(IF\s+NOT\s+EXISTS\s+)?(\w+)\s+ON\s+(\w+)",
-        lambda m: (f"{m.group(1)}{m.group(2) or ''}{schema}.{m.group(3)} ON {m.group(4)}"
-                   if m.group(4) in TASK_DATA_ALL_TABLES
-                   else m.group(0)),
-        out, flags=re.IGNORECASE)
-    for t in TASK_DATA_ALL_TABLES:
-        # 其余语句（CREATE TABLE / ALTER TABLE / INSERT INTO / FROM / UPDATE）
-        # 把前缀加在表名上。关键字与表名之间可能夹着 `IF NOT EXISTS` ——
-        # 必须一起匹配，否则这条最危险的 DDL 恰好漏掉，在 main 里建出空表
-        # 把 attached 库的 1030 万行遮蔽掉。
-        out = re.sub(
-            rf"\b(TABLE|INTO|FROM|UPDATE)\s+(IF\s+NOT\s+EXISTS\s+)?{t}\b",
-            lambda m: f"{m.group(1)} {m.group(2) or ''}{schema}.{t}",
-            out, flags=re.IGNORECASE)
-    return out
+    return _qualify_ddl(sql, schema, TASK_DATA_ALL_TABLES)
+
+
+def qualify_queue_ddl(sql: str, schema: str) -> str:
+    """同 qualify_task_data_ddl，针对 QUEUE_TABLES（queue.db）。"""
+    return _qualify_ddl(sql, schema, QUEUE_TABLES)
+
+
+def qualify_split_ddl(conn, sql: str) -> str:
+    """按两个分库**当前实际所在的 schema** 改写 DDL。不确定 DDL 涉及哪张表时用它。"""
+    return qualify_queue_ddl(qualify_task_data_ddl(sql, task_data_schema(conn)),
+                             queue_schema(conn))
 
 
 def exec_task_data_ddl(conn, sql: str) -> None:
@@ -175,6 +258,7 @@ def _configure_connection(conn):
     conn.execute("PRAGMA synchronous=NORMAL")
     # 挂载巨表所在的独立库（文件不存在时静默跳过，见 _attach_task_data）
     _attach_task_data(conn)
+    _attach_queue(conn)
     return conn
 
 
@@ -239,19 +323,24 @@ def _table_exists(conn, name: str) -> bool:
     裸 `sqlite_master` 只看 main —— 迁移后查 task_records 会得到「不存在」，
     于是 _ensure_traj_indexes 直接 return、索引永远补不上。
     """
-    if name in TASK_DATA_TABLES:
-        sch = task_data_schema(conn)
-        return conn.execute(
-            f"SELECT 1 FROM {sch}.sqlite_master WHERE type='table' AND name=?",
-            (name,)).fetchone() is not None
+    sch = _schema_of(conn, name)
     return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        f"SELECT 1 FROM {sch}.sqlite_master WHERE type='table' AND name=?",
         (name,)).fetchone() is not None
+
+
+def _schema_of(conn, table: str) -> str:
+    """某张表按分库规则应当所在的 schema（main / taskdata / queuedata）。"""
+    if table in TASK_DATA_ALL_TABLES:
+        return task_data_schema(conn)
+    if table in QUEUE_TABLES:
+        return queue_schema(conn)
+    return "main"
 
 
 def _index_names(conn, table: str) -> set[str]:
     """表上已有的索引名。同 _table_exists，巨表要查对应 schema。"""
-    sch = task_data_schema(conn) if table in TASK_DATA_TABLES else "main"
+    sch = _schema_of(conn, table)
     return {r[0] for r in conn.execute(
         f"SELECT name FROM {sch}.sqlite_master WHERE type='index' AND tbl_name=?",
         (table,))}
@@ -672,6 +761,48 @@ CODE_REPO_GIT_COLUMNS = (
     "synced_at TIMESTAMP",
 )
 
+# code_repos 的参数列。
+#   input_yaml：旧版的单份 input.yaml。已迁到 code_repo_inputs（多版本），
+#               列保留只为兼容老库，代码不再读写（迁移见 migrate_code_repo_inputs）。
+#   default_input_version：流水线模板不指定 input 版本时用哪个版本，NULL = 没有版本。
+CODE_REPO_PARAM_COLUMNS = (
+    "input_yaml TEXT DEFAULT ''",
+    "default_input_version INTEGER",
+)
+
+# code_repo_inputs：每份代码的 input.yaml 版本（v1、v2… 只增不改）。
+# 流水线步骤选「代码仓 + 版本」，执行时写成文件，路径通过环境变量 HIVE_EXTRA_CONFIG 交给脚本，
+# 内容同时解析成 input.json 的 step.params。建实例时快照具体版本号与内容，
+# 之后新增版本或改默认版本都不影响存量实例。
+CODE_REPO_INPUTS_DDL = """
+    CREATE TABLE IF NOT EXISTS code_repo_inputs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo_id INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        content TEXT NOT NULL DEFAULT '',
+        note TEXT DEFAULT '',
+        created_by TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(repo_id, version)
+    );
+"""
+
+
+def migrate_code_repo_inputs(conn) -> int:
+    """把旧的 code_repos.input_yaml 迁成 v1 并设为默认。幂等：已有版本的仓不动。返回迁移数。"""
+    rows = conn.execute(
+        "SELECT r.id, r.input_yaml, r.created_by FROM code_repos r "
+        " WHERE TRIM(COALESCE(r.input_yaml, '')) != '' "
+        "   AND NOT EXISTS (SELECT 1 FROM code_repo_inputs i WHERE i.repo_id = r.id)").fetchall()
+    for r in rows:
+        conn.execute(
+            "INSERT INTO code_repo_inputs (repo_id, version, content, note, created_by) "
+            "VALUES (?, 1, ?, '由旧版 input.yaml 迁移', ?)",
+            (r["id"], r["input_yaml"].strip(), r["created_by"] or ""))
+        conn.execute("UPDATE code_repos SET default_input_version = 1 "
+                     "WHERE id = ? AND default_input_version IS NULL", (r["id"],))
+    return len(rows)
+
 # shallow_queue 的「新增可选列」。产物下载维（artifact_*）是为了让 task_tracker
 # 成为唯一的发现方：它在 complete.jsonl 增量读时把 artifact_state 标 'queued'，
 # output_worker 只领取、不再全量 UPSERT task_traj_records。
@@ -744,13 +875,16 @@ def ensure_shallow_extra_columns() -> None:
             if added:
                 conn.commit()
                 print(f"[db] shallow_queue 补列: {', '.join(added)}")
+            # 迁移到 queue.db 后，索引要建在 queuedata 里（裸 CREATE INDEX 会报
+            # no such table: main.shallow_queue），查重名也要查那边的 sqlite_master。
+            qs = queue_schema(conn)
             for name, ddl in SHALLOW_INDEXES:
                 shadow = conn.execute(
-                    "SELECT tbl_name FROM sqlite_master WHERE type='index' AND name=?",
+                    f"SELECT tbl_name FROM {qs}.sqlite_master WHERE type='index' AND name=?",
                     (name,)).fetchone()
                 if shadow and shadow[0] != "shallow_queue":
-                    conn.execute(f"DROP INDEX IF EXISTS {name}")
-                conn.execute(ddl)
+                    conn.execute(f"DROP INDEX IF EXISTS {qs}.{name}")
+                conn.execute(qualify_queue_ddl(ddl, qs))
             conn.commit()
     except Exception as e:
         print(f"[db] shallow_queue 补列失败（worker 可能仍能用已有列）: {str(e)[:150]}")
@@ -772,7 +906,8 @@ def ensure_traj_extra_columns() -> None:
                            ("task_records", TASK_EXTRA_COLUMNS),
                            ("images", ("enabled INTEGER NOT NULL DEFAULT 1",)),
                            ("code_repos", ("is_default INTEGER NOT NULL DEFAULT 0",
-                                           "enabled INTEGER NOT NULL DEFAULT 1") + CODE_REPO_GIT_COLUMNS)):
+                                           "enabled INTEGER NOT NULL DEFAULT 1")
+                            + CODE_REPO_GIT_COLUMNS + CODE_REPO_PARAM_COLUMNS)):
         try:
             with get_connection() as conn:
                 if not _table_exists(conn, table):
@@ -904,8 +1039,9 @@ def ensure_proxy_tables() -> None:
     """
     try:
         with get_connection() as conn:
-            conn.executescript(qualify_task_data_ddl(PROXY_TABLES_DDL,
-                                                    task_data_schema(conn)))
+            # PROXY_TABLES_DDL 里三张用量表属于 task_data.db，proxy_tracker_state 属于
+            # queue.db，两套改写都要过一遍。
+            conn.executescript(qualify_split_ddl(conn, PROXY_TABLES_DDL))
             conn.commit()
     except Exception as e:
         print(f"[db] 代理用量表创建失败: {str(e)[:150]}")
@@ -1252,6 +1388,20 @@ def init_db_unlocked():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 created_by TEXT DEFAULT ''
             );
+
+            -- 流水线模板：多步骤执行（rollout → reformat …）的步骤序列。
+            -- steps_json 存 services/pipeline_templates.validate_steps 规范化后的结果；
+            -- 建实例时展开并快照进 create_params，模板后续修改不影响存量实例。
+            CREATE TABLE IF NOT EXISTS pipeline_templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT DEFAULT '',
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                created_by TEXT DEFAULT '',
+                updated_at TIMESTAMP
+            );
         """)
 
         # 字典表初始只放 common 兜底，其余由运维在页面上按需创建
@@ -1275,11 +1425,18 @@ def init_db_unlocked():
 
         # migrate: add git 来源列 to code_repos
         # source_type 默认 'obs'，所以存量行无需回填，自动保持原有行为。
-        for _col in CODE_REPO_GIT_COLUMNS:
+        for _col in CODE_REPO_GIT_COLUMNS + CODE_REPO_PARAM_COLUMNS:
             try:
                 conn.execute(f"ALTER TABLE code_repos ADD COLUMN {_col}")
             except Exception:
                 pass
+        conn.executescript(CODE_REPO_INPUTS_DDL)
+        try:
+            n = migrate_code_repo_inputs(conn)
+            if n:
+                print(f"[db] code_repos.input_yaml → code_repo_inputs v1: {n} 个代码仓")
+        except Exception as e:
+            print(f"[db] input.yaml 版本迁移失败: {str(e)[:150]}")
 
         # migrate: add os to images
         # 新列对历史行一律是默认值 linux，所以紧接着按名称/地址里的 windows 关键字
@@ -1585,15 +1742,14 @@ def init_db_unlocked():
         # source_mtime / source_lines 是**增量判据**：index.jsonl 在实例运行中只增不改，
         # mtime 和行数都没变就说明自上次采集以来没有新调用，worker 直接跳过（绝大多数行
         # 每轮都走这条零成本路径）。行数变少说明重跑覆盖，按从头重算处理。
-        conn.executescript(qualify_task_data_ddl(
-            PROXY_TABLES_DDL, task_data_schema(conn)))
+        conn.executescript(qualify_split_ddl(conn, PROXY_TABLES_DDL))
 
         # Worker 心跳（资源看板「调度监控」）。
         # 之前 worker 跑起来在界面上完全不可见：只有 pid 文件、且日志只在有产出时才打印
         # （空闲时一行都不追加，实测空跑 21 小时后日志 mtime 仍停在启动那一刻）。
         # 进程重启、空闲、卡死三种状态在数据上完全无法区分，因此每轮落一行心跳。
         # 只保留最近 2000 行（写入时顺带裁剪），够画 1 小时趋势即可。
-        conn.executescript("""
+        conn.executescript(qualify_queue_ddl("""
             CREATE TABLE IF NOT EXISTS worker_heartbeats (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 worker      TEXT NOT NULL,        -- shallow | deep | artifacts
@@ -1609,7 +1765,7 @@ def init_db_unlocked():
 
             CREATE INDEX IF NOT EXISTS idx_heartbeat_worker
                 ON worker_heartbeats(worker, round_start);
-        """)
+        """, queue_schema(conn)))
 
         # migrate: 为已存在的 task_traj_records 补列（IF NOT EXISTS 不会加列）。
         # 列清单集中在 TRAJ_EXTRA_COLUMNS，worker 启动时的 ensure_traj_extra_columns()
@@ -1690,14 +1846,14 @@ def init_db_unlocked():
         # 浅层按需触发登记表：点击驱动 —— 打开实例详情页 POST /{id}/shallow 登记一次，
         # worker 只消费 running/preparing + 本表登记的 finished 实例，不再全量扫历史缺口。
         # 处理完成（实例不再有缺口）后删除登记，实例出队。running 实例不入本表（持续分级）。
-        conn.executescript("""
+        conn.executescript(qualify_queue_ddl("""
             CREATE TABLE IF NOT EXISTS shallow_requests (
                 instance_id TEXT PRIMARY KEY,
                 created_by TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 status TEXT DEFAULT 'queued'
             );
-        """)
+        """, queue_schema(conn)))
 
         # ── 浅层分析重构：config 级领取队列 + tracker 增量读状态 ──
         #
@@ -1719,7 +1875,7 @@ def init_db_unlocked():
         # 拆维的理由同三个进程的拆分：快慢相差一个数量级，挤在一个 state 上会互相拖住
         # （快的被慢的 claimed 占住）。产物下载由 task_tracker 在 complete.jsonl 增量
         # 投递时标 artifact_state='queued'，worker 只领取、不再自己做全量发现。
-        conn.executescript("""
+        conn.executescript(qualify_queue_ddl("""
             CREATE TABLE IF NOT EXISTS shallow_queue (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 instance_id TEXT NOT NULL,
@@ -1766,7 +1922,7 @@ def init_db_unlocked():
             -- 产物下载的超时回收（worker 被 kill 时行会停在 claimed）
             CREATE INDEX IF NOT EXISTS idx_shallow_queue_artifact_claimed
                 ON shallow_queue(artifact_state, artifact_claimed_at);
-        """)
+        """, queue_schema(conn)))
 
         # tracker 的增量读状态：每个 (实例, jsonl 文件) 记一条。
         # offset 只读新增部分；inode + head_hash 两个指纹用来判断「文件被换掉了」，
@@ -1774,7 +1930,7 @@ def init_db_unlocked():
         # 为什么需要 head_hash：hive 的 _rewrite_failed_record 是**原地 truncate 重写**
         # （NFSv3 不支持 rename），inode 不变。只靠 inode 时，重写后文件变长会让旧
         # offset 指到新内容的中间，前面的行被整段跳过。
-        conn.executescript("""
+        conn.executescript(qualify_queue_ddl("""
             CREATE TABLE IF NOT EXISTS tracker_state (
                 instance_id TEXT NOT NULL,
                 file_path   TEXT NOT NULL,
@@ -1784,7 +1940,7 @@ def init_db_unlocked():
                 updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (instance_id, file_path)
             );
-        """)
+        """, queue_schema(conn)))
 
         # migrate: 清理成功率跟踪的独立表 —— 这套链路已合并进 task_records
         # （加一列 finished_at，由已有的日志扫描顺手填）。详见 success_tracker

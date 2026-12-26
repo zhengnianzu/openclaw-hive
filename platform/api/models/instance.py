@@ -1,5 +1,5 @@
 from pydantic import BaseModel, computed_field, field_validator
-from typing import Dict, Optional, List
+from typing import Any, Dict, Optional, List, Union
 
 
 class AgentConfig(BaseModel):
@@ -92,6 +92,9 @@ class InstanceCreate(BaseModel):
     concurrent_num: int = 100
     image_name: Optional[str] = None
     traj_save_path: Optional[str] = None
+    # 源轨迹保存路径（可选）：流水线第一步为 restore 时，从 {source_traj_path}/{config_stem}/
+    # 读取已有轨迹，跳过 rollout。作为 restore 步骤的 params.source_traj_path。
+    source_traj_path: str = ""
     start_index: int = 0
     total_num: int = 0
     # 沙箱最大存活时间（秒），三层超时的唯一入口：主程序超时 = 该值 − 600s，
@@ -152,6 +155,13 @@ class InstanceCreate(BaseModel):
 
     # 队列支持
     queue_id: Optional[str] = None
+
+    # 流水线模板（pipeline_templates.id）。不填 = 原有单步执行。
+    # 填了：模板第一步（rollout）的覆盖项先改写本请求，后续步骤展开进 run_config.pipeline，
+    # 展开结果快照进 create_params.pipeline（见 services/pipeline_templates.py）。
+    pipeline_template_id: Optional[int] = None
+    # 每步参数只来自模板里选的代码仓 input.yaml 版本（代码管理维护），请求里不能再按步骤填参数。
+    # 旧客户端 / 复制实例带来的 step_params 字段被 pydantic 默认忽略。
 
 
 class InstanceInfo(BaseModel):

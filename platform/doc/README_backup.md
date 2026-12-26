@@ -17,15 +17,17 @@
 
 | 内容 | 位置 | 体量 | 频率 |
 |---|---|---|---|
-| `platform.db` | `platform/platform.db` | ~3.2G | 每日 |
+| `platform.db` | `platform/platform.db` | ~35M（分库后） | 每日 |
+| `queue.db` | `platform/database/queue.db` | ~2.7G | 每日（文件存在才备） |
 | 配置与密钥 | `.env`、`config.yaml`、`configs/hive_*.yaml`、`settings/**`、`wiki/assets/` | ~2.4M gz | 每日 |
 | `task_data.db` | `platform/database/task_data.db` | ~13G | 每周日（`--full`） |
 
 `platform.db` 里真正的核心资产是 `users`(48) / `task_instances`(3112) /
 `harness_configs`(83) / `batch_experiments`(22) / `code_repos` / `wiki_*`，
-合计只有几十 MB —— 其余 3.2G 是 `shallow_queue`（688 万 queued 行）。
-虽然队列理论上能从 OBS 重扫重建，但整库备份最省事，且避免「只备份部分表」
-在恢复时出现外键/行数不一致。
+合计只有几十 MB。原先其余 3.2G 是 `shallow_queue`，2026-12-25 起搬到
+`database/queue.db`（见 README_worker §6.2），仍按每日备份：done 行是去重记忆，
+丢了会让整批任务重新分析。`db-backup-restore` 会把 platform.db 和 queue.db
+**成对**恢复；恢复分库前的备份时，当前的 queue.db 会被改名挪开。
 
 ## 不备份什么
 
@@ -44,6 +46,7 @@
 /mnt/sfs_turbo/s3-asset-b-hd-cce-aifm-nlp-exp/zhengnianzu/platform_backups/
 ├── 20261123-204946/           # 每日套件
 │   ├── platform.db
+│   ├── queue.db
 │   ├── configs.tar.gz
 │   └── manifest.json
 ├── 20261124-040000.full/      # 周级：额外含 task_data.db

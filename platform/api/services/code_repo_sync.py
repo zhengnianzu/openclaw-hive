@@ -606,6 +606,15 @@ async def _ensure_repo_ready_locked(repo: dict, *, force: bool) -> dict:
     }
 
 
+def browse_root(repo: dict) -> str:
+    """代码管理页「文件目录」浏览的根：git 仓 = 工作副本（有 subdir 时进到子目录），obs 仓 = 内容目录。"""
+    if is_git(repo):
+        root = _work_root(repo)
+        subdir = (repo.get("subdir") or "").strip().strip("/")
+        return os.path.join(root, subdir) if subdir else root
+    return content_path(repo)
+
+
 def repo_status(repo: dict) -> dict:
     """只读磁盘，判断该仓是否已下载 / 已打包。
 

@@ -55,7 +55,8 @@ PLATFORM_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PLATFORM_DIR not in sys.path:
     sys.path.insert(0, PLATFORM_DIR)
 
-from api.core.database import get_connection, ensure_shallow_extra_columns  # noqa: E402
+from api.core.database import (  # noqa: E402
+    get_connection, ensure_shallow_extra_columns, qualify_queue_ddl, queue_schema)
 from offline.heartbeat import write_heartbeat, write_worker_started  # noqa: E402
 from offline.task_tracker import (  # noqa: E402
     LANE_AUTO, LANE_REALTIME, _short_iid, _submit_incremental, resolve_output_dir)
@@ -158,13 +159,15 @@ def _ensure_state_table(conn) -> None:
     与 tracker_state 分开：那张表记的是「文件读到哪了」(instance_id, file_path),
     本表记的是「这个实例投过了」(instance_id),语义不同。
     """
-    conn.execute(
+    # 必须带 schema：迁移到 queue.db 后，裸 CREATE TABLE IF NOT EXISTS 只看 main，
+    # 会在主库建出一张空表把 queuedata 里的记录遮蔽掉（见 database.queue_schema）。
+    conn.execute(qualify_queue_ddl(
         """CREATE TABLE IF NOT EXISTS auto_tracker_state (
                instance_id TEXT PRIMARY KEY,
                submitted   INTEGER NOT NULL DEFAULT 0,
                note        TEXT,
                created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-           )""")
+           )""", queue_schema(conn)))
 
 
 def _mark_done(conn, instance_id: str, n_sub: int, note: str = "") -> None:

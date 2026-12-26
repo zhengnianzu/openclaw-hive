@@ -41,13 +41,21 @@
           <template #default="{row}">
             <el-tag :type="isGit(row) ? 'success' : 'info'" size="small" effect="plain"
               style="margin-right:6px">{{ isGit(row) ? 'Git' : 'OBS' }}</el-tag>
-            {{ row.name }}
+            <span class="repo-link" @click="openDetail(row)">{{ row.name }}</span>
           </template>
         </el-table-column>
         <el-table-column label="版本" min-width="180" show-overflow-tooltip resizable>
           <template #default="{row}">
             <span style="color:#f59e0b" v-if="row.is_default">★</span>
             {{ row.version }}
+          </template>
+        </el-table-column>
+        <el-table-column label="input" width="120" align="center" resizable>
+          <template #default="{row}">
+            <span v-if="row.input_version_count" class="repo-link input-link" @click="openDetail(row)">
+              v{{ row.default_input_version ?? '—' }} / 共 {{ row.input_version_count }}
+            </span>
+            <span v-else class="muted">—</span>
           </template>
         </el-table-column>
         <el-table-column label="当前 commit" width="120" align="center" resizable>
@@ -84,7 +92,7 @@
         <el-table-column label="操作" width="150" align="center" fixed="right">
           <template #default="{row}">
             <div class="op-cell">
-              <el-button size="small" @click="openDetail(row)">详情</el-button>
+              <el-button size="small" @click="openDetail(row)">打开</el-button>
               <el-dropdown trigger="click" @command="cmd => handleMore(cmd, row)">
                 <el-button size="small">更多<el-icon style="margin-left:2px"><ArrowDown /></el-icon></el-button>
                 <template #dropdown>
@@ -171,6 +179,11 @@
           <el-switch v-model="createForm.is_default" />
           <div class="field-hint">全局唯一：设为默认后原默认代码仓自动取消；高级配置选完 harness 后自动填入</div>
         </el-form-item>
+        <el-form-item label="input.yaml">
+          <el-input v-model="createForm.input_yaml" type="textarea" :rows="4" class="mono-input"
+            placeholder="例如：&#10;formats: [roller, panguml]" />
+          <div class="field-hint">可选。保存为 input.yaml 的 v1（默认版本）；之后在代码仓页面右侧「Extra 配置」里在线编辑、另存新版本。流水线模板为每步选代码 + input 版本，执行时文件路径通过环境变量 HIVE_EXTRA_CONFIG 交给脚本</div>
+        </el-form-item>
         <el-form-item label="描述">
           <el-input v-model="createForm.description" type="textarea" :rows="2" placeholder="可选描述" />
         </el-form-item>
@@ -181,67 +194,6 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="detailVisible" title="代码仓详情" width="640px" destroy-on-close>
-      <el-descriptions :column="1" border size="default">
-        <el-descriptions-item label="名称">{{ detail.name }}</el-descriptions-item>
-        <el-descriptions-item label="版本">{{ detail.version }}</el-descriptions-item>
-        <el-descriptions-item label="标签">
-          <el-tag v-if="detail.tag" size="small">{{ detail.tag }}</el-tag>
-          <span v-else class="muted">—</span>
-        </el-descriptions-item>
-        <el-descriptions-item label="来源">
-          <el-tag :type="isGit(detail) ? 'success' : 'info'" size="small" effect="plain">
-            {{ isGit(detail) ? 'GitHub' : 'OBS' }}
-          </el-tag>
-        </el-descriptions-item>
-        <template v-if="isGit(detail)">
-          <el-descriptions-item label="仓库地址">
-            <span class="mono">{{ detail.repo_url || '—' }}</span>
-          </el-descriptions-item>
-          <el-descriptions-item label="分支">
-            <span class="mono">{{ detail.branch || 'main' }}</span>
-          </el-descriptions-item>
-          <el-descriptions-item label="子目录">
-            <span class="mono">{{ detail.subdir || '（仓库根目录）' }}</span>
-          </el-descriptions-item>
-          <el-descriptions-item label="当前 commit">
-            <span v-if="detail.resolved_commit" class="mono">{{ detail.resolved_commit }}</span>
-            <el-tag v-else type="info" size="small">未同步</el-tag>
-            <div v-if="remoteHeadLoading" class="field-hint">正在探测远端…</div>
-            <div v-else-if="remoteHead && remoteHead.behind" class="field-hint" style="color:#e6a23c">
-              远端有新 commit（{{ shortSha(remoteHead.remote_commit) }}），点「同步最新」拉取
-            </div>
-            <div v-else-if="remoteHead && remoteHead.supported" class="field-hint" style="color:#67c23a">
-              已是远端最新
-            </div>
-          </el-descriptions-item>
-          <el-descriptions-item label="最近同步">{{ detail.synced_at || '—' }}</el-descriptions-item>
-        </template>
-        <el-descriptions-item v-else label="OBS路径">
-          <span class="mono">{{ detail.obs_path }}</span>
-        </el-descriptions-item>
-        <el-descriptions-item label="入口文件">
-          <span class="mono">{{ detail.main_python_file || '—' }}</span>
-        </el-descriptions-item>
-        <el-descriptions-item label="描述">{{ detail.description || '—' }}</el-descriptions-item>
-        <el-descriptions-item label="创建者">{{ detail.created_by || '—' }}</el-descriptions-item>
-        <el-descriptions-item label="创建时间">{{ detail.created_at }}</el-descriptions-item>
-        <el-descriptions-item label="打包状态">
-          <span v-if="detailStatusLoading" class="muted">查询中…</span>
-          <template v-else-if="detailStatus">
-            <el-tag v-if="detailStatus.packaged" type="success" size="small">已打包</el-tag>
-            <el-tag v-else-if="detailStatus.downloaded" type="warning" size="small">已下载未打包</el-tag>
-            <el-tag v-else type="info" size="small">尚未下载</el-tag>
-            <div v-if="detailStatus.tar_path" class="mono status-path">{{ detailStatus.tar_path }}</div>
-            <div v-else-if="detailStatus.src_path" class="mono status-path">{{ detailStatus.src_path }}</div>
-          </template>
-          <span v-else class="muted">查询失败</span>
-        </el-descriptions-item>
-      </el-descriptions>
-      <template #footer>
-        <el-button @click="detailVisible = false">关闭</el-button>
-      </template>
-    </el-dialog>
 
     <el-dialog v-model="editVisible" title="编辑代码仓" width="600px" destroy-on-close>
       <el-form :model="editForm" label-width="100px">
@@ -347,6 +299,7 @@
 
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, ArrowDown, Search, Loading } from '@element-plus/icons-vue'
 import api from '../api'
@@ -354,6 +307,8 @@ import { useAuthStore } from '../stores/auth'
 import { obsBucket, joinBucket } from '../api/obsConfig'
 
 const authStore = useAuthStore()
+const route = useRoute()
+const router = useRouter()
 const repos = ref([])
 const loading = ref(false)
 const downloadingId = ref(null)
@@ -375,6 +330,7 @@ const emptyCreateForm = () => ({
   name: '', version: 'v1', source_type: 'obs', obs_path: '',
   repo_url: '', branch: 'main', subdir: '',
   description: '', main_python_file: 'harness_automation.py', tag: '', is_default: false,
+  input_yaml: '',
 })
 const createForm = ref(emptyCreateForm())
 const creatorFilter = ref('')
@@ -391,12 +347,6 @@ const editForm = ref({
   description: '', main_python_file: '', tag: '',
 })
 
-const detailVisible = ref(false)
-const detail = ref({})
-const detailStatus = ref(null)
-const detailStatusLoading = ref(false)
-const remoteHead = ref(null)
-const remoteHeadLoading = ref(false)
 
 // 存量记录没有 source_type 这一列（后端默认 'obs'），缺值一律按 OBS 处理
 const isGit = (row) => (row?.source_type || 'obs') === 'git'
@@ -557,31 +507,8 @@ function handleMore(cmd, row) {
   else if (cmd === 'delete') deleteRepo(row)
 }
 
-async function openDetail(row) {
-  detail.value = { ...row }
-  detailStatus.value = null
-  remoteHead.value = null
-  detailVisible.value = true
-  // 顺带查一次打包状态，省得再单独点「检查状态」
-  detailStatusLoading.value = true
-  try {
-    detailStatus.value = await api.get(`/code-repos/${row.id}/status`)
-  } catch {
-    detailStatus.value = null
-  } finally {
-    detailStatusLoading.value = false
-  }
-  // git 仓再探一次远端，好在详情里直接告诉用户「是否落后」。
-  // 单独一个请求、失败就静默：它要走网络（ls-remote），不该拖住或弄坏详情本身。
-  if (!isGit(row)) return
-  remoteHeadLoading.value = true
-  try {
-    remoteHead.value = await api.get(`/code-repos/${row.id}/remote-head`)
-  } catch {
-    remoteHead.value = null
-  } finally {
-    remoteHeadLoading.value = false
-  }
+function openDetail(row) {
+  router.push(`/code-repos/${row.id}`)
 }
 
 function openEdit(row) {
@@ -786,7 +713,16 @@ function confirmObsSelect() {
   obsVisible.value = false
 }
 
-onMounted(() => { loadTags(); loadRepos() })
+// 工作区页「编辑基本信息」跳回来时带 ?edit=<id>：直接打开编辑弹窗
+async function openEditFromQuery() {
+  const id = Number(route.query.edit)
+  if (!id) return
+  router.replace({ query: { ...route.query, edit: undefined } })
+  const row = repos.value.find(r => r.id === id) || await api.get(`/code-repos/${id}`).catch(() => null)
+  if (row) openEdit(row)
+}
+
+onMounted(async () => { loadTags(); await loadRepos(); openEditFromQuery() })
 </script>
 
 <style scoped>
@@ -802,6 +738,10 @@ h2 { color: var(--text-primary); font-size: 24px; font-weight: 700; }
 .op-cell { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: nowrap; white-space: nowrap; }
 .muted { color: #999; }
 .field-hint { font-size: 12px; color: var(--text-muted); margin-top: 4px; line-height: 1.5; }
+.repo-link { cursor: pointer; }
+.input-link { color: var(--accent-purple); font-size: 12px; }
+.repo-link:hover { color: var(--accent-purple); text-decoration: underline; }
+.mono-input :deep(textarea) { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 12px; }
 /* OBS 路径等长字符串用等宽字体，便于逐段核对 */
 .mono { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 12px; word-break: break-all; }
 .status-path { color: var(--text-muted); margin-top: 4px; }

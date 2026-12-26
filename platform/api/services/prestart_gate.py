@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import sys
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -51,6 +52,25 @@ WIN_ENV_REQUIRED = {"WIN11_LEGACY_API_SECRET", "WIN11_GO_AGENT_VERSION",
 # 门禁校验点配置（类别 + 门禁类型的唯一数据来源，人工维护）
 _CHECKS_DOC = Path(__file__).resolve().parents[2] / "settings" / \
     "prestart_gate_checks.json"
+
+
+_HIVE_PIPELINE_MODULE = None
+
+
+def _load_hive_pipeline_module():
+    """按文件路径加载 hive 侧的 utils/pipeline.py（平台进程的 sys.path 里没有 hive 根目录，
+    且平台自己可能有同名 utils 包，所以不走普通 import）。"""
+    global _HIVE_PIPELINE_MODULE
+    if _HIVE_PIPELINE_MODULE is None:
+        import importlib.util
+        path = Path(settings.HIVE_ROOT) / "utils" / "pipeline.py"
+        spec = importlib.util.spec_from_file_location("hive_utils_pipeline", path)
+        module = importlib.util.module_from_spec(spec)
+        # dataclass 装饰器要从 sys.modules 取模块命名空间，必须先登记再执行。
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _HIVE_PIPELINE_MODULE = module
+    return _HIVE_PIPELINE_MODULE
 
 
 def load_check_registry() -> dict[str, tuple[str, str]] | None:
@@ -535,6 +555,7 @@ class PrestartGate:
             self._r04_paths()
             self._r05_ttl()
             self._r06_windows()
+            self._r07_pipeline()
 
     async def _t00_and_material(self, client: httpx.AsyncClient) -> None:
         """T00 / T01–T06（材料包抽样口径：只解析首个 task.json，不读全量）。"""
@@ -1125,6 +1146,40 @@ class PrestartGate:
         self.check("R06.2", not missing_env_vars,
                         f"windows 沙箱 env 缺少 {missing_env_vars}",
                         "windows env 变量齐全")
+
+    def _r07_pipeline(self) -> None:
+        """R07：多步骤流水线配置（run_config.pipeline）。
+
+        R07.1 用 hive 自己的解析器（utils/pipeline.py）校验，与运行时同一套规则，
+              避免平台判过、hive 启动即退出；
+        R07.2 各步骤代码包已在准备阶段打好（门禁在准备之后执行）。
+        """
+        raw_pipeline = (self.instance_config.get("run_config") or {}).get("pipeline")
+        if not raw_pipeline:
+            self.add("R07.1", "skip", "未启用流水线")
+            self.add("R07.2", "skip", "未启用流水线")
+            return
+        task_section = (self.instance_config.get("run_config") or {}).get("task") or {}
+        # 与 hive.py main() 取沙箱类型的方式一致：sandbox 段的第一个键。
+        sandbox_keys = list((self.instance_config.get("sandbox") or {}).keys())
+        active_key = sandbox_keys[0] if sandbox_keys else "x86_cpu"
+        try:
+            hive_pipeline = _load_hive_pipeline_module()
+            steps = hive_pipeline.parse_pipeline(
+                raw_pipeline,
+                default_tar=str(task_section.get("main_code_tar") or ""),
+                default_python_file=str(task_section.get("main_python_file") or ""),
+                sandbox_type=str(active_key),
+            )
+        except Exception as exc:
+            self.add("R07.1", "fail", f"流水线配置不合法: {exc}")
+            self.add("R07.2", "skip", "R07.1 未通过")
+            return
+        self.add("R07.1", "pass", " -> ".join(f"{s.id}({s.sandbox})" for s in steps))
+        missing_tars = [f"{s.id}: {s.code_tar}" for s in steps
+                        if s.code_tar and not os.path.isfile(s.code_tar)]
+        self.check("R07.2", not missing_tars,
+                   f"步骤代码包不存在: {missing_tars}", "各步骤代码包就绪")
 
     # ---------- 汇总与输出 ----------
     def _counts(self) -> dict:

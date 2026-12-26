@@ -36,6 +36,7 @@ from ..services.code_repo_sync import (
     repo_tar_path,
 )
 from ..services.secrets import instance_create_params, mask_create_params, redact_text
+from ..services import pipeline_templates
 from . import harness_meta
 from . import harness_configs
 from . import sandbox_configs
@@ -1348,6 +1349,27 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     _request_api_key），搬走会制造 services → routers 的反向 import，
     那正是 services/create_params.py 与 secrets.py 的注释明确要避开的。
     """
+    # --- 0. 流水线模板：rollout 的覆盖项先改写请求（rollout 就是实例原有的那次执行），
+    # 后面所有按 req 生成配置的逻辑自然吃到覆盖后的值；其余步骤在写 config.yaml 前展开。
+    pipeline_template = None
+    pipeline_steps = None
+    if (req.source_traj_path or "").strip():
+        if not req.pipeline_template_id:
+            raise HTTPException(status_code=400,
+                                detail="源轨迹保存路径只在选择了流水线模板（第一步为 restore）时可用")
+        from ..services.obs_path import strip_bucket as _strip_src
+        req = req.model_copy(update={"source_traj_path": _strip_src(req.source_traj_path.strip())})
+    if req.pipeline_template_id:
+        try:
+            with get_connection() as conn:
+                pipeline_template, pipeline_steps = pipeline_templates.load_template_steps(
+                    conn, req.pipeline_template_id)
+        except pipeline_templates.PipelineTemplateError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        overrides = pipeline_templates.rollout_request_overrides(pipeline_steps)
+        if overrides:
+            req = req.model_copy(update=overrides)
+
     timestamp = datetime.now().strftime("%y%m%d%H%M")
     short_id = uuid.uuid4().hex[:4]
     instance_id = f"{timestamp}-{req.task_name}-{short_id}"
@@ -1542,6 +1564,7 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
     base.run_config.task.task_download_path = os.path.join(instance_dir, "downloads")
 
     # 代码仓：只记录到配置，不做下载
+    first_repo_id = None
     if req.code_repo_id:
         with get_connection() as conn:
             repo_row = conn.execute("SELECT * FROM code_repos WHERE id = ?", (req.code_repo_id,)).fetchone()
@@ -1561,6 +1584,49 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
             base.run_config.task.main_code_dir = ""
             if repo.get("main_python_file"):
                 base.run_config.task.main_python_file = repo["main_python_file"]
+            first_repo_id = repo["id"]
+
+    # 流水线：展开成 hive 读取的 run_config.pipeline（第一步代码 = 上面算出的 main_code_tar）。
+    pipeline_expanded = None
+    if pipeline_steps:
+        def _step_repo(repo_id: int) -> dict:
+            with get_connection() as conn:
+                row = conn.execute("SELECT * FROM code_repos WHERE id = ?", (repo_id,)).fetchone()
+            if not row or not dict(row).get("enabled"):
+                raise HTTPException(status_code=400, detail=f"流水线步骤的代码仓不存在或已停用: {repo_id}")
+            row = dict(row)
+            return {
+                "tar": repo_tar_path(row),
+                "main_python_file": row.get("main_python_file") or "",
+            }
+
+        def _repo_input(repo_id: int, version):
+            # version=None → 代码仓的默认版本；没有任何版本 → None（这一步没有参数）
+            with get_connection() as conn:
+                if version is None:
+                    r = conn.execute("SELECT default_input_version FROM code_repos WHERE id = ?",
+                                     (repo_id,)).fetchone()
+                    version = r["default_input_version"] if r else None
+                    if version is None:
+                        return None
+                row = conn.execute(
+                    "SELECT version, content FROM code_repo_inputs WHERE repo_id = ? AND version = ?",
+                    (repo_id, int(version))).fetchone()
+            return dict(row) if row else None
+        try:
+            pipeline_expanded = pipeline_templates.expand_pipeline(
+                pipeline_steps,
+                main_code_tar=str(base.run_config.task.main_code_tar),
+                main_python_file=str(base.run_config.task.main_python_file),
+                repo_of=_step_repo,
+                input_of=_repo_input,
+                first_repo_id=first_repo_id,
+                traj_save_path=effective_traj_save_path,
+                source_traj_path=req.source_traj_path,
+            )
+        except pipeline_templates.PipelineTemplateError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        base.run_config.pipeline = OmegaConf.create(pipeline_expanded)
 
     config_path = os.path.join(instance_dir, "config.yaml")
     OmegaConf.save(base, config_path)
@@ -2247,6 +2313,11 @@ async def create_instance_impl(req: InstanceCreate, created_by: str) -> Instance
             _create_params["harness_config_version_id"] = harness_version_row["id"]
             _create_params["harness_config_version"] = harness_version_row["version"]
         _create_params["harness_config_label"] = harness_version_label
+        if pipeline_expanded:
+            # 快照：模板之后被改/删都不影响本实例；准备阶段据 pipeline_repo_ids 同步后续步骤的代码仓。
+            _create_params["pipeline"] = pipeline_expanded
+            _create_params["pipeline_template_name"] = pipeline_template["name"]
+            _create_params["pipeline_repo_ids"] = pipeline_templates.referenced_repo_ids(pipeline_steps)
         # 展示序号：取当前最大值 +1，**只增不复用**（删掉的号留空洞）。
         # 与 INSERT 同一连接同一事务，并发创建不会撞号（SQLite 单写者）。
         # 不用 COUNT(*)+1：删过实例后会和已有的号重复。
@@ -2532,6 +2603,15 @@ async def _prepare_instance(instance_id: str, inst: dict):
             repo_row = conn.execute("SELECT * FROM code_repos WHERE id = ?", (code_repo_id,)).fetchone()
         if repo_row:
             await ensure_repo_ready(dict(repo_row))
+    # 流水线后续步骤自带的代码仓（same_as 的步骤沿用第一步代码，无需同步）。
+    for step_repo_id in create_params.get("pipeline_repo_ids") or []:
+        if step_repo_id == code_repo_id:
+            continue
+        with get_connection() as conn:
+            repo_row = conn.execute("SELECT * FROM code_repos WHERE id = ?", (step_repo_id,)).fetchone()
+        if not repo_row:
+            raise RuntimeError(f"流水线步骤的代码仓不存在: {step_repo_id}")
+        await ensure_repo_ready(dict(repo_row))
 
     # --- 统计任务数 ---
     base = OmegaConf.load(config_path)

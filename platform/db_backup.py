@@ -13,7 +13,9 @@
 --------------------
 纳入（不可再生，丢了要重配/重扫）：
   * platform.db       业务主库（users / task_instances / harness_configs /
-                      batch_experiments / code_repos / wiki 索引…）+ 队列状态
+                      batch_experiments / code_repos / wiki 索引…）
+  * queue.db          离线链路的队列 / 水位 / 心跳（shallow_queue 等，分库前在主库里）。
+                      shallow_queue 的 done 行是去重记忆，丢了会整批重跑，故按每日备份。
   * task_data.db      两张千万级表（task_records / task_traj_records）+ 代理用量。
                       理论可从 OBS 重扫重建，但代价极高，故按周级低频备份。
   * 配置与密钥        platform/.env、configs/hive_*.yaml、platform/settings/**、
@@ -70,6 +72,7 @@ HIVE_ROOT = os.path.dirname(HERE)                           # openclaw-hive/
 
 MAIN_DB = os.path.join(HERE, "platform.db")
 TASK_DATA_DB = os.path.join(HERE, "database", "task_data.db")
+QUEUE_DB = os.path.join(HERE, "database", "queue.db")
 
 # 默认落点：与 OUTPUT_CACHE 同级，**不在其内部**。
 # 放内部的风险：OUTPUT_CACHE 根下的子目录名会被 batch_output._resolve_task_dir
@@ -100,6 +103,7 @@ ROWCOUNT_TABLES = ("users", "task_instances", "harness_configs",
                    "batch_experiments", "task_queues")
 # task_data.db 里要记行数的表（与主库完全不同，不能共用上面那份清单）
 TASK_DATA_ROWCOUNT_TABLES = ("task_records", "task_traj_records")
+QUEUE_ROWCOUNT_TABLES = ("shallow_queue", "tracker_state", "shallow_requests")
 
 DIR_RE = r"^\d{8}-\d{6}(\.full)?$"
 
@@ -412,6 +416,8 @@ def cmd_run(args) -> int:
 
         # 预估大小：主库 + 配置 + （full 时）task_data
         need = os.path.getsize(MAIN_DB) + (20 << 20)
+        if os.path.exists(QUEUE_DB):
+            need += os.path.getsize(QUEUE_DB)
         if args.full and os.path.exists(TASK_DATA_DB):
             need += os.path.getsize(TASK_DATA_DB)
         free = _free_bytes(dest)
@@ -443,6 +449,16 @@ def cmd_run(args) -> int:
         manifest["items"]["platform.db"] = r
         log(f"    完成 {human(r['bytes'])}  integrity={r['integrity']}  "
             f"{r['elapsed_sec']}s  task_instances={r['rowcounts'].get('task_instances')}")
+
+        # 1b) 队列库（分库迁移后才有；迁移前这些表仍在 platform.db 里，上面已经备份）
+        if os.path.exists(QUEUE_DB):
+            local_q = os.path.join(local_stage, "queue.db")
+            log("  queue.db ...")
+            r = backup_sqlite(QUEUE_DB, local_q, QUEUE_ROWCOUNT_TABLES)
+            r["sha256"] = sha256_of(local_q)
+            manifest["items"]["queue.db"] = r
+            log(f"    完成 {human(r['bytes'])}  integrity={r['integrity']}  "
+                f"{r['elapsed_sec']}s  shallow_queue={r['rowcounts'].get('shallow_queue')}")
 
         # 2) 配置与密钥
         log("  configs.tar.gz ...")

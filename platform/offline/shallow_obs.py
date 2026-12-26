@@ -261,6 +261,9 @@ def apply_results(results: list[tuple[dict, str, str | None, str]]) -> dict:
                 "WHERE instance_id=? AND config_name=? AND traj_level IS NULL",
                 tr_rows,
             )
+        # 先提交 task_data.db，再写主库的 shallow_queue：不拿着一把写锁去等另一把
+        # （原因见 shallow_local.apply_results 的同名注释）。
+        conn.commit()
         if q_rows:
             conn.executemany(
                 "UPDATE shallow_queue SET obs_state=?, note=?, "

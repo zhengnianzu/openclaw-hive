@@ -125,15 +125,26 @@ def _head_hash(path: str, n: int = 128) -> str:
         return ""
 
 
-def read_new_lines(conn, instance_id: str, path: str,
-                   state_table: str = "tracker_state") -> list[str]:
-    """从上次的 offset 开始读新增行，返回非空行列表；同时把新 offset 落库。
+def peek_new_lines(conn, instance_id: str, path: str,
+                   state_table: str = "tracker_state",
+                   from_start: bool = False) -> tuple[list[str], tuple | None]:
+    """**只读**：从上次的 offset 开始读新增行，返回 (非空行列表, 待落库的新水位)。
 
-    调用方负责 commit（本函数不提交），以便和投递放进同一个事务。
+    新水位是 (inode, offset, head_hash)；与库里一致时返回 None —— 调用方据此
+    跳过 UPSERT。拆成「读」和「存」两步是为了缩短写事务：
+
+    Python sqlite3 在第一条 DML 处隐式 BEGIN、拿住写锁直到 commit。旧版
+    read_new_lines 每次都无条件 UPSERT 水位（哪怕一行没变也刷 updated_at），
+    于是写锁从第一个实例的第一个文件开始，一直持有到整轮几百个实例的 NFS 读
+    全部做完 —— 实测 proxy_tracker 每轮持锁 9.5~12.9s、task_tracker 5.7~6.4s，
+    其它连接等满 busy_timeout(15s) 就报 database is locked。
+    现在调用方先把所有文件读完（不写库），再开一个只含 DB 操作的短事务落库。
 
     重置 offset 的两个条件（任一成立）：
       1. inode 变了 —— 文件被删除后重建（complete.jsonl 不会，但失败重跑时会）
       2. 文件头指纹变了 —— 原地 truncate 重写（failed.jsonl 每轮结束都会重写）
+    from_start=True 时无视库里的水位从头读（「刚点击」那一轮，见 _reset_offsets），
+    且一定返回新水位（调用方会先清掉旧行）。
 
     state_table：水位表名，默认 `tracker_state`。
 
@@ -146,9 +157,9 @@ def read_new_lines(conn, instance_id: str, path: str,
     try:
         st = os.stat(path)
     except OSError:
-        return []
+        return [], None
 
-    row = conn.execute(
+    row = None if from_start else conn.execute(
         f"SELECT inode, offset, head_hash FROM {state_table} "
         "WHERE instance_id=? AND file_path=?",
         (instance_id, path),
@@ -168,18 +179,28 @@ def read_new_lines(conn, instance_id: str, path: str,
                 f.seek(offset)
                 chunk = f.read(st.st_size - offset)
         except OSError:
-            return []
+            return [], None
         text = chunk.decode("utf-8", "replace")
         # 最后一行可能只写了一半（append 进行中），此时要保留在 offset 里下轮再读，
         # 否则会把半个 config 名当成完整名字投递出去。
         cut = text.rfind("\n")
         if cut == -1:
-            return []                      # 连一个完整行都没有
+            return [], None                # 连一个完整行都没有
         complete_part = text[: cut + 1]
         consumed = len(complete_part.encode("utf-8"))
         lines = [ln.strip() for ln in complete_part.splitlines() if ln.strip()]
         offset += consumed
 
+    new_state = (st.st_ino, offset, cur_head)
+    if row and (row["inode"], row["offset"], row["head_hash"]) == new_state:
+        return lines, None                 # 水位没动：不写库，不开写事务
+    return lines, new_state
+
+
+def save_offset(conn, instance_id: str, path: str, state: tuple,
+                state_table: str = "tracker_state") -> None:
+    """把 peek_new_lines 返回的新水位落库。调用方负责 commit。"""
+    inode, offset, head = state
     conn.execute(
         f"INSERT INTO {state_table} "
         "(instance_id, file_path, inode, offset, head_hash, updated_at) "
@@ -187,9 +208,36 @@ def read_new_lines(conn, instance_id: str, path: str,
         "ON CONFLICT(instance_id, file_path) DO UPDATE SET "
         "  inode=excluded.inode, offset=excluded.offset, "
         "  head_hash=excluded.head_hash, updated_at=CURRENT_TIMESTAMP",
-        (instance_id, path, st.st_ino, offset, cur_head),
+        (instance_id, path, inode, offset, head),
     )
+
+
+def read_new_lines(conn, instance_id: str, path: str,
+                   state_table: str = "tracker_state") -> list[str]:
+    """peek_new_lines + save_offset 的组合（水位有变化才写）。调用方负责 commit。
+
+    注意它会在读文件之后立刻写库：循环里连续调用多个文件时，第一次写之后的
+    文件 I/O 都落在写事务里。批量场景请先 peek 全部文件，再统一 save。
+    """
+    lines, state = peek_new_lines(conn, instance_id, path, state_table)
+    if state is not None:
+        save_offset(conn, instance_id, path, state, state_table)
     return lines
+
+
+def _task_idx_map(conn, instance_id: str) -> dict:
+    """config_name → task_idx（来自 task_records）。取不到时返回空 dict。
+
+    大实例有几万行，要在写事务**开始之前**查好（见 _submit_incremental）。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT config_name, task_idx FROM task_records WHERE instance_id=?",
+            (instance_id,),
+        ).fetchall()
+        return {r["config_name"]: r["task_idx"] for r in rows}
+    except Exception:
+        return {}
 
 
 # submit_batch 的 SQL 片段：reset=True 时把两个浅层维打回 queued。
@@ -200,7 +248,7 @@ _OBS_RESET = "'queued'"
 
 def submit_batch(conn, instance_id: str, config_names: list[str],
                  priority: int = 0, artifact_ready: bool = True,
-                 reset: bool = True) -> int:
+                 reset: bool = True, idx_map: dict | None = None) -> int:
     """把 config 投进 shallow_queue，返回新插入的行数。
 
     task_idx 从 task_records 带过来（在线同步时已写入）：shallow-local 要用它拼
@@ -222,15 +270,8 @@ def submit_batch(conn, instance_id: str, config_names: list[str],
     """
     if not config_names:
         return 0
-    idx_map = {}
-    try:
-        rows = conn.execute(
-            "SELECT config_name, task_idx FROM task_records WHERE instance_id=?",
-            (instance_id,),
-        ).fetchall()
-        idx_map = {r["config_name"]: r["task_idx"] for r in rows}
-    except Exception:
-        pass
+    if idx_map is None:
+        idx_map = _task_idx_map(conn, instance_id)
 
     # 产物维的初始值：**恒为 'pending_click'**（不被任何 worker 领取的静默态）。
     #
@@ -447,24 +488,34 @@ def _reset_offsets(conn, instance_id: str) -> None:
     conn.execute("DELETE FROM tracker_state WHERE instance_id=?", (instance_id,))
 
 
-def _submit_incremental(conn, instance_id: str, out_dir: str, priority: int) -> tuple[int, int]:
+def _submit_incremental(conn, instance_id: str, out_dir: str, priority: int,
+                        from_start: bool = False) -> tuple[int, int]:
     """按 offset 增量读该实例的 complete/failed.jsonl，投递新增 config。
 
     返回 (新增行数, 新投递数)。成功/失败仍分开投，但**只影响备注文案** ——
     产物维恒为 'pending_click'（交付物只在用户点开详情时下载），不再按成功/失败
     决定是否入下载队列。
+
+    两段式，写事务里只有 DB 操作：
+      1. 只读：peek 两个文件、查 task_idx 映射（NFS I/O 和大查询都在这一段）
+      2. 写：清零旧水位(from_start) → 投递 → 存新水位
+    调用方负责 commit，且应当**每个实例 commit 一次**，别把写锁带进下一个实例的读。
+    from_start=True：「刚点击」那一轮，从头整扫（见 _reset_offsets）。
     """
     done_names: list[str] = []
     failed_names: list[str] = []
+    states: list[tuple[str, tuple]] = []
     for rec in RECORDS:
         path = find_records(out_dir, rec)
         if not path:
             continue
         try:
-            got = read_new_lines(conn, instance_id, path)
+            got, state = peek_new_lines(conn, instance_id, path, from_start=from_start)
         except Exception as e:
             print(f"  [warn] {instance_id} 读 {rec} 失败: {e}", flush=True)
             continue
+        if state is not None:
+            states.append((path, state))
         (done_names if rec == "complete.jsonl" else failed_names).extend(got)
 
     n_lines = len(done_names) + len(failed_names)
@@ -475,15 +526,22 @@ def _submit_incremental(conn, instance_id: str, out_dir: str, priority: int) -> 
     done_set = set(done_uniq)
     failed_uniq = [n for n in dict.fromkeys(
         os.path.basename(x) for x in failed_names) if n not in done_set]
+    idx_map = _task_idx_map(conn, instance_id) if (done_uniq or failed_uniq) else {}
 
+    # ── 以下开始写库 ──
+    if from_start:
+        _reset_offsets(conn, instance_id)
     n_sub = 0
     if done_uniq:
         n_sub += submit_batch(conn, instance_id, done_uniq,
-                              priority=priority, artifact_ready=True)
+                              priority=priority, artifact_ready=True, idx_map=idx_map)
     if failed_uniq:
         # 点击是无条件的：失败也要把日志/轨迹拉回来，所以 priority>0 时产物也放行
         n_sub += submit_batch(conn, instance_id, failed_uniq,
-                              priority=priority, artifact_ready=(priority > 0))
+                              priority=priority, artifact_ready=(priority > 0),
+                              idx_map=idx_map)
+    for path, state in states:
+        save_offset(conn, instance_id, path, state)
     return n_lines, n_sub
 
 
@@ -519,17 +577,21 @@ def run_once(limit: int, max_pending: int = DEFAULT_MAX_PENDING) -> dict:
 
             # 刚点那一轮：清零偏移，保证从头整扫一次（否则旧 offset 会把已完成的
             # config 当成「已读」跳过），随后标记为 tracking 进入增量模式。
-            if inst.get("req_status") == "queued":
-                _reset_offsets(conn, iid)
-                conn.execute(
-                    "UPDATE shallow_requests SET status='tracking' WHERE instance_id=?",
-                    (iid,))
+            first = inst.get("req_status") == "queued"
 
             # src=0 是点击登记的（pick_clicked 的 UNION 第一段），src=1 是自动跟踪。
             # 点击走 100、自动跟踪走 90，两者同在实时车道但点击能插队。
             n_lines, n_sub = _submit_incremental(
                 conn, iid, out_dir,
-                priority=_lane_priority(inst.get("status"), clicked=clicked))
+                priority=_lane_priority(inst.get("status"), clicked=clicked),
+                from_start=first)
+            if first:
+                conn.execute(
+                    "UPDATE shallow_requests SET status='tracking' WHERE instance_id=?",
+                    (iid,))
+            # 每个实例单独提交：写锁只覆盖这一个实例的投递，
+            # 不带进下一个实例的 NFS 读（旧版整轮一个事务，实测持锁 5.7~6.4s）。
+            conn.commit()
             stats["lines"] += n_lines
             stats["submitted"] += n_sub
             stats["clicked"] += n_sub

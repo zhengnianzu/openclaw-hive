@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import random
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -27,6 +28,7 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
@@ -60,6 +62,23 @@ from utils.harmony_pc_x86_util import (
     adapt_layout_for_harmony
 )
 from utils.throttle import ThrottleController, build_from_config
+from utils.pipeline import (
+    EXTRA_CONFIG_FILE,
+    STEPS_DIR_NAME,
+    PipelineConfigError,
+    PortSpec,
+    StepConfig,
+    build_step_input,
+    code_extract_dir,
+    code_root_of,
+    extra_config_env,
+    normalize_result,
+    parse_pipeline,
+    resolve_output,
+    restore_plan,
+    restore_source_root,
+    step_dir,
+)
 from utils.llm_proxy import (
     PROXY_CONFIG_NAME,
     PROXY_DIR_NAME,
@@ -99,6 +118,26 @@ THROTTLE_FLOOR = 50
 # proxy_enable 默认开启后，必须先确认代码包真的自带该模块，否则改写 URL 到
 # 127.0.0.1:5001 会把任务全跑挂，所以按 tar 路径缓存一次索引扫描结果。
 _PROXY_TAR_CACHE: dict[str, bool] = {}
+
+
+_TAR_TOP_DIR_CACHE: dict[str, str] = {}
+
+
+def _tar_top_dir(tar_path: str) -> str:
+    """tar 里唯一的顶层目录名（流水线后续步骤自带代码仓时的 cwd）。读不出就退回 tar stem。"""
+    cached = _TAR_TOP_DIR_CACHE.get(tar_path)
+    if cached is not None:
+        return cached
+    top = Path(tar_path).stem
+    try:
+        with tarfile.open(tar_path, "r:*") as tf:
+            heads = {n.lstrip("./").split("/", 1)[0] for n in tf.getnames() if n.lstrip("./")}
+        if len(heads) == 1:
+            top = heads.pop()
+    except (OSError, tarfile.TarError):
+        pass
+    _TAR_TOP_DIR_CACHE[tar_path] = top
+    return top
 
 
 def _code_tar_has_llm_proxy(tar_path: str) -> bool:
@@ -372,6 +411,11 @@ class TaskConfig:
     # 不能复用 run_output_complete_record —— 它初始化时已含历史成功记录。
     run_round_success: set = field(default_factory=set)
     run_round_failed: set = field(default_factory=set)
+    # 多步骤流水线（run_config.pipeline，见 utils/pipeline.py）。为空 = 原有单步流程。
+    pipeline_steps: list = field(default_factory=list)
+    # 按步限流：step_id -> asyncio.Semaphore，只给配置了 max_concurrency 的步骤建。
+    step_semaphores: dict = field(default_factory=dict)
+    task_steps_record: str = "steps.jsonl"
 
 
 @dataclass
@@ -512,6 +556,9 @@ class OpenClawDistillationTask:
         self.local_model_config_file: str = self.config.sandbox_config.user_proxy_model_local_file
         self.local_proxy_config_file: str = ""
         self.proxy_ports: list[int] = []
+        # 流水线第一步注入到主脚本命令前的 `export ...; ` 与超时覆盖；单步流程保持空值。
+        self._step_env_prefix: str = ""
+        self._main_script_timeout: int = 0
 
 
     def _init_config(self, yaml_config: DictConfig) -> DictConfig:
@@ -789,15 +836,27 @@ class OpenClawDistillationTask:
         finally:
             os.unlink(tar_local)
 
-    async def _upload_and_extract_code(self, sandbox_type) -> None:
-        """Upload and extract the main code tarball in sandbox."""
-        tar_basename = os.path.basename(self.config.main_code_tar)
-        workspace = self.config.sandbox_config.workspace
+    async def _upload_and_extract_code(
+        self, sandbox_type, tar_path: Optional[str] = None, dest_dir: Optional[str] = None,
+    ) -> None:
+        """Upload and extract a code tarball in sandbox (default: main_code_tar → workspace).
+
+        流水线后续步骤自带代码仓时传 tar_path + dest_dir（仅 Linux）：平台打出的包都叫
+        openclaw-task.tar，放到 workspace 会覆盖第一步的代码目录，所以单独解压到 dest_dir。
+        """
+        tar_path = tar_path or self.config.main_code_tar
+        tar_basename = os.path.basename(tar_path)
+        workspace = dest_dir or self.config.sandbox_config.workspace
+        if dest_dir:
+            rc, _ = await self._sandbox_bash(
+                f"mkdir -p {shlex.quote(dest_dir)}", self.config.simple_bash_timeout, "mkdir code dir")
+            if rc != 0:
+                raise HiveError("C001", detail=f"mkdir {dest_dir}")
         if sandbox_type == "windows":
             remote_path = str(PureWindowsPath(workspace, tar_basename))
         else:
             remote_path = os.path.join(workspace, tar_basename)
-        await self._upload_file("code tarball", self.config.main_code_tar, remote_path)
+        await self._upload_file("code tarball", tar_path, remote_path)
 
         # Extract code in sandbox
         command = f"cd {self.config.sandbox_config.workspace} && tar -xf {tar_basename}"
@@ -1282,16 +1341,19 @@ class OpenClawDistillationTask:
         # enable_pip_install=false 时跳过依赖安装(镜像里已预装, 可省 ~几十秒/任务)。
         pip_step = "pip install -r requirements.txt && " if self.config.enable_pip_install else ""
         command = (
+            # 流水线第一步的进程级环境变量(HIVE_STEP_INPUT 等)；未启用流水线时为空串。
+            f"{self._step_env_prefix}"
             f"cd {self.config.sandbox_config.workspace} && "
             f"mkdir -p {log_path} && cd {code_stem} && "
             f"{pip_step}"
-            f"python {python_file} --config {config_path} --harness {self.config.sandbox_config.harness_type} 2>&1 | "
+            f"python {python_file} --config {config_path} --harness {self.config.sandbox_config.harness_type}"
+            f" 2>&1 | "
             f"tee {log_path}/{self.config.sandbox_config.result_log}"
         )
 
         exec_request = ExtendExecCommand(
             command=["/bin/bash", "-c", command],
-            timeout=self.config.main_python_timeout,
+            timeout=self._main_script_timeout or self.config.main_python_timeout,
             # mode="stream",
         )
         result = await self.execution_client.extend(args=exec_request.to_dict())
@@ -1850,6 +1912,12 @@ class OpenClawDistillationTask:
             )
             proxy_logs = str(PathCls(sandbox_cfg.workspace, code_stem, "logs_proxy"))
             uploads.append((proxy_logs, bucket_path))
+        elif self.config.pipeline_steps and self.config.pipeline_steps[0].is_restore:
+            # restore 不启动网关，但 logs_proxy 是从源轨迹下载回来的，原样带到新目录。
+            uploads.append((str(PathCls(sandbox_cfg.workspace, code_stem, "logs_proxy")), bucket_path))
+        if self.config.pipeline_steps:
+            # 流水线各步的 input.json / result.json / step.log → {config_stem}/_steps/
+            uploads.append((str(PathCls(sandbox_cfg.workspace, STEPS_DIR_NAME)), bucket_path))
         uploads += [(ws, bucket_path) for ws in per_agent_workspaces]
 
         if self.config.sandbox_config.harness_type == "hermes":
@@ -2038,6 +2106,280 @@ class OpenClawDistillationTask:
                         f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
                     )
 
+    # ------------------------------------------------------------------
+    # 多步骤流水线（run_config.pipeline）
+    # ------------------------------------------------------------------
+    # 第一期：所有步骤共用第一步建的沙箱（reuse）。第一步 = 原有 _execute_task 全流程，
+    # 后续步骤只在同一沙箱里解压自己的代码（或沿用前一步代码目录）并跑入口脚本。
+    # 交接文件放在 {workspace}/_steps/{step}/attempt-001/，随轨迹上传到
+    # traj_save_path/{config_stem}/_steps/。
+
+    async def _sandbox_bash(self, script: str, timeout: int, what: str):
+        """跑一段 bash，返回 (exit_code, stdout)。沙箱调用本身失败时返回 (-1, "")。"""
+        result = await self._exec_sandbox(["/bin/bash", "-c", script], timeout)
+        data = (result.data or {}) if result else {}
+        if result is None or result.code != ErrorCode.SUCCESS[0]:
+            _log_sandbox_detail(self.logger, f"{what} failed", result, level=logging.ERROR)
+            return -1, ""
+        return int(data.get("exit_code") if data.get("exit_code") is not None else -1), data.get("stdout") or ""
+
+    async def _write_sandbox_json(self, remote_path: str, payload: dict, what: str) -> None:
+        """把小 JSON 写进沙箱。"""
+        await self._write_sandbox_text(
+            remote_path, json.dumps(payload, ensure_ascii=False, indent=2), what)
+
+    async def _write_sandbox_text(self, remote_path: str, text: str, what: str) -> None:
+        """把小文本文件写进沙箱：base64 走 argv，避免引号/换行转义问题。"""
+        import base64
+        blob = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        parent = str(PurePosixPath(remote_path).parent)
+        rc, _ = await self._sandbox_bash(
+            f"mkdir -p {shlex.quote(parent)} && printf %s {blob} | base64 -d > {shlex.quote(remote_path)}",
+            self.config.simple_bash_timeout, what,
+        )
+        if rc != 0:
+            raise HiveError("C002", detail=f"{what}: {remote_path}")
+
+    async def _read_step_result(self, result_path: str) -> Optional[str]:
+        marker = "__HIVE_NO_STEP_RESULT__"
+        rc, out = await self._sandbox_bash(
+            f"if [ -f {shlex.quote(result_path)} ]; then cat {shlex.quote(result_path)}; else echo {marker}; fi",
+            self.config.simple_bash_timeout, "read step result",
+        )
+        if rc != 0 or out.strip() == marker:
+            return None
+        return out
+
+    async def _write_extra_config(self, step: StepConfig, sdir: str) -> None:
+        """把该步的 input.yaml 版本写成 {sdir}/extra_config.yaml（随 _steps/ 上传 OBS 留档）。"""
+        if (step.extra_config or "").strip():
+            await self._write_sandbox_text(
+                f"{sdir}/{EXTRA_CONFIG_FILE}", step.extra_config, "write extra config")
+
+    def _step_env_exports(self, step: StepConfig, input_path: str, result_path: str, sdir: str) -> str:
+        # HIVE_EXTRA_CONFIG 只在该步选了 input.yaml 版本时才有（指向 {sdir}/extra_config.yaml）
+        env = {"HIVE_STEP_INPUT": input_path, "HIVE_STEP_OUTPUT": result_path,
+               "HIVE_STEP_ID": step.id, **extra_config_env(step, sdir), **step.step_env}
+        return "".join(f"export {k}={shlex.quote(str(v))} && " for k, v in env.items())
+
+    async def _append_step_record(self, record: dict) -> None:
+        path = os.path.join(self.config.task_output_path, self.config.task_steps_record)
+        async with _file_lock:
+            async with aiofiles.open(path, "a", encoding="utf-8") as f:
+                await f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    async def _stop_llm_proxy_for_handoff(self) -> None:
+        """rollout 结束后停掉本地网关，确保 logs_proxy/traj/data 写完再交给 reformat。
+
+        llm_proxy_lite 每条记录在请求结束时追加写入；SIGTERM 让 uvicorn 优雅退出、
+        等在途请求落盘。先生成用量统计（与 _upload_traj_to_obs 里的调用相同，重复执行无副作用）。
+        """
+        if not self._proxy_active():
+            return
+        workspace = self.config.sandbox_config.workspace
+        code_stem = Path(self.config.main_code_tar).stem
+        await self._gen_proxy_summary("linux", str(PurePosixPath(workspace, code_stem)))
+        # 首字母加方括号：正则仍匹配网关进程，但不匹配执行这段命令的 shell 自己的命令行，
+        # 否则 pkill -f 会连同所在 shell 一起杀掉（rc=143），后面的等待循环不会执行。
+        pattern = shlex.quote(f"[{PROXY_DIR_NAME[0]}]{PROXY_DIR_NAME[1:]}/app.py")
+        rc, _ = await self._sandbox_bash(
+            f"pkill -TERM -f {pattern}; for i in $(seq 1 20); do "
+            f"pgrep -f {pattern} >/dev/null || exit 0; sleep 0.5; done; pkill -KILL -f {pattern}; exit 0",
+            max(self.config.simple_bash_timeout, 30), "stop llm proxy",
+        )
+        self.logger.info(f"[pipeline] llm proxy stopped before handoff (rc={rc})")
+
+    async def _execute_restore(self, config_file: str, step: StepConfig, task_root: str) -> None:
+        """restore 步骤：解压代码 → 把 {source}/{config_stem}/ 下的轨迹下载回原沙箱路径。
+
+        _upload_traj_to_obs 的逆过程（映射规则见 utils/pipeline.restore_plan）。路径与原沙箱
+        一致，traj_stats_result.json 里的会话绝对路径直接可用。obsutil 下载不存在的前缀时
+        返回 0 并留下空目录，所以非 0 一律按下载失败（P004）处理，样本缺轨迹靠 stats 判定（P002）。
+        """
+        await self._setup_linux_obsutil()
+        await self._upload_and_extract_code("linux")
+        s3 = self.client_config.s3
+        source_root = restore_source_root(step.params.get("source_traj_path", ""), s3.bucket_name)
+        config_stem = Path(config_file).stem
+        plan = restore_plan(
+            source_root=source_root,
+            config_stem=config_stem,
+            task_root=task_root,
+            upload_paths=list(_FW.get("upload_paths") or []),
+            workspaces=self._derive_per_agent_workspaces(config_file),
+            agent_names=self._derive_agent_names(config_file),
+            harness=self.config.sandbox_config.harness_type,
+        )
+        exe = s3.s3_download_script or "obsutil"
+        timeout = self.config.obs_config.download_timeout
+        for item in plan:
+            dst = shlex.quote(item.local_path)
+            if item.kind == "dir":
+                cmd = f"mkdir -p {dst} && {exe} cp {shlex.quote(item.obs_uri)} {dst} -r -f -flat"
+            else:
+                parent = shlex.quote(str(PurePosixPath(item.local_path).parent))
+                # 单个对象不存在时 obsutil 报错，先 stat 一下，缺了就跳过（与目录缺失时留空目录同义）。
+                cmd = (f"mkdir -p {parent} && if {exe} stat {shlex.quote(item.obs_uri)} >/dev/null 2>&1; "
+                       f"then {exe} cp {shlex.quote(item.obs_uri)} {dst} -f; else echo HIVE_RESTORE_SKIP; fi")
+            started = time.time()
+            rc, out = await self._sandbox_bash(cmd, timeout, f"restore {item.obs_uri}")
+            if rc != 0:
+                raise HiveError("P004", detail=f"{item.obs_uri} -> {item.local_path} (rc={rc})")
+            note = " (missing, skipped)" if "HIVE_RESTORE_SKIP" in out else ""
+            self.logger.info(f"[restore] {item.obs_uri} -> {item.local_path}{note} "
+                             f"in {time.time() - started:.1f}s")
+
+        # 源目录里有上次 reformat / 内嵌导出的产物，清掉再交给 reformat，避免新旧混在一起。
+        logs = PurePosixPath(task_root, "logs")
+        stats = shlex.quote(str(logs / "traj_stats_result.json"))
+        rc, _ = await self._sandbox_bash(
+            f"rm -rf {shlex.quote(str(logs / 'roller'))} {shlex.quote(str(logs / 'panguml'))}; test -f {stats}",
+            self.config.simple_bash_timeout, "check restored stats")
+        if rc != 0:
+            raise HiveError("P002", detail=f"源轨迹缺少 logs/traj_stats_result.json: {source_root}/{config_stem}/")
+
+    async def _execute_pipeline(self, config_file: str, task_idx: int, env_id: str) -> None:
+        steps: list[StepConfig] = self.config.pipeline_steps
+        by_id = {s.id: s for s in steps}
+        workspace = self.config.sandbox_config.workspace
+        config_stem = Path(config_file).stem
+        obs_prefix = ""
+        if self.config.obs_config.traj_save_path:
+            obs_prefix = (f"{self.client_config.s3.bucket_name.rstrip('/')}/"
+                          f"{self.config.obs_config.traj_save_path.strip('/')}/{config_stem}")
+        task_info = {
+            "config_name": os.path.basename(config_file),
+            "task_idx": task_idx,
+            "harness": self.config.sandbox_config.harness_type,
+            "data_config": str(PurePosixPath(self.config.sandbox_config.data_config_path,
+                                             os.path.basename(config_file))),
+            "traj_obs_root": (obs_prefix + "/") if obs_prefix else "",
+        }
+        resolved_outputs: dict[str, dict] = {}
+        results: dict[str, dict] = {}
+        attempt = 1
+
+        async def record(step: StepConfig, decision: str, error_code: str = "",
+                         error: str = "", started: float = 0.0) -> None:
+            try:
+                await self._append_step_record({
+                    "config_name": task_info["config_name"], "task_idx": task_idx,
+                    "step_id": step.id, "step_type": step.type, "attempt": attempt,
+                    "decision": decision, "error_code": error_code, "error": (error or "")[:500],
+                    "env_id": env_id,
+                    "elapsed": round(time.perf_counter() - started, 1) if started else 0.0,
+                    "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                })
+            except Exception as e:
+                self.logger.error(f"[pipeline] write steps record failed: {e}")
+
+        for idx, step in enumerate(steps):
+            started = time.perf_counter()
+            sdir = step_dir(workspace, step.id, attempt)
+            input_path = f"{sdir}/input.json"
+            result_path = f"{sdir}/result.json"
+            code_root = code_root_of(step, by_id, workspace, top_dir_of=_tar_top_dir)
+            task_root = code_root_of(steps[0], by_id, workspace, top_dir_of=_tar_top_dir)
+            step_input = build_step_input(step=step, attempt=attempt, task=task_info,
+                                          resolved_outputs=resolved_outputs,
+                                          upstream_results=results)
+            self.logger.info(f"[pipeline] step={step.id} ({idx + 1}/{len(steps)}) BEGIN code_root={code_root}")
+            sem = self.config.step_semaphores.get(step.id)
+            exit_code = 0
+            try:
+                async with (sem if sem is not None else nullcontext()):
+                    if idx == 0 and step.is_restore:
+                        # 第一步是 restore：不跑 harness，把源轨迹下载回原路径。
+                        await self._execute_restore(config_file, step, task_root)
+                        await self._write_sandbox_json(input_path, step_input, "write step input")
+                    elif idx == 0:
+                        # 第一步：原有完整流程（建环境、解压代码、harness、主脚本）。
+                        # input.json 要在主脚本之前写好，_execute_task 内部不认识流水线。
+                        await self._write_sandbox_json(input_path, step_input, "write step input")
+                        await self._write_extra_config(step, sdir)
+                        self._step_env_prefix = self._step_env_exports(step, input_path, result_path, sdir)
+                        self._main_script_timeout = step.timeout
+                        await self._execute_task(config_file, task_idx)
+                    else:
+                        if idx == 1:
+                            await self._stop_llm_proxy_for_handoff()
+                        if step.code_tar:
+                            await self._upload_and_extract_code(
+                                "linux", step.code_tar, code_extract_dir(step, workspace, is_first=False))
+                        missing = []
+                        for name, spec in step_input["inputs"].items():
+                            flag = "-d" if spec["kind"] == "dir" else "-f"
+                            rc, _ = await self._sandbox_bash(
+                                f"test {flag} {shlex.quote(spec['local_path'])}",
+                                self.config.simple_bash_timeout, "check step input")
+                            if rc != 0:
+                                missing.append(f"{name}={spec['local_path']}")
+                        if missing:
+                            raise HiveError("P002", detail=f"step {step.id}: " + ", ".join(missing))
+                        await self._write_sandbox_json(input_path, step_input, "write step input")
+                        await self._write_extra_config(step, sdir)
+                        # 沙箱 exec 实际由 /bin/sh（dash）执行，不能用 pipefail 等 bash 语法。
+                        # 先把输出写进 step.log 再 cat，退出码取 python 本身的，而不是 tee 的。
+                        step_log = shlex.quote(sdir + "/step.log")
+                        script = (
+                            f"{self._step_env_exports(step, input_path, result_path, sdir)}"
+                            f"cd {shlex.quote(code_root)} && "
+                            f"{{ python {shlex.quote(step.main_python_file)} "
+                            f"> {step_log} 2>&1; rc=$?; "
+                            f"cat {step_log}; exit $rc; }}"
+                        )
+                        exec_result = await self._exec_sandbox(
+                            ["/bin/bash", "-c", script], step.timeout or self.config.main_python_timeout)
+                        data = (exec_result.data or {}) if exec_result else {}
+                        failed_call = exec_result is None or exec_result.code != ErrorCode.SUCCESS[0]
+                        raw_rc = data.get("exit_code")
+                        exit_code = -1 if failed_call or raw_rc is None else int(raw_rc)
+                        _log_sandbox_detail(
+                            self.logger, f"step {step.id} script {'OK' if exit_code == 0 else 'failed'}",
+                            exec_result, level=(logging.INFO if exit_code == 0 else logging.ERROR))
+
+                raw = await self._read_step_result(result_path)
+                result, problem = normalize_result(raw, step=step, attempt=attempt, exit_code=exit_code)
+                if problem:
+                    raise HiveError("P001", detail=f"step {step.id}: {problem}")
+            except Exception as e:
+                code = e.code if isinstance(e, HiveError) else "X999"
+                await record(step, "error", code, f"{type(e).__name__}: {e}", started)
+                for rest in steps[idx + 1:]:
+                    await record(rest, "skipped", "", f"上游步骤 {step.id} 失败")
+                raise
+
+            # 把本步产物解析成绝对路径 + OBS 地址，供下游 input.json 使用并存档到 result.json。
+            # 相对路径一律以第一步的任务根目录为基准：产物写在那里（logs/ 随轨迹上传），
+            # 本步即使用了自己的代码包（解压在 _code/<step_id>/），输出也不在自己的代码目录下。
+            outs = {}
+            for name, spec in result["outputs"].items():
+                declared = step.outputs.get(name)
+                port = PortSpec(kind=spec.get("kind") or (declared.kind if declared else "dir"),
+                                path=spec["path"], format=declared.format if declared else "")
+                outs[name] = resolve_output(port, task_root, obs_prefix)
+            resolved_outputs[step.id] = outs
+            results[step.id] = result
+            archived = dict(result, outputs=outs)
+            try:
+                await self._write_sandbox_json(result_path, archived, "archive step result")
+            except HiveError as e:
+                self.logger.warning(f"[pipeline] archive result.json failed (ignored): {e}")
+
+            decision = result["decision"]
+            self.logger.info(
+                f"[pipeline] step={step.id} END decision={decision} "
+                f"synthesized={result.get('synthesized')} elapsed={time.perf_counter() - started:.1f}s")
+            if decision == "pass" or (decision == "reject" and step.on_reject == "continue"):
+                await record(step, decision, "", result.get("error") or "", started)
+                continue
+            code = "P003" if decision == "reject" else "S008"
+            detail = f"step {step.id}: {result.get('error') or decision}"
+            await record(step, decision, code, detail, started)
+            for rest in steps[idx + 1:]:
+                await record(rest, "skipped", "", f"上游步骤 {step.id} 结论为 {decision}")
+            raise HiveError(code, detail=detail)
+
     async def run(self, config_file: str, task_idx: int = 0) -> TaskOutcome:
         """Run a single distillation task.
 
@@ -2084,7 +2426,11 @@ class OpenClawDistillationTask:
                 f">>>>>> Task {task_idx}: env_id={self.execution_client.get_env_id()} "
                 f"elapsed={time.perf_counter() - start_time:.1f}s <<<<<<"
             )
-            await self._execute_task(config_file, task_idx)
+            if self.config.pipeline_steps:
+                await self._execute_pipeline(
+                    config_file, task_idx, str(self.execution_client.get_env_id()))
+            else:
+                await self._execute_task(config_file, task_idx)
             status = "任务成功"
 
         except HiveError as e:
@@ -2443,6 +2789,8 @@ async def run_tasks(
             ["tar", "-cf", tar_path, "-C", parent_dir, dir_basename],
             timeout=120,
         )
+        if config.pipeline_steps:
+            config.pipeline_steps[0].code_tar = tar_path
         config.main_code_tar = tar_path
         logger.info(f"Auto-pack complete: {tar_path}")
 
@@ -2474,6 +2822,13 @@ async def run_tasks(
         )
     else:
         logger.info("[throttle] disabled; using fixed concurrency")
+
+    # 按步限流：只给配置了 max_concurrency 的步骤建信号量。全部在 hive 进程内计数，
+    # 一个实例只有一个 hive 进程，不存在多进程重复计数。
+    config.step_semaphores = {
+        s.id: asyncio.Semaphore(s.max_concurrency)
+        for s in config.pipeline_steps if s.max_concurrency
+    }
 
     workers = [
         _worker(i, task_queue, config, throttle) for i in range(concurrent_num)
@@ -2579,6 +2934,33 @@ def main() -> None:
         harness_md=list(run_cfg.get("harness_md") or []),
         proxy_enable=bool(run_cfg.get("proxy_enable", False)),
     )
+
+    raw_pipeline = run_cfg.get("pipeline")
+    if raw_pipeline is not None and not isinstance(raw_pipeline, (dict, list)):
+        raw_pipeline = OmegaConf.to_container(raw_pipeline, resolve=True)
+    try:
+        task_config.pipeline_steps = parse_pipeline(
+            raw_pipeline,
+            default_tar=task_config.main_code_tar,
+            default_python_file=task_config.main_python_file,
+            sandbox_type=sandbox_type,
+        )
+    except PipelineConfigError as e:
+        print(f"  Pipeline config invalid: {e}")
+        raise SystemExit(2)
+    if task_config.pipeline_steps:
+        # 第一步走原有 _execute_task，它只认 main_code_tar；两者以流水线配置为准对齐。
+        first = task_config.pipeline_steps[0]
+        task_config.main_code_tar = first.code_tar
+        task_config.main_python_file = first.main_python_file
+        if first.is_restore:
+            # restore 不跑 harness，也就没有模型流量；关掉网关，交接前的停网关也随之跳过。
+            task_config.proxy_enable = False
+            print(f"  Restore from: {first.params.get('source_traj_path')} (LLM proxy forced off)")
+        print("  Pipeline: " + " -> ".join(
+            f"{s.id}({s.sandbox}{', max=' + str(s.max_concurrency) if s.max_concurrency else ''}"
+            f"{', input v' + str(s.extra_config_version) if s.extra_config else ''})"
+            for s in task_config.pipeline_steps))
 
     asyncio.run(run_tasks(
         task_config=task_config,

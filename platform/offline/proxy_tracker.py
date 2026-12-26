@@ -15,7 +15,7 @@
 
 task 完成的那一刻，hive 会往本地 `complete.jsonl` 追加一行（失败的在
 `failed.jsonl`）。这与 `task_tracker` 发现浅层任务用的是同一个信号源，所以直接
-复用它的 `read_new_lines`：该函数已经处理好三种坑
+复用它的 `peek_new_lines`：该函数已经处理好三种坑
   · inode 变了      —— 文件删除重建
   · 文件头指纹变了  —— 原地 truncate 重写（failed.jsonl 每轮结束都会重写）
   · 最后一行写了一半 —— 保留在 offset 里下轮再读，避免投出半截 config 名
@@ -60,7 +60,7 @@ from api.core.database import get_connection, ensure_proxy_tables   # noqa: E402
 from offline.heartbeat import write_heartbeat, write_worker_started  # noqa: E402
 from offline.task_tracker import (                                 # noqa: E402
     ACTIVE_STATUSES, LANE_TRACK, LANE_AUTO, _short_iid,
-    read_new_lines, resolve_output_dir, find_records)
+    peek_new_lines, save_offset, resolve_output_dir, find_records)
 
 WORKER_NAME = "proxy-tracker"
 DEFAULT_INTERVAL = 10
@@ -169,27 +169,35 @@ def run_once(instance_id: str | None = None) -> dict:
                 continue
             priority = _lane_priority(inst.get("status"))
             new_by_traj: list[str] = []
+            states: list[tuple[str, tuple]] = []
             n_lines = 0
+            # 先只读：两个文件都 peek 完（NFS I/O 不在写事务里）。
+            # 旧版在这里调 read_new_lines，它每次都无条件 UPSERT 水位，于是写锁从
+            # 第一个实例一直持有到整轮几百个实例读完 —— 实测每轮持锁 9.5~12.9s。
             for record in RECORD_FILES:
                 path = find_records(out_dir, record)
                 if not path:
                     continue
                 try:
-                    lines = read_new_lines(conn, iid, path, PROXY_STATE_TABLE)
+                    lines, state = peek_new_lines(conn, iid, path, PROXY_STATE_TABLE)
                 except Exception as e:
                     print(f"[{WORKER_NAME}] 读 {record} 失败 {_short_iid(iid)}: "
                           f"{str(e)[:120]}", flush=True)
                     continue
+                if state is not None:
+                    states.append((path, state))
                 n_lines += len(lines)
                 for ln in lines:
                     traj = _traj_of(ln)
                     if traj and traj not in new_by_traj:
                         new_by_traj.append(traj)
-            if not new_by_traj:
-                continue
-            n = submit_batch(conn, iid, new_by_traj, priority)
-            # 与 read_new_lines 的 offset 更新放进同一个事务：中途失败时
-            # offset 不前进，下一轮会重读这些行 —— 靠 UNIQUE 去重，不会重复采集。
+            if not new_by_traj and not states:
+                continue                    # 什么都没变：不开写事务
+            # 再写：投递 + 水位放进同一个短事务。中途失败时 offset 不前进，
+            # 下一轮会重读这些行 —— 靠 UNIQUE 去重，不会重复采集。
+            submit_batch(conn, iid, new_by_traj, priority)
+            for path, state in states:
+                save_offset(conn, iid, path, state, PROXY_STATE_TABLE)
             conn.commit()
             stats["lines"] += n_lines
             stats["submitted"] += len(new_by_traj)
