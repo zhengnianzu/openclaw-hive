@@ -59,7 +59,8 @@ from prepare_config import (
 from utils.harmony_pc_x86_util import (
     HarmonyPcX86ExecutionClient,
     _setup_harmony_obsutil,
-    adapt_layout_for_harmony
+    adapt_layout_for_harmony,
+    collect_guest_env,
 )
 from utils.throttle import ThrottleController, build_from_config
 from utils.pipeline import (
@@ -533,6 +534,21 @@ class OpenClawDistillationTask:
                 f"{self.config.main_code_tar}"
             )
         return False
+
+    def _active_sandbox_env(self):
+        """当前 sandbox 模板的 env 列表，供鸿蒙 guest 显式注入。
+
+        鸿蒙模拟器内的 shell 不继承 Pod 的 sandbox.env（只拿到 env.sh 里的少量
+        变量），所以由 hive 侧读出配置里的 env，交给客户端在每条 guest 命令前
+        export —— 与 Windows 的 _windows_env_assign 同一思路。
+        """
+        sandbox_type = self.config.sandbox_config.sandbox_type
+        try:
+            template = self.global_config.sandbox[sandbox_type].sandbox
+            env = template.get("env") if template is not None else None
+        except (KeyError, AttributeError, TypeError):
+            return []
+        return list(env or [])
 
     def __init__(self, config: TaskConfig):
         self.logger = logger
@@ -2412,7 +2428,9 @@ class OpenClawDistillationTask:
                                 sandbox_result=result)
             self.execution_client = result
             if self.config.sandbox_config.sandbox_type == "harmony_pc_x86":
-                guest = HarmonyPcX86ExecutionClient(result)
+                guest = HarmonyPcX86ExecutionClient(
+                    result, guest_env=collect_guest_env(self._active_sandbox_env())
+                )
                 try:
                     await guest.wait_ready(self.client_config.env_make.wait_timeout)
                 except BaseException:

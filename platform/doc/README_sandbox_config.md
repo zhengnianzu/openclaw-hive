@@ -17,19 +17,20 @@ platform/settings/sandbox/
   └── windows_2.yaml        ← 派生文件
         │  ① 界面保存时按字段改写 ② 也可直接编辑原文（源文件面板）
         ▼
-创建任务时：把派生文件的 global/sandbox/sandbox_namespace/s3
-           **整段替换**进实例 config.yaml
-           （例外：sandbox.<key>.sandbox.env 以 harness 模板定义为准，
-             同名覆盖、独有追加，避免丢掉该 harness 运行所需变量）
+创建任务时：以实例的 harness 配置为模板，把派生文件的
+           global/sandbox/sandbox_namespace/s3 **按 key 叠加**进去
+           （同名覆盖、不存在追加，模板独有的键保留；
+            例外：sandbox.<key>.sandbox.env 按 name 合并，
+            沙箱配置同名覆盖、独有追加，模板独有变量保留）
         │
         ▼
 instances/<id>/config.yaml
    remote_server: ...   ← 来自 harness 模板（保留不动）
    env_make: ...        ← 来自 harness 模板（保留不动）
    run_config: ...      ← 来自 harness 模板 + 平台改写
-   global/sandbox/sandbox_namespace/s3  ← 来自派生文件（整段替换）
-   sandbox.<key>.sandbox.env            ← 沙箱配置 env + harness 模板 env 合并
-                                         （同名以 harness 模板为准，模板独有的追加在末尾）
+   global/sandbox/sandbox_namespace/s3  ← 模板 + 派生文件按 key 叠加（派生文件同名覆盖）
+   sandbox.<key>.sandbox.env            ← 模板 env + 沙箱配置 env 按 name 合并
+                                         （同名以沙箱配置为准，沙箱独有追加在末尾）
 ```
 
 **DB 只存索引**（`sandbox_configs` 表）：`id / name / sandbox_type / sandbox_key / file / is_default / enabled / description`。
@@ -44,7 +45,7 @@ instances/<id>/config.yaml
 | [api/core/database.py](api/core/database.py) | `sandbox_configs` 索引表（只 9 列） |
 | [api/models/sandbox_config.py](api/models/sandbox_config.py) | `Create` / `Update` / `Info` / `FileContent` |
 | [api/routers/sandbox_configs.py](api/routers/sandbox_configs.py) | CRUD + `apply_sandbox_to_config()` + 文件读写 + `ensure_defaults()` |
-| [api/routers/instances.py](api/routers/instances.py) | `create_instance` 调 `apply_sandbox_to_config()` 整段替换（env 例外，以 harness 模板为准合并） |
+| [api/routers/instances.py](api/routers/instances.py) | `create_instance` 调 `apply_sandbox_to_config()` 按 key 叠加（同名覆盖、不存在追加；env 按 name 合并） |
 | [../hive.py](../hive.py) | 解除 `build_make_config("x86_cpu")` 硬编码，改读 `sandbox_active_key` |
 | [frontend/src/views/SandboxConfigs.vue](frontend/src/views/SandboxConfigs.vue) | 列表页 + 五面板编辑弹窗 + 源文件面板 |
 | [frontend/src/views/CreateInstance.vue](frontend/src/views/CreateInstance.vue) | 「沙箱配置」下拉 |
@@ -82,7 +83,7 @@ instances/<id>/config.yaml
 
 ## 顺带修掉的既有 bug
 
-[instances.py](../platform/api/routers/instances.py) 原先的 `base.sandbox.x86_cpu.sandbox.image = ...` 在任何模板上都会抛 `ConfigAttributeError` —— 模板 `settings/config.yaml` 没有顶层 `sandbox:` 段，所以「镜像名称」下拉一直是坏的。现改为先整段替换派生文件的沙箱段、再按 `sandbox_active_key` 定位写镜像，缺失时跳过。
+[instances.py](../platform/api/routers/instances.py) 原先的 `base.sandbox.x86_cpu.sandbox.image = ...` 在任何模板上都会抛 `ConfigAttributeError` —— 模板 `settings/config.yaml` 没有顶层 `sandbox:` 段，所以「镜像名称」下拉一直是坏的。现改为先叠加派生文件的沙箱段、再按 `sandbox_active_key` 定位写镜像，缺失时跳过。
 
 ---
 
@@ -317,7 +318,7 @@ Windows 类型额外显示一个「高级（Windows）」折叠面板，直接�
 - **默认值为「默认（不替换，用模板原样）」**：不自动预选 `is_default` 的沙箱配置。
   这样新建任务的行为与引入沙箱配置功能之前完全一致——模板里的 `global`/`sandbox`/
   `sandbox_namespace`/`s3` 各段原样保留，只统一顶层键顺序。
-  只有在用户主动选择某条配置时，才走 `apply_sandbox_to_config` 整段覆盖。
+  只有在用户主动选择某条配置时，才走 `apply_sandbox_to_config` 叠加。
 - 配置行上的「默认」标记只表示「该类型的默认配置」（用于删除保护、列表排序、
   以及设默认时的互斥切换），**不**意味着新建任务会自动选中它。
 - 选 Windows 沙箱时，若当前 Harness 类型/镜像与之冲突，给一条提示（不强制阻断）。

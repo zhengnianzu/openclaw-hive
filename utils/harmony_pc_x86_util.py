@@ -12,6 +12,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shlex
 import tempfile
 import time
@@ -31,6 +32,31 @@ GUEST_OBSUTIL = GUEST_ROOT + "/home/ma-user/obsutil/obsutil"
 _HDC = "/opt/harmony-pc/command-line-tools/sdk/default/openharmony/toolchains/hdc"
 _HDC_TARGET = "127.0.0.1:16384"
 _READY_FILE = "/tmp/taichu-pc.ready"
+
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def collect_guest_env(env_items) -> dict[str, str]:
+    """把 sandbox.env 列表转成要在 guest shell 里 export 的 {NAME: value}。
+
+    参考 ``win_util._windows_env_assign``：Windows 的 guest 进程不继承 Pod 的
+    环境变量，所以每条命令前显式 ``$env:NAME=...``；鸿蒙 guest 同样不继承
+    （命令走 HDC shell，只拿到 env.sh 里的少量变量），因此这里也统一显式导出。
+    非法变量名/缺值直接跳过，值统一转成字符串。
+    """
+    out: dict[str, str] = {}
+    for item in env_items or []:
+        if isinstance(item, dict):
+            name = item.get("name")
+            value = item.get("value")
+        else:
+            name = getattr(item, "name", None)
+            value = getattr(item, "value", None)
+        name = str(name or "").strip()
+        if not _ENV_NAME.match(name) or value is None:
+            continue
+        out[name] = str(value)
+    return out
 
 # Run the requested shell in its own process group.  In particular, a command
 # containing "exit" must not terminate the helper before its real exit code,
@@ -117,10 +143,14 @@ def adapt_layout_for_harmony(layout: dict, home: str = GUEST_HOME) -> dict:
 class HarmonyPcX86ExecutionClient(ExecutionClient):
     """Translate Hive's file/exec requests into outer-Linux plus HDC operations."""
 
-    def __init__(self, delegate: ExecutionClient, root: str = GUEST_ROOT):
+    def __init__(self, delegate: ExecutionClient, root: str = GUEST_ROOT,
+                 guest_env: dict[str, str] | None = None):
         self.root = _inside_root(root)
         # env.sh 已把业务 HOME 设为 home/ma-user，不能把 HOME 改到工具包根目录。
         self.home = str(PurePosixPath(self.root, "home", "ma-user"))
+        # Pod 的 sandbox.env 不会自动进入鸿蒙 guest（HDC shell 只拿 env.sh 的变量），
+        # 由 hive 侧传入，每条命令前显式 export（和 Windows 的 $env: 赋值同思路）。
+        self.guest_env = dict(guest_env or {})
         super().__init__(
             env_id=delegate.get_env_id(),
             config=delegate.config,
@@ -152,9 +182,15 @@ class HarmonyPcX86ExecutionClient(ExecutionClient):
         timeout = 120 if timeout is None else max(1, int(timeout))
         # env.sh supplies TAICHU_HOME/TAICHU_CLI/OPENCLAW_TASK.  HOME is then
         # redirected to Hive's own guest directory, never the outer Linux home.
+        # sandbox.env 的变量在这里显式 export（在 env.sh 之后，配置优先于镜像默认）。
+        env_lines = [
+            f"export {name}={shlex.quote(value)}"
+            for name, value in self.guest_env.items()
+        ]
         lines = [
             "set -e",
             f". {GUEST_ROOT}/env.sh",
+            *env_lines,
             f"export HOME={shlex.quote(self.home)}",
             f"export OPENCLAW_LOCAL_COMMAND={shlex.quote(self.root + '/run-openclaw.sh')}",
             "export PYTHONIOENCODING=utf-8",

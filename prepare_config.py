@@ -73,6 +73,18 @@ _FRAMEWORK_LAYOUTS: dict = {
         "workspace_base": "/home/ma-user/.claude/workspace",
         "skill_subdir": ".claude/skills",
     },
+    "workbuddy": {
+        "harness_dir":            "/home/ma-user/.codebuddy",
+        "harness_local_config":   "uploads/codebuddy_models.json",
+        "harness_sandbox_config": "/home/ma-user/.codebuddy/models.json",
+        "upload_paths": [
+            "/home/ma-user/.codebuddy/projects",
+            "/home/ma-user/.codebuddy/sessions",
+            "/home/ma-user/.codebuddy/traces",
+        ],
+        "workspace_base": "/home/ma-user/.codebuddy/workspace",
+        "skill_subdir": ".codebuddy/skills",
+    },
     "openjiuwen": {
         "harness_dir":            "/home/ma-user/.openjiuwen",
         "harness_local_config":   "uploads/openjiuwen.json",
@@ -89,8 +101,10 @@ _FRAMEWORK_LAYOUTS: dict = {
         "harness_local_config":   "uploads/opencode.json",
         "harness_sandbox_config": "/home/ma-user/.config/opencode/opencode.json",
         "upload_paths": [
-            "/home/ma-user/.local/share/opencode/opencode.db",
-            "/home/ma-user/.local/share/opencode/log"
+            # opencode CLI 以 HOME=<workspace 父级(.config/opencode)> 启动，
+            # 它的数据目录因此在 .config/opencode/.local 下，不是用户 HOME 的 ~/.local。
+            "/home/ma-user/.config/opencode/.local/share/opencode/opencode.db",
+            "/home/ma-user/.config/opencode/.local/share/opencode/log"
         ],
         "workspace_base": "/home/ma-user/.config/opencode/workspace",
         "skill_subdir": ".opencode/skills",
@@ -332,6 +346,30 @@ def _prepare_openjiuwen(ctx: "_PrepareContext") -> None:
     _write_json(ctx.model_path, ctx.model_cfg)
 
 
+def _ensure_opencode_modalities(providers: dict) -> int:
+    """给 provider.*.models.* 下的每个模型条目补上（或覆盖）modalities。
+
+    平台建实例时只按 model_id 合并 ``name``，hive 也只为缺失的模型补
+    ``{"name": ...}``，因此模板/存量配置里的模型条目可能没有 modalities。
+    这里统一处理一遍：新模型、已存在模型、平台注入的 main 模型都覆盖成
+    ``input=[text,image], output=[text]``，返回处理条目数。
+    """
+    count = 0
+    for provider in providers.values():
+        if not isinstance(provider, dict):
+            continue
+        models = provider.get("models")
+        if not isinstance(models, dict):
+            continue
+        for model_id, entry in list(models.items()):
+            if not isinstance(entry, dict):
+                entry = {"name": str(model_id)}
+                models[model_id] = entry
+            entry["modalities"] = {"input": ["text", "image"], "output": ["text"]}
+            count += 1
+    return count
+
+
 def _prepare_opencode(ctx: "_PrepareContext") -> None:
     """opencode.json：注入 provider，并把 data_config 的 system_prompt 写进 agent.prompt。"""
     data = json.loads(Path(ctx.local_path).read_text(encoding="utf-8"))
@@ -374,6 +412,13 @@ def _prepare_opencode(ctx: "_PrepareContext") -> None:
                 "prompt": agent_sp.get(agent_name) or "",
             }
             logging.info(f"Added new agent {agent_name} with model {model_ref}")
+
+    multimodal = _ensure_opencode_modalities(providers)
+    if multimodal:
+        logging.info(
+            "opencode.json: 已为 %d 个模型条目声明 modalities "
+            "(input=[text,image], output=[text])", multimodal,
+        )
 
     _write_json(ctx.local_path, data)
     logging.info(f"Updated opencode.json with provider/agent from {ctx.model_path}")
