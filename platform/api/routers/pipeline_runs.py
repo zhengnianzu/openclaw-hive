@@ -27,6 +27,7 @@ from ..models.instance import InstanceCreate
 from ..models.pipeline_template import PipelineRunCreate
 from ..services import pipeline_runs as pr
 from ..services import pipeline_templates as pt
+from ..services.secrets import mask_create_params
 from . import harness_meta
 
 router = APIRouter(prefix="/api/pipeline-runs", tags=["pipeline-runs"])
@@ -248,9 +249,28 @@ def _run_info(run: dict, with_params: bool = False) -> dict:
     return info
 
 
-def _config_template_of(template_id):
-    with get_connection() as conn:
-        return pt.resolve_config_template(conn, template_id)
+@router.get("/preview")
+def preview_template(template_id: int, user: dict = Depends(get_current_user)):
+    """启动页用：模板各步合并配置模板后的值（节点弹窗的预填值），以及每步引用的模板名。"""
+    try:
+        with get_connection() as conn:
+            tpl, steps = pt.load_template_steps(conn, template_id)
+            resolved = pt.resolve_step_templates(conn, steps)
+            ids = {(s.get("overrides") or {}).get(pt.CONFIG_TEMPLATE_FIELD) for s in steps} - {None}
+            names = {r["id"]: r["name"] for r in conn.execute(
+                f"SELECT id, name FROM config_templates WHERE id IN ({','.join('?' * len(ids)) or 'NULL'})",
+                tuple(ids)).fetchall()} if ids else {}
+    except pt.PipelineTemplateError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    for s in resolved:
+        tid = (s.get("overrides") or {}).get(pt.CONFIG_TEMPLATE_FIELD)
+        s["config_template_name"] = names.get(tid, "") if tid else ""
+        if pt.TEMPLATE_REQUEST in s:
+            # invite_code 打码；节点弹窗原样提交回来时 plan_stages 按模板换回原文
+            s[pt.TEMPLATE_REQUEST] = mask_create_params(s[pt.TEMPLATE_REQUEST])
+    return {"template": {"id": tpl["id"], "name": tpl["name"]},
+            "stages": [[s["id"] for s in st] for st in pt.split_stages(resolved)],
+            "steps": resolved}
 
 
 @router.post("")
@@ -258,9 +278,8 @@ async def create_run(req: PipelineRunCreate, user: dict = Depends(require_operat
     try:
         with get_connection() as conn:
             tpl, steps = pt.load_template_steps(conn, req.template_id)
-        stages = pr.plan_stages(steps, req.base, req.nodes,
-                                config_template_of=_config_template_of,
-                                traj_prefix_of=harness_meta.traj_prefix)
+            steps = pt.resolve_step_templates(conn, steps)
+        stages = pr.plan_stages(steps, req.base, req.nodes, traj_prefix_of=harness_meta.traj_prefix)
         for st in stages:
             InstanceCreate(**st["request"])      # 提前校验，免得后面阶段建实例时才报错
     except (pt.PipelineTemplateError, pr.PipelineRunError) as e:

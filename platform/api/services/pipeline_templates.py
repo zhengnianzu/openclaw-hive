@@ -53,18 +53,19 @@ PARAM_GROUPS: dict[str, tuple[str, ...]] = {
         "agents", "user_proxy_model_name", "user_proxy_base_url",
     ),
     # input_version：该步代码仓的 input.yaml 版本（代码管理里维护）；缺省 = 代码仓的默认版本。
-    GROUP_C: ("code_repo_id", "input_version", "main_python_file", "timeout", "step_env"),
+    # rules：规则勾选（如 reformat 的 formats），按步骤类型的 params_schema 校验，覆盖 input.yaml 里的同名键。
+    GROUP_C: ("code_repo_id", "input_version", "main_python_file", "timeout", "step_env", "rules"),
 }
 # 明文凭据：模板里一律拒绝（agents[].api_key 单独检查）。
 SECRET_FIELDS = ("model_api_key", "serper_api_key", "vl_api_key", "user_proxy_api_key")
 
 _FIELD_GROUP = {f: g for g, fields in PARAM_GROUPS.items() for f in fields}
 
-# 智能体节点可引用一个「配置模板」（config_templates，harness / 模型 / 镜像 / 代码仓的组合），
-# 建实例时展开成下面这些 InstanceCreate 字段。优先级：节点字段 > 配置模板 > 新建任务页。
+# 步骤可引用一个「配置模板」（config_templates，见 services/config_template_params.py）：
+# 智能体节点引用智能体模板（展开成 InstanceCreate 字段 + input_version），
+# reuse 步骤引用同类型的算子模板（展开成本步的 C 组覆盖项 + on_reject）。
+# 优先级：节点字段 > 配置模板 > 新建任务页。
 CONFIG_TEMPLATE_FIELD = "config_template_id"
-CONFIG_TEMPLATE_COLUMNS = ("harness_type", "model_base_url", "model_id", "model_api_type",
-                           "invite_code", "image_name", "code_repo_id")
 
 # ---------------------------------------------------------------------------
 # 步骤类型
@@ -183,8 +184,8 @@ def _check_overrides(overrides: Mapping, step_type: Mapping, sandbox: str, label
     consumes = set(step_type["consumes"])
     for key, value in overrides.items():
         if key == CONFIG_TEMPLATE_FIELD:
-            if not step_type["harness_start"] or sandbox != "new":
-                raise PipelineTemplateError(f"{label}: 只有智能体节点可以引用配置模板")
+            if not step_type["harness_start"] and sandbox == "new":
+                raise PipelineTemplateError(f"{label}: {step_type['type']} 不能引用配置模板")
             if value in (None, "", 0):
                 continue
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -212,6 +213,17 @@ def _check_overrides(overrides: Mapping, step_type: Mapping, sandbox: str, label
             if not isinstance(value, Mapping) or not all(_ENV_RE.match(str(k)) for k in value):
                 raise PipelineTemplateError(f"{label}.step_env 必须是 {{变量名: 值}}")
             value = {str(k): "" if v is None else str(v) for k, v in value.items()}
+        if key == "rules":
+            if value in (None, {}):
+                continue
+            if not isinstance(value, Mapping):
+                raise PipelineTemplateError(f"{label}.rules 必须是对象")
+            props = (step_type.get("params_schema") or {}).get("properties") or {}
+            unknown = sorted(set(value) - set(props))
+            if unknown:
+                raise PipelineTemplateError(f"{label}.rules 不认识 {unknown}（可选 {sorted(props)}）")
+            _check_params(dict(value), step_type["params_schema"], f"{label}.rules")
+            value = dict(value)
         if key == "timeout":
             if not isinstance(value, int) or value < 0:
                 raise PipelineTemplateError(f"{label}.timeout 必须是非负整数（秒）")
@@ -344,8 +356,9 @@ def validate_steps(raw_steps: Any) -> list[dict]:
         if max_conc < 0 or (is_head and max_conc):
             raise PipelineTemplateError(
                 f"{label}.max_concurrency 不合法（阶段第一步的并发就是实例并发 concurrent_num）")
-        on_reject = str(raw.get("on_reject") or "stop")
-        if on_reject not in ("stop", "continue"):
+        # 空 = 跟随算子模板（模板也没填时按 stop）
+        on_reject = str(raw.get("on_reject") or "")
+        if on_reject not in ("", "stop", "continue"):
             raise PipelineTemplateError(f"{label}.on_reject 只能是 stop 或 continue")
 
         item = {
@@ -378,30 +391,57 @@ def is_multi_stage(steps: list[dict]) -> bool:
 
 
 def resolve_config_template(conn, template_id: Optional[int]) -> dict:
-    """配置模板 → InstanceCreate 字段（只取非空值；agents 去掉 key，key 在启动页按节点填）。"""
-    if not template_id:
-        return {}
-    row = conn.execute("SELECT * FROM config_templates WHERE id = ?", (int(template_id),)).fetchone()
-    if not row:
-        raise PipelineTemplateError(f"配置模板不存在: {template_id}")
-    row = dict(row)
-    out = {k: row[k] for k in CONFIG_TEMPLATE_COLUMNS if row.get(k) not in (None, "")}
+    """智能体模板 → InstanceCreate 字段（不含 Key）。"""
+    from .config_template_params import KIND_AGENT, ConfigTemplateError, resolve
+
     try:
-        agents = json.loads(row.get("agents_json") or "[]")
-    except ValueError:
-        agents = []
-    if isinstance(agents, list) and agents:
-        out["agents"] = [
-            {k: v for k, v in a.items() if k not in ("api_key", "api_keys")}
-            for a in agents if isinstance(a, Mapping)
-        ]
+        return resolve(conn, template_id, expect=KIND_AGENT)[0]
+    except ConfigTemplateError as e:
+        raise PipelineTemplateError(str(e))
+
+
+TEMPLATE_REQUEST = "template_request"   # resolve_step_templates 写进智能体节点的模板请求字段
+
+
+def resolve_step_templates(conn, steps: list[dict]) -> list[dict]:
+    """把每步引用的配置模板合并进 overrides（模板 < 节点），返回副本。
+
+    智能体节点：模板的 InstanceCreate 字段放在 step[TEMPLATE_REQUEST]（由调用方并进请求），
+      input_version 并进 overrides；reuse 步骤：算子模板的 C 组字段并进 overrides，
+      节点没填 on_reject 时用模板的。合并后的 overrides 重新过一遍 _check_overrides。
+    """
+    from .config_template_params import KIND_AGENT, KIND_OPERATOR, ConfigTemplateError, resolve
+
+    out = copy.deepcopy(steps)
+    for s in out:
+        ov = s.get("overrides") or {}
+        tid = ov.get(CONFIG_TEMPLATE_FIELD)
+        if not tid:
+            continue
+        st = STEP_TYPES[s["type"]]
+        try:
+            if st["harness_start"]:
+                req, step_ov = resolve(conn, tid, expect=KIND_AGENT)
+                s[TEMPLATE_REQUEST] = req
+            else:
+                _, step_ov = resolve(conn, tid, expect=KIND_OPERATOR, step_type=s["type"])
+                on_reject = step_ov.pop("on_reject", None)
+                if on_reject and not s.get("on_reject"):
+                    s["on_reject"] = on_reject
+        except ConfigTemplateError as e:
+            raise PipelineTemplateError(f"步骤 {s['id']}: {e}")
+        merged = {**step_ov, **{k: v for k, v in ov.items() if k != CONFIG_TEMPLATE_FIELD}}
+        if "rules" in step_ov and "rules" in ov:
+            merged["rules"] = {**step_ov["rules"], **ov["rules"]}
+        s["overrides"] = {**_check_overrides(merged, st, s["sandbox"], f"步骤 {s['id']}"),
+                          CONFIG_TEMPLATE_FIELD: tid}
     return out
 
 
 def rollout_request_overrides(steps: list[dict]) -> dict:
     """第一步（rollout）的 S/H/C 覆盖，用来改写本次建实例的 InstanceCreate。"""
     ov = dict(steps[0].get("overrides") or {})
-    for key in ("timeout", "step_env", "main_python_file", "input_version", CONFIG_TEMPLATE_FIELD):
+    for key in ("timeout", "step_env", "main_python_file", "input_version", "rules", CONFIG_TEMPLATE_FIELD):
         ov.pop(key, None)  # 这几项不在 InstanceCreate 上，展开时写进 pipeline.steps[0]
     return ov
 
@@ -515,6 +555,7 @@ def expand_pipeline(
         params = parse_input_yaml(
             extra["content"] if extra else "",
             f"步骤 {s['id']} 的 input.yaml（代码仓 {repo_id} v{extra['version'] if extra else '-'}）")
+        params.update(ov.get("rules") or {})     # 规则勾选优先于 input.yaml
         if s["type"] == RESTORE_TYPE and str(source_traj_path or "").strip():
             params["source_traj_path"] = str(source_traj_path).strip()
         _check_params(params, st["params_schema"], f"步骤 {s['id']}")

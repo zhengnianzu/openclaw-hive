@@ -52,6 +52,16 @@ updated_at: '2026-12-25T23:00:00'
   - 解析成 `input.json` 的 `step.params`（平台按步骤类型校验已知键，例如 reformat 的 `formats`）；
   - 原文写到 `_steps/{step_id}/attempt-001/extra_config.yaml`，文件路径放在环境变量 `HIVE_EXTRA_CONFIG` 里，脚本自行解析。
 
+### 规则：在算子模板里勾选
+
+步骤类型 `params_schema` 里的勾选类参数（枚举数组、开关）叫 **规则**，例如 reformat 的导出格式 `formats`。规则可以在三个地方设置，后面的覆盖前面的：
+
+1. 「配置模板」里的算子模板（类型选「算子模板」，在「规则」页签勾选）；
+2. 流水线编辑页 reformat 节点上的「规则」勾选；
+3. 启动流水线任务时点 reformat 节点，在弹窗里修改（只对本次任务生效）。
+
+设置了的规则覆盖 input.yaml 里的同名参数，脚本照常从 `input.json` 的 `step.params` 读取，不需要改动。都没设置时按 input.yaml，再没有就用脚本的缺省值。
+
 模板里有 reformat 时，平台自动给 rollout 加上 `step_env: {HIVE_SKIP_INLINE_EXPORT: "1"}`。代码仓的 `run_stats` 看到这个变量就跳过内嵌的 Roller / PanguML 导出，改由 reformat 步骤来做，避免重复导出。
 
 ## 二、步骤脚本的接口

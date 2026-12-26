@@ -63,7 +63,7 @@ def settings_overview(user: dict = Depends(get_current_user)):
          "desc": "池总量在 settings/sandbox/resource_pools.yaml（文件编辑，页面只读）",
          "route": "/analytics", "count": len(pools), "role": "operator"},
         {"key": "config_templates", "group": "个人配置", "title": "配置模板",
-         "desc": "仅自己可见的创建任务默认参数",
+         "desc": "共享的智能体 / 算子配置（计数为我创建的）",
          "route": "/config-templates", "count": config_templates, "role": "user"},
         {"key": "wiki", "group": "文档与通知", "title": "文档中心",
          "desc": "更新说明 / 使用手册；管理员可发布为全局通知",

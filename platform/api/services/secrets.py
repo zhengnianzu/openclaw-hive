@@ -22,6 +22,9 @@ CREATE_PARAM_KEY_FIELDS = (
     "serper_api_key", "vl_api_key",
 )
 AGENT_KEY_FIELD = "api_key"
+# invite_code 能拿去申请 key，按凭据处理：读接口打码，建实例 / 申请 key 时用原文。
+# 顶层和 agents[] 里各有一个。
+INVITE_CODE_FIELD = "invite_code"
 
 
 def mask_secret(value) -> str:
@@ -54,15 +57,15 @@ def mask_create_params(params: dict) -> dict:
     if not isinstance(params, dict):
         return params
     masked = dict(params)
-    for field in CREATE_PARAM_KEY_FIELDS:
+    for field in (*CREATE_PARAM_KEY_FIELDS, INVITE_CODE_FIELD):
         if masked.get(field):
             masked[field] = mask_secret(masked[field])
     agents = masked.get("agents")
     if isinstance(agents, list):
         new_agents = []
         for a in agents:
-            if isinstance(a, dict) and a.get(AGENT_KEY_FIELD):
-                a = {**a, AGENT_KEY_FIELD: mask_secret(a[AGENT_KEY_FIELD])}
+            if isinstance(a, dict):
+                a = {**a, **{f: mask_secret(a[f]) for f in (AGENT_KEY_FIELD, INVITE_CODE_FIELD) if a.get(f)}}
             new_agents.append(a)
         masked["agents"] = new_agents
     # 自定义环境变量里名字带 KEY/TOKEN/SECRET/PASSWORD 的，值同样按 key 打码
@@ -79,6 +82,55 @@ def mask_create_params(params: dict) -> dict:
     return masked
 
 
+def is_masked(value) -> bool:
+    """是不是 mask_secret 产出的掩码形态（**** 或 abcd***wxyz）。"""
+    s = str(value or "").strip()
+    return s == MASK_PLACEHOLDER or (len(s) == 11 and s[4:7] == "***")
+
+
+def restore_invite_codes(new: dict, old: dict) -> dict:
+    """编辑回写：读接口给的是打码的 invite_code，原样提交回来时换回原文。
+
+    new 里的值等于 mask_secret(old 里对应的值) 就用原值；agents 先按 name 对应，
+    没有同名的再按下标。返回 new 的副本，不改入参。仍是掩码形态的值留给调用方报错。
+    """
+    if not isinstance(new, dict):
+        return new
+    old = old if isinstance(old, dict) else {}
+    out = dict(new)
+
+    def pick(nv, ov):
+        if nv and ov and is_masked(nv) and mask_secret(ov) == str(nv).strip():
+            return ov
+        return nv
+
+    if INVITE_CODE_FIELD in out:
+        out[INVITE_CODE_FIELD] = pick(out[INVITE_CODE_FIELD], old.get(INVITE_CODE_FIELD))
+    agents = out.get("agents")
+    if isinstance(agents, list):
+        old_agents = [a for a in (old.get("agents") or []) if isinstance(a, dict)]
+        by_name = {a.get("name"): a for a in old_agents if a.get("name")}
+        new_agents = []
+        for i, a in enumerate(agents):
+            if isinstance(a, dict) and a.get(INVITE_CODE_FIELD):
+                src = by_name.get(a.get("name")) or (old_agents[i] if i < len(old_agents) else {})
+                a = {**a, INVITE_CODE_FIELD: pick(a[INVITE_CODE_FIELD], src.get(INVITE_CODE_FIELD))}
+            new_agents.append(a)
+        out["agents"] = new_agents
+    return out
+
+
+def masked_invite_fields(params: dict) -> list[str]:
+    """params 里还是掩码形态的 invite_code 位置（用于报错）。"""
+    if not isinstance(params, dict):
+        return []
+    bad = [INVITE_CODE_FIELD] if is_masked(params.get(INVITE_CODE_FIELD)) else []
+    for i, a in enumerate(params.get("agents") or []):
+        if isinstance(a, dict) and is_masked(a.get(INVITE_CODE_FIELD)):
+            bad.append(f"agents[{i}].{INVITE_CODE_FIELD}")
+    return bad
+
+
 def collect_secret_values(params: dict) -> list[str]:
     """抽出该实例全部非空 key 原文，按长度降序去重返回。
 
@@ -91,10 +143,11 @@ def collect_secret_values(params: dict) -> list[str]:
     """
     if not isinstance(params, dict):
         return []
-    values = [params.get(f) for f in CREATE_PARAM_KEY_FIELDS]
+    values = [params.get(f) for f in (*CREATE_PARAM_KEY_FIELDS, INVITE_CODE_FIELD)]
     for a in (params.get("agents") or []):
         if isinstance(a, dict):
             values.append(a.get(AGENT_KEY_FIELD))
+            values.append(a.get(INVITE_CODE_FIELD))
     # 环境变量配置的自定义环境变量：名字带 KEY/TOKEN/SECRET/PASSWORD 的，
     # 值会原样进 config.yaml 的 env，配置文件 tab 要一并替换脱敏。
     for ev in (params.get("extra_envs") or []):

@@ -1375,8 +1375,9 @@ async def create_instance_impl(req: InstanceCreate, created_by: str,
                 if pipeline_templates.is_multi_stage(pipeline_steps):
                     raise pipeline_templates.PipelineTemplateError(
                         f"流水线模板 {pipeline_template['name']} 有多个智能体节点，请在「新建任务 → 流水线任务」里启动")
-                ct = pipeline_templates.resolve_config_template(
-                    conn, (pipeline_steps[0].get("overrides") or {}).get(pipeline_templates.CONFIG_TEMPLATE_FIELD))
+                # 配置模板（智能体模板 / 算子模板）并进各步覆盖项；第一步的模板请求字段单独取出
+                pipeline_steps = pipeline_templates.resolve_step_templates(conn, pipeline_steps)
+                ct = pipeline_steps[0].pop(pipeline_templates.TEMPLATE_REQUEST, {})
         except pipeline_templates.PipelineTemplateError as e:
             raise HTTPException(status_code=400, detail=str(e))
         # 节点字段 > 配置模板 > 新建任务页

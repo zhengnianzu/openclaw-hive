@@ -24,6 +24,7 @@ from api.core.config import settings  # noqa: E402
 from api.core.security import create_access_token  # noqa: E402
 from api.services import pipeline_runs as pr  # noqa: E402
 from api.services import pipeline_templates as pt  # noqa: E402
+from api.services.secrets import mask_create_params  # noqa: E402
 
 ROLLOUT = {"id": "node1", "type": "rollout"}
 REFORMAT = {"id": "reformat", "type": "reformat"}
@@ -39,13 +40,18 @@ def _read(path):
 
 class PlanStagesTest(unittest.TestCase):
     def _plan(self, steps, base=None, nodes=None, cts=None):
+        # 模拟 resolve_step_templates：智能体节点的模板请求字段挂在 template_request 上
         cts = cts or {}
+        steps = pt.validate_steps(steps)
+        for s in steps:
+            tid = (s.get("overrides") or {}).get("config_template_id")
+            if tid and s["type"] == "rollout":
+                s[pt.TEMPLATE_REQUEST] = dict(cts.get(tid) or {})
         return pr.plan_stages(
-            pt.validate_steps(steps),
+            steps,
             base or {"name": "run", "task_name": "t1", "harness_type": "openclaw",
                      "model_id": "form", "start_index": 5, "total_num": 3},
             nodes or {},
-            config_template_of=lambda i: dict(cts.get(i) or {}),
             traj_prefix_of=lambda h: f"{h}_trajs")
 
     def test_merge_priority_and_defaults(self):
@@ -68,6 +74,31 @@ class PlanStagesTest(unittest.TestCase):
         self.assertEqual(stages[1]["imports"], ["node1"])
         self.assertEqual(stages[1]["step_ids"], ["node2", "reformat2"])
 
+    def test_step_nodes_and_dataset(self):
+        steps = [dict(ROLLOUT, overrides={"config_template_id": 1}), REFORMAT,
+                 dict(NODE2, overrides={"config_template_id": 2}), REFORMAT2]
+        cts = {1: {"user_config_dir": "ds/first", "skill_dir": "s1"},
+               2: {"user_config_dir": "ds/other", "skill_dir": "s2"}}
+        base = {"name": "run", "task_name": "t1", "harness_type": "openclaw"}
+        stages = self._plan(steps, base=base, cts=cts, nodes={
+            "reformat2": {"timeout": 60, "rules": {"formats": ["roller"]}, "on_reject": "continue"},
+            "node2": {"input_version": 4}})
+        # 数据集是任务级的：取第一个节点模板，第二阶段模板里的忽略；其它 OBS 目录按节点
+        self.assertEqual([s["request"]["user_config_dir"] for s in stages], ["ds/first", "ds/first"])
+        self.assertEqual([s["request"]["skill_dir"] for s in stages], ["s1", "s2"])
+        r2 = stages[1]["steps"][1]
+        self.assertEqual(r2["overrides"]["timeout"], 60)
+        self.assertEqual(r2["overrides"]["rules"], {"formats": ["roller"]})
+        self.assertEqual(r2["on_reject"], "continue")
+        self.assertEqual(stages[1]["steps"][0]["overrides"]["input_version"], 4)
+        self.assertNotIn("input_version", stages[1]["request"])
+        self.assertNotIn(pt.TEMPLATE_REQUEST, stages[1]["steps"][0])
+        # 启动页填了数据集就用启动页的
+        stages = self._plan(steps, base=dict(base, user_config_dir="ds/launch"), cts=cts)
+        self.assertEqual(stages[1]["request"]["user_config_dir"], "ds/launch")
+        with self.assertRaises(pr.PipelineRunError):
+            self._plan(steps, base=base, cts=cts, nodes={"reformat": {"rules": {"formats": ["xml"]}}})
+
     def test_single_stage_keeps_name(self):
         stages = self._plan([ROLLOUT, REFORMAT])
         self.assertEqual(len(stages), 1)
@@ -88,6 +119,28 @@ class PlanStagesTest(unittest.TestCase):
                   "stages": [{"head": "node1", "request": {"model_api_key": "sk-abcdefgh12345678"}}]}
         text = json.dumps(pr.masked_params(params))
         self.assertNotIn("sk-abcdefgh12345678", text)
+
+    def test_invite_code_masked_round_trip(self):
+        # 启动页拿到的模板值里 invite_code 是打码的；节点弹窗改了 agents 后整组提交回来，要换回原文
+        steps = [dict(ROLLOUT, overrides={"config_template_id": 1}), REFORMAT]
+        code, agent_code = "invite-top-123456", "invite-agent-abcdef"
+        cts = {1: {"invite_code": code,
+                   "agents": [{"name": "user_simulator", "model": "m", "invite_code": agent_code}]}}
+        masked = mask_create_params(cts[1])
+        self.assertNotIn(agent_code, json.dumps(masked))
+        nodes = {"node1": {"agents": [dict(masked["agents"][0], api_key="sk-agent-key")],
+                           "model_api_key": "sk-1"}}
+        req = self._plan(steps, cts=cts, nodes=nodes)[0]["request"]
+        self.assertEqual(req["invite_code"], code)
+        self.assertEqual(req["agents"][0]["invite_code"], agent_code)
+        self.assertEqual(req["agents"][0]["api_key"], "sk-agent-key")
+        # 对不上原值的掩码拒绝，免得把 ****  当 invite code 去申请 key
+        with self.assertRaises(pr.PipelineRunError):
+            self._plan(steps, cts=cts, nodes={"node1": {"invite_code": "abcd***wxyz"}})
+        # 读接口打码
+        text = json.dumps(pr.masked_params({"stages": [{"head": "node1", "request": req}]}))
+        self.assertNotIn(code, text)
+        self.assertNotIn(agent_code, text)
 
     def test_first_unfinished_stage(self):
         done = {"instance_id": "a", "status": "completed", "passed": 2, "total": 2}

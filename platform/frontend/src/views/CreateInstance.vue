@@ -9,8 +9,8 @@
     </div>
 
     <CreatePipelineRun v-if="launchMode === 'pipeline'" ref="runPanel" v-model:template-id="runTemplateId"
-      :nodes="runNodes" :templates="pipelineTemplateOptions" :repos="codeRepoList" :form="form"
-      @new-key="id => openKeyDialog('node', id)" />
+      :nodes="runNodes" :templates="pipelineTemplateOptions" :form="form"
+      @new-key="e => openKeyDialog('cb', e)" @dataset="onRunDataset" />
 
     <div class="glass-card" style="max-width:800px">
     <el-form :model="form" label-width="160px">
@@ -22,6 +22,7 @@
         <el-input v-model="form.task_name" placeholder="用于Pod命名和OBS路径，例如：zx26070812300001" />
       </el-form-item>
 
+      <template v-if="launchMode !== 'pipeline'">
       <el-form-item label="Harness 类型">
         <el-select v-model="form.harness_type" @change="onHarnessChange" style="width:200px">
           <el-option v-for="t in harnessStore.types" :key="t" :label="harnessStore.label(t)" :value="t" />
@@ -50,12 +51,55 @@
           该方案还没有已发布版本，请到「配置工作台」创建并发布版本
         </div>
       </el-form-item>
+      </template>
 
       <el-form-item label="并发数">
         <el-input-number v-model="form.concurrent_num" :min="1" />
       </el-form-item>
 
-      <el-tabs v-model="activeTab" style="margin-top:8px">
+      <!-- 流水线任务：只填任务级参数；节点配置来自配置模板，在上方节点图里逐个查看 / 修改 -->
+      <template v-if="launchMode === 'pipeline'">
+        <el-form-item label="用户Config目录" required>
+          <div style="display:flex;gap:8px;width:100%">
+            <el-input v-model="form.user_config_dir" placeholder="数据集目录，所有阶段共用；缺省带出第一个节点配置模板里的值" style="flex:1">
+              <template #append>
+                <el-button @click="openObsBrowser('user_config_dir')"><el-icon><FolderOpened /></el-icon></el-button>
+              </template>
+            </el-input>
+            <el-button type="primary" plain @click="openRegDialog">从数据集加载</el-button>
+          </div>
+        </el-form-item>
+        <el-form-item label="起始索引">
+          <el-input-number v-model="form.start_index" :min="0" />
+        </el-form-item>
+        <el-form-item label="任务总数">
+          <el-input-number v-model="form.total_num" :min="0" />
+          <span style="margin-left:8px;color:#999;font-size:12px">0 表示不限制；只作用于第 1 阶段，后续阶段跑上一阶段通过的样本</span>
+        </el-form-item>
+        <el-form-item v-if="pipelineNeedsSource" label="源轨迹保存路径" required>
+          <el-input v-model="form.source_traj_path" placeholder="例如 cc_trajs/traj_xxx（源实例的轨迹保存路径）" clearable>
+            <template #append>
+              <el-button @click="openObsBrowser('source_traj_path')"><el-icon><FolderOpened /></el-icon></el-button>
+            </template>
+          </el-input>
+          <div style="font-size:12px;color:#999;margin-top:4px">流水线第一步为「导入已有轨迹」：每个样本从 {源轨迹保存路径}/{config 文件名}/ 读取轨迹</div>
+        </el-form-item>
+        <el-form-item label="任务队列">
+          <div style="display:flex;gap:8px;width:100%">
+            <el-select v-model="form.queue_id" placeholder="选择队列（不选则直接启动，不参与排队）" style="flex:1" clearable>
+              <el-option v-for="queue in queueList" :key="queue.id" :label="queue.id" :value="queue.id">
+                <span>{{ queue.id }}</span>
+                <span style="float:right;color:#999;font-size:12px">
+                  运行 {{ queue.active_tasks }}/{{ queue.max_concurrent }} · 排队 {{ queue.queued_tasks }}
+                </span>
+              </el-option>
+            </el-select>
+            <el-button type="primary" @click="queuePickerVisible = true">新建队列</el-button>
+          </div>
+        </el-form-item>
+      </template>
+
+      <el-tabs v-else v-model="activeTab" style="margin-top:8px">
         <el-tab-pane label="OBS配置" name="obs">
           <div class="reg-load-bar">
             <span class="reg-load-hint">可手工填写 OBS 目录，或从已有数据集一次性带入</span>
@@ -101,8 +145,7 @@
           </el-form-item>
 
           <el-form-item label="轨迹保存路径">
-            <el-input v-if="launchMode === 'pipeline'" model-value="" disabled placeholder="流水线任务按节点填写（点上方节点图里的节点）" />
-            <el-input v-else v-model="form.traj_save_path" placeholder="自动生成：{harness}_trajs/traj_{task_name}" />
+            <el-input v-model="form.traj_save_path" placeholder="自动生成：{harness}_trajs/traj_{task_name}" />
           </el-form-item>
 
           <el-form-item label="源轨迹保存路径" :required="pipelineNeedsSource">
@@ -341,7 +384,6 @@
               </el-option>
             </el-select>
             <div style="font-size:12px;color:#999;margin-top:4px">
-              <template v-if="launchMode === 'pipeline'">流水线任务：节点没有指定代码仓（模板 / 配置模板 / 节点侧栏都没选）时用这里的。</template>
               不选则使用默认uploads中的tar文件；选择后自动下载并打包，config.yaml 的 main_code_tar 将指向打包后的tar文件
             </div>
           </el-form-item>
@@ -520,16 +562,16 @@ async function generateApiKey() {
     }
     const baseUrl = keyTarget.type === 'agent' && keyTarget.agentIdx >= 0
       ? form.value.agents[keyTarget.agentIdx]?.base_url
-      : keyTarget.type === 'node'
-        ? (runPanel.value?.nodeBaseUrl(keyTarget.agentIdx) || form.value.model_base_url)
+      : keyTarget.type === 'cb'
+        ? keyTarget.agentIdx?.baseUrl
         : form.value.model_base_url
     if (baseUrl) {
       params.base_url = baseUrl
     }
     const res = await api.post('/generate-api-key', null, { params })
-    if (keyTarget.type === 'node') {
-      // 流水线任务的节点 key：agentIdx 这里是节点 id
-      if (runNodes.value[keyTarget.agentIdx]) runNodes.value[keyTarget.agentIdx].model_api_key = res.api_key
+    if (keyTarget.type === 'cb') {
+      // 流水线任务节点弹窗里的 Key：agentIdx 这里是 {baseUrl, done}，由弹窗自己填进对应输入框
+      keyTarget.agentIdx?.done?.(res.api_key)
     } else if (keyTarget.type === 'agent' && keyTarget.agentIdx >= 0) {
       form.value.agents[keyTarget.agentIdx].api_key = res.api_key
       form.value.agents[keyTarget.agentIdx].invite_code = keyForm.value.invite_code
@@ -930,7 +972,7 @@ const runPanel = ref(null)
 const runTemplate = computed(() =>
   (pipelineTemplateList.value || []).find(t => t.id === runTemplateId.value) || null)
 const pipelineNeedsSource = computed(() =>
-  launchMode.value === 'pipeline' && runTemplate.value?.steps?.[0]?.type === 'restore')
+  launchMode.value === 'pipeline' && (runPanel.value?.firstStepType || runTemplate.value?.steps?.[0]?.type) === 'restore')
 
 async function loadPipelineTemplates() {
   try {
@@ -1031,6 +1073,12 @@ async function handleCreate() {
   if (launchMode.value === 'pipeline') {
     const err = runPanel.value?.validate() || (runTemplateId.value ? '' : '请选择流水线模板')
     if (err) { ElMessage.warning(err); return }
+    if (pipelineNeedsSource.value && !stripBucket((form.value.source_traj_path || '').trim())) {
+      ElMessage.warning('流水线第一步为导入已有轨迹，请填写源轨迹保存路径')
+      return
+    }
+    await createPipelineRun()
+    return
   }
   // restore 流水线的源目录：缺失或与轨迹保存路径相同都会被后端拒绝，这里提前提示
   const srcTraj = stripBucket((form.value.source_traj_path || '').trim())
@@ -1096,19 +1144,29 @@ async function handleCreate() {
     delete payload.pipeline_repo_ids
     delete payload.pipeline_run_id
     delete payload.pipeline_stage
-    if (launchMode.value === 'pipeline') {
-      delete payload.traj_save_path
-      const run = await api.post('/pipeline-runs', {
-        template_id: runTemplateId.value, base: payload, nodes: runPanel.value.payload(),
-      })
-      ElMessage.success('流水线任务已创建，第 1 阶段开始执行')
-      router.push(`/pipeline-runs/${run.id}`)
-      return
-    }
     await api.post('/instances', payload)
     ElMessage.success('创建成功')
     router.push('/dashboard')
   } finally { creating.value = false }
+}
+
+// 流水线任务：公共参数只带任务级字段，节点配置全部来自配置模板 + 节点弹窗里的修改
+const RUN_BASE_FIELDS = ['name', 'task_name', 'concurrent_num', 'user_config_dir', 'start_index', 'total_num', 'queue_id']
+async function createPipelineRun() {
+  const base = Object.fromEntries(RUN_BASE_FIELDS.map(k => [k, form.value[k]]))
+  if (pipelineNeedsSource.value) base.source_traj_path = stripBucket((form.value.source_traj_path || '').trim())
+  creating.value = true
+  try {
+    const run = await api.post('/pipeline-runs', {
+      template_id: runTemplateId.value, base, nodes: runPanel.value.payload(),
+    })
+    ElMessage.success('流水线任务已创建，第 1 阶段开始执行')
+    router.push(`/pipeline-runs/${run.id}`)
+  } finally { creating.value = false }
+}
+// 选了流水线模板：数据集缺省带出第一个节点配置模板里的值（已填的不覆盖）
+function onRunDataset(ds) {
+  if (!form.value.user_config_dir) form.value.user_config_dir = stripBucket(ds)
 }
 
 // 自定义环境变量行：默认一条空行占位也行，但直接从零行开始更干净

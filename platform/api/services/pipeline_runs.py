@@ -15,23 +15,30 @@ params_json 结构：
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from typing import Any, Mapping, Optional
 
 from . import pipeline_templates as pt
-from .secrets import mask_create_params
+from .secrets import mask_create_params, masked_invite_fields, restore_invite_codes
 
 RUN_ACTIVE = ("pending", "running")
 # completed：每个阶段的样本全部通过；finished：跑完了但有阶段存在失败样本（可续跑）
 RUN_TERMINAL = ("completed", "finished", "failed", "stopped")
 RUN_RESUMABLE = ("finished", "failed", "stopped")
 
-# 启动页按节点能填的字段：结果路径 + key + S/H/C（模型、镜像、harness 方案、代码仓…）
-NODE_FIELDS = (
-    {"traj_save_path"} | set(pt.SECRET_FIELDS)
+# 启动页按节点能改的字段。
+# 智能体节点：结果路径 + Key + OBS 目录 + S/H/C（四个页签里除任务级参数外的全部）；
+#   input_version 是本节点代码仓的 input 版本，写进步骤覆盖项。数据集（user_config_dir）是任务级参数。
+HEAD_NODE_FIELDS = (
+    {"traj_save_path", "skill_dir", "default_skills", "agent_dir", "user_profile_dir"} | set(pt.SECRET_FIELDS)
     | {f for g in (pt.GROUP_S, pt.GROUP_H, pt.GROUP_C) for f in pt.PARAM_GROUPS[g]}
-) - {"main_python_file", "timeout", "step_env", "input_version"}
+) - {"main_python_file", "timeout", "step_env", "rules"}
+HEAD_STEP_FIELDS = ("input_version",)
+# reuse 步骤（reformat 等）：C 组 + reject 策略
+STEP_NODE_FIELDS = set(pt.PARAM_GROUPS[pt.GROUP_C]) | {"on_reject"}
+NODE_FIELDS = HEAD_NODE_FIELDS   # 兼容旧名
 
 # 公共参数里不该出现的东西：流水线自己管
 _BASE_DROP = ("pipeline_template_id", "copy_complete_from", "traj_save_path")
@@ -41,44 +48,87 @@ class PipelineRunError(ValueError):
     """启动参数不合法。路由层转成 400。"""
 
 
+def _apply_step_node(step: dict, node_in: Mapping[str, Any]) -> dict:
+    """启动页对 reuse 步骤的修改写进该步的副本（模板本身不变）。"""
+    bad = set(node_in) - STEP_NODE_FIELDS
+    if bad:
+        raise PipelineRunError(f"步骤 {step['id']}: 不能修改 {sorted(bad)}")
+    step = dict(step)
+    vals = {k: v for k, v in node_in.items() if v not in (None, "")}
+    on_reject = vals.pop("on_reject", None)
+    if on_reject:
+        if on_reject not in ("stop", "continue"):
+            raise PipelineRunError(f"步骤 {step['id']}: on_reject 只能是 stop 或 continue")
+        step["on_reject"] = on_reject
+    if vals:
+        st = pt.STEP_TYPES[step["type"]]
+        merged = {**(step.get("overrides") or {}), **vals}
+        try:
+            step["overrides"] = pt._check_overrides(merged, st, step["sandbox"], f"步骤 {step['id']}")
+        except pt.PipelineTemplateError as e:
+            raise PipelineRunError(str(e))
+    return step
+
+
 def plan_stages(
     steps: list[dict],
     base: Mapping[str, Any],
     nodes: Mapping[str, Mapping[str, Any]],
     *,
-    config_template_of,
     traj_prefix_of,
 ) -> list[dict]:
     """模板 steps + 启动页参数 → 每阶段的 {head, step_ids, steps, imports, request}。
 
-    request 的合并顺序（后者覆盖前者）：启动页公共参数 → 配置模板 → 节点字段（模板）→ 启动页按节点填的值。
-    启动页的节点侧栏是用「配置模板 + 节点字段」预填的，用户在侧栏里改了就以侧栏为准。
-    config_template_of(id) -> dict：配置模板展开成的 InstanceCreate 字段。
+    steps 须先经 pipeline_templates.resolve_step_templates 合并配置模板（智能体节点带 template_request）。
+    request 的合并顺序（后者覆盖前者）：启动页公共参数 → 智能体模板 → 节点字段（模板）→ 启动页按节点改的值。
+    nodes 的键可以是任意步骤 id：智能体节点改请求字段，reuse 步骤改本步覆盖项。
+    数据集（user_config_dir）是任务级的：启动页没填时取第一个节点模板里的值，所有阶段相同。
     traj_prefix_of(harness_type) -> str：结果路径缺省前缀（cc_trajs 等）。
     """
-    stages = pt.split_stages(steps)
-    heads = [s[0]["id"] for s in stages]
-    unknown = set(nodes) - set(heads)
+    stages = pt.split_stages(copy.deepcopy(steps))
+    step_ids = {s["id"] for st in stages for s in st}
+    unknown = set(nodes) - step_ids
     if unknown:
-        raise PipelineRunError(f"节点不存在或不是智能体节点: {sorted(unknown)}")
+        raise PipelineRunError(f"节点不存在: {sorted(unknown)}")
     base = {k: v for k, v in dict(base).items() if k not in _BASE_DROP}
     task_name = str(base.get("task_name") or "").strip()
     run_name = str(base.get("name") or "").strip()
     if not task_name or not run_name:
         raise PipelineRunError("请填写任务名称")
+    first_tpl = stages[0][0].get(pt.TEMPLATE_REQUEST) or {}
+    dataset = str(base.get("user_config_dir") or first_tpl.get("user_config_dir") or "").strip()
 
     out = []
     seen_paths: dict[str, str] = {}
     for k, stage_steps in enumerate(stages):
         head = stage_steps[0]
-        node_in = dict(nodes.get(head["id"]) or {})
-        bad = set(node_in) - NODE_FIELDS
+        tpl_req = head.pop(pt.TEMPLATE_REQUEST, None) or {}
+        # 启动页拿到的模板值里 invite_code 是打码的，原样提交回来时换回模板里的原文
+        node_in = restore_invite_codes(dict(nodes.get(head["id"]) or {}), tpl_req)
+        masked = masked_invite_fields(node_in)
+        if masked:
+            raise PipelineRunError(f"节点 {head['id']}: {'、'.join(masked)} 是打码后的值，请重新填写 Invite Code")
+        bad = set(node_in) - HEAD_NODE_FIELDS
         if bad:
             raise PipelineRunError(f"节点 {head['id']}: 不能按节点填写 {sorted(bad)}")
+        step_vals = {f: node_in.pop(f) for f in HEAD_STEP_FIELDS if f in node_in}
+        if any(v not in (None, "") for v in step_vals.values()):
+            ov = dict(head.get("overrides") or {})
+            ov.update({f: v for f, v in step_vals.items() if v not in (None, "")})
+            try:
+                head["overrides"] = pt._check_overrides(ov, pt.STEP_TYPES[head["type"]], head["sandbox"],
+                                                        f"节点 {head['id']}")
+            except pt.PipelineTemplateError as e:
+                raise PipelineRunError(str(e))
+            stage_steps[0] = head
+        for i in range(1, len(stage_steps)):
+            if stage_steps[i]["id"] in nodes:
+                stage_steps[i] = _apply_step_node(stage_steps[i], nodes[stage_steps[i]["id"]] or {})
         req = dict(base)
-        req.update(config_template_of((head.get("overrides") or {}).get(pt.CONFIG_TEMPLATE_FIELD)))
+        req.update({f: v for f, v in tpl_req.items() if f != "user_config_dir"})
         req.update(pt.rollout_request_overrides(stage_steps))
         req.update({f: v for f, v in node_in.items() if v not in (None, "")})
+        req["user_config_dir"] = dataset
         req["name"] = run_name if len(stages) == 1 else f"{run_name}-{k + 1}-{head['id']}"
         req["pipeline_template_id"] = None
         req["copy_complete_from"] = None

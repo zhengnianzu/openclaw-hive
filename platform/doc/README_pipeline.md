@@ -275,11 +275,27 @@ hive 和步骤脚本之间只通过两个文件交接，都放在沙箱内的 `{
 ### 模板（services/pipeline_templates.py）
 
 - rollout（编辑页叫「智能体节点」）不再限定第一步，第一步之后出现即开新阶段；restore 仍只能是第一步。最多 4 个阶段。
-- 智能体节点的 overrides 可带 `config_template_id`（配置模板：harness_type、model_base_url、model_id、model_api_type、invite_code、agents（去掉 key）、image_name、code_repo_id）。合并顺序：启动页 < 配置模板 < 节点覆盖项 < 启动页按节点填的值。配置模板是个人资源，按 id 读，不校验 owner。
+- 每一步的 overrides 都可以带 `config_template_id`：智能体节点引用智能体模板，reuse 步骤引用同类型的算子模板（见下文「配置模板」）。合并顺序：启动页任务级参数 < 配置模板 < 节点覆盖项 < 启动页按节点改的值。
 - 非第一阶段的智能体节点有 `imports: [上游节点id]`，缺省为上一阶段；`[]` 表示不导入。只能引用前面阶段的智能体节点。
 - reuse 步骤的缺省输入和 `same_as` 连本阶段的第一个节点；显式引用其它阶段的步骤会被拒绝（不同阶段是不同沙箱）。
 - `split_stages(steps)` 按 `sandbox: new` 切段，每段单独 `expand_pipeline`。`expand_pipeline` 新增 `imports=[{name, obs_root}]`（写到第一步）和 `resume_steps`；传入多阶段 steps 时报错。
 - 单实例入口（`POST /api/instances` 带 `pipeline_template_id`）遇到多阶段模板返回 400，单阶段模板行为不变（也会展开第一步的 `config_template_id`）。
+
+### 配置模板（api/services/config_template_params.py、routers/config_templates.py）
+
+新建任务页的四个页签（OBS配置、Harness配置、用户模拟配置、高级配置）都可以存进配置模板，流水线节点直接选模板。
+
+- **共享、不存 Key**：所有人可见、可选，创建者和管理员可以修改 / 删除（其他人 403）。`is_default` 仍按创建者算，`?default=true` 只取自己的默认模板。保存时剥掉 `model_api_key`、`serper_api_key`、`vl_api_key`、`user_proxy_api_key`、`agents[].api_key`，名字带 KEY / TOKEN / SECRET / PASSWORD 的 extra_envs 只留名字、清空值。Key 在启动流水线任务时按节点填写。
+- **invite_code 打码显示、按原文使用**：invite_code 能拿去申请 key，配置模板的读接口、启动页 preview、实例详情的 create-params、流水线任务详情都按 `mask_secret` 打码（顶层和 agents[] 里的都算）。建实例时后端按模板 id 读原文。编辑或复制时，原样提交回来的掩码按原模板换回原文（复制带 `copy_from`），启动页节点弹窗提交的掩码由 `plan_stages` 按模板换回。对不上原值的掩码返回 400。
+- **两类**（`config_templates.kind`），内容存 `params_json`：
+  - 智能体模板 `agent`：InstanceCreate 字段的子集。顶部 harness_type / harness_config_id / harness_config_version_id；OBS 的 skill_dir、default_skills、agent_dir、user_config_dir、user_profile_dir；Harness 的模型、代理、VL 等；agents；高级的 max_ttl_second、sandbox_config_id、image_name、code_repo_id、input_version、extra_envs。都可以不填。任务级参数（名称、任务标识、样本范围、并发、队列、结果路径、源轨迹路径）不进模板。`input_version` 展开成步骤覆盖项。
+  - 算子模板 `operator`：`step_type`（目前只有 reformat）、code_repo_id、input_version、main_python_file、timeout、step_env、on_reject，以及 `rules`。
+- **规则** `rules`：步骤类型 `params_schema` 里的 enum 数组 / boolean 属性就是规则，前端据此生成勾选框（reformat 是 `formats` ⊂ {roller, panguml}）。按 schema 校验，展开时覆盖 input.yaml 解析出的同名参数。加新规则只需在 `STEP_TYPES[*].params_schema` 里登记。
+- **展开**：`resolve_step_templates(conn, steps)` 把模板合并进每步（模板 < 节点）。智能体节点的请求字段放在 `step["template_request"]`，reuse 步骤的字段合并进 overrides；节点 on_reject 为空时取模板值，都没有时为 stop。类型不匹配（智能体节点引用算子模板、reformat 引用别的 step_type）返回 400。单实例入口和 `POST /api/pipeline-runs` 都先调它，`expand_pipeline` 保持纯函数。
+- **数据集是任务级的**：启动页没填 user_config_dir 时取第一个节点模板里的值，后续阶段模板里的值忽略（下游样本要和上游同名）。
+- **启动时按节点修改**：`nodes` 的键可以是任意步骤 id。智能体节点可改智能体模板的全部字段（数据集除外）以及结果路径和 Key；reuse 步骤可改 code_repo_id、input_version、main_python_file、timeout、step_env、rules、on_reject，写进该阶段 steps 的副本。空值等于沿用模板值。
+- `GET /api/pipeline-runs/preview?template_id=`：启动页用，返回各阶段的步骤 id 和合并模板后的步骤（带 `template_request`、`config_template_name`），作为节点弹窗的预填值。
+- **迁移**：init_db 时如果 `config_templates` 没有 `params_json` 列，先 `CREATE TABLE config_templates_bak_20261226 AS SELECT * FROM config_templates` 备份，再加 `kind`、`params_json` 两列，用旧列生成 params_json 并去掉 agents 里的 key。旧列保留，保存时同步写入。老客户端只传旧字段也能用。
 
 ### hive（hive.py、utils/pipeline.py）
 
@@ -300,15 +316,18 @@ hive 和步骤脚本之间只通过两个文件交接，都放在沙箱内的 `{
 
 ### 前端
 
-- 流水线编辑页：「添加模块」里有「智能体节点（新建沙箱，开始新阶段）」，基础配置里选配置模板、导入上游结果、代码仓和 input 版本；流程图按阶段标「阶段 1 / 阶段 2」。
-- 新建任务页顶部切换「普通任务 | 流水线任务」。流水线任务（`components/CreatePipelineRun.vue`）选模板后显示节点图，点节点在侧栏填结果路径、Key、模型 / Base URL / 镜像 / 代码仓（留空取生效值，输入框灰字就是生效值）；结果路径重复时节点标红。下面的表单是各节点的缺省值。「高级 → 代码仓」恢复为单个代码仓。
+- `components/ParamTabs.vue`：四个页签的参数表单，`mode=agent` 显示顶部 harness 方案和四个页签，`mode=operator` 显示「高级配置」和「规则」。配置模板弹窗和启动页节点弹窗共用。
+- 配置模板页（`views/ConfigTemplates.vue`）：类型、创建者两列，「全部 / 我创建的」「智能体 / 算子」筛选；别人的模板只读，可「复制为我的模板」。
+- 流水线编辑页：「添加模块」里有「智能体节点（新建沙箱，开始新阶段）」。智能体节点选智能体模板并显示摘要，另有导入上游结果；reformat 选算子模板，规则勾选缺省取模板值，改了就作为节点覆盖项。代码仓、input 版本、入口文件收进「节点覆盖（可选）」折叠区。reject 策略缺省「跟随算子模板」。流程图按阶段标「阶段 1 / 阶段 2」。
+- 新建任务页顶部切换「普通任务 | 流水线任务」。流水线任务模式下只填任务级参数（名称、任务标识、并发、数据集、样本范围、队列，第一步是 restore 时加源轨迹路径），四个页签不显示。`components/CreatePipelineRun.vue` 用 preview 接口画出每个阶段的全部步骤，点任一节点弹出 ParamTabs，预填模板值；保存只记下与模板不同的字段（节点标「已修改」），可「恢复模板值」。智能体节点必须填 Key、结果路径不能重复，否则节点标红、不能提交。
 - 「流水线任务」菜单：列表 `PipelineRuns.vue`、详情 `PipelineRunDetail.vue`（阶段图、样本漏斗、各阶段参数、续跑 / 停止 / 复制）。任务列表里阶段实例显示「流水线 #id · 阶段 k」标签，模板列表有「启动」按钮。
 
 ### 测试
 
 - `test/test_pipeline.py`（hive）：imports 解析与下载、`compute_resume_points`、续跑走还原分支、include.jsonl。
 - `platform/test/test_pipeline_templates.py`：拆阶段、本阶段缺省连线、imports 缺省与校验、配置模板字段、`_upload` 不计入汇总。
-- `platform/test/test_pipeline_runs.py`：合并优先级、结果路径缺省与去重、推进（两个调用方拿同一份旧快照只建一个阶段实例）、include.jsonl 与 imports 写进 config.yaml、阶段失败后续跑跳过已通过阶段、没有通过样本时 run 失败、停止、脱敏。
+- `platform/test/test_config_templates.py`：共享可见、非创建者不能改、智能体模板拒绝任务级字段、算子模板校验、老客户端兼容、迁移生成 params_json 且有备份表、Key 不落库。
+- `platform/test/test_pipeline_runs.py`：reuse 步骤的启动时修改写进阶段 steps、数据集只取任务级；合并优先级、结果路径缺省与去重、推进（两个调用方拿同一份旧快照只建一个阶段实例）、include.jsonl 与 imports 写进 config.yaml、阶段失败后续跑跳过已通过阶段、没有通过样本时 run 失败、停止、脱敏。
 
 ## 第二期
 

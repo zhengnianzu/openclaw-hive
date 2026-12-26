@@ -154,7 +154,9 @@ class MultiStageTest(unittest.TestCase):
         self.assertRejected([ROLLOUT, REFORMAT, NODE2,
                              dict(REFORMAT, id="r2", inputs={"stats": "rollout.stats"})], "其它阶段")
         self.assertRejected([ROLLOUT, dict(NODE2, max_concurrency=2)], "concurrent_num")
-        self.assertRejected([ROLLOUT, dict(REFORMAT, overrides={"config_template_id": 3})], "配置模板")
+        self.assertRejected([dict(RESTORE, overrides={"config_template_id": 3}), REFORMAT], "配置模板")
+        self.assertRejected([ROLLOUT, dict(REFORMAT, overrides={"rules": {"formats": ["xml"]}})], "rules")
+        self.assertRejected([ROLLOUT, dict(REFORMAT, overrides={"rules": {"nope": 1}})], "不认识")
         self.assertRejected([ROLLOUT] + [dict(NODE2, id=f"n{i}") for i in range(4)], "阶段")
 
     def test_config_template_override(self):
@@ -162,6 +164,62 @@ class MultiStageTest(unittest.TestCase):
         self.assertEqual(steps[1]["overrides"]["config_template_id"], 7)
         # config_template_id 不是 InstanceCreate 字段，由调用方单独展开
         self.assertEqual(pt.rollout_request_overrides([steps[1]]), {"model_id": "m2"})
+
+
+class StepTemplateTest(unittest.TestCase):
+    """配置模板并进步骤：智能体模板 → 请求字段 + input_version；算子模板 → reuse 步骤覆盖项。"""
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old = settings.DB_PATH
+        settings.DB_PATH = os.path.join(self._tmp.name, "t.db")
+        db.init_db()
+
+    def tearDown(self):
+        settings.DB_PATH = self._old
+        self._tmp.cleanup()
+
+    def _tpl(self, kind, params):
+        from api.services import config_template_params as ctp
+        p = ctp.normalize(kind, params)
+        with db.get_connection() as conn:
+            return conn.execute(
+                "INSERT INTO config_templates (name, owner, kind, params_json) VALUES (?, 'u', ?, ?)",
+                (f"{kind}-{len(params)}", kind, json.dumps(p))).lastrowid
+
+    def test_resolve_and_expand(self):
+        agent = self._tpl("agent", {"harness_type": "codex", "model_id": "glm", "input_version": 3,
+                                    "user_config_dir": "ds/x"})
+        op = self._tpl("operator", {"code_repo_id": 324, "timeout": 600, "rules": {"formats": ["roller"]},
+                                    "on_reject": "continue"})
+        steps = pt.validate_steps([
+            dict(ROLLOUT, overrides={"config_template_id": agent}),
+            dict(REFORMAT, overrides={"config_template_id": op, "timeout": 900})])
+        with db.get_connection() as conn:
+            out = pt.resolve_step_templates(conn, steps)
+        self.assertEqual(out[0][pt.TEMPLATE_REQUEST]["harness_type"], "codex")
+        self.assertEqual(out[0]["overrides"]["input_version"], 3)
+        self.assertNotIn(pt.TEMPLATE_REQUEST, steps[0], "原 steps 不应被改")
+        ov = out[1]["overrides"]
+        self.assertEqual((ov["code_repo_id"], ov["timeout"], ov["rules"]), (324, 900, {"formats": ["roller"]}))
+        self.assertEqual(out[1]["on_reject"], "continue")
+        # 节点显式写了 on_reject 就用节点的
+        steps2 = pt.validate_steps([ROLLOUT, dict(REFORMAT, on_reject="stop", overrides={"config_template_id": op})])
+        with db.get_connection() as conn:
+            self.assertEqual(pt.resolve_step_templates(conn, steps2)[1]["on_reject"], "stop")
+        # 规则覆盖 input.yaml 里的同名键
+        pipe = _expand([out[0] | {"overrides": {}}, out[1]],
+                       input_of=_inputs({(324, 1): "formats: [roller, panguml]\nkeep: 1\n"}, {324: 1}),
+                       repo_of=lambda rid: {"tar": f"/r{rid}.tar", "main_python_file": "scripts/step_reformat.py"})
+        self.assertEqual(pipe["steps"][1]["params"], {"formats": ["roller"], "keep": 1})
+
+    def test_kind_mismatch(self):
+        agent = self._tpl("agent", {"model_id": "m"})
+        op = self._tpl("operator", {"timeout": 5})
+        for steps in ([ROLLOUT, dict(REFORMAT, overrides={"config_template_id": agent})],
+                      [dict(ROLLOUT, overrides={"config_template_id": op}), REFORMAT],
+                      [ROLLOUT, dict(REFORMAT, overrides={"config_template_id": 999})]):
+            with db.get_connection() as conn, self.assertRaises(pt.PipelineTemplateError):
+                pt.resolve_step_templates(conn, pt.validate_steps(steps))
 
 
 class ExpandTest(unittest.TestCase):
